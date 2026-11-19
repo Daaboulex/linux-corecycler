@@ -144,7 +144,6 @@ class Fake:
     failed_twice: set[tuple[tuple[int, int], ...]] = field(default_factory=set)
     failed_slots: set[tuple[tuple[int, int], ...]] = field(default_factory=set)
     log: list[str] = field(default_factory=list)
-    steps: int = 0
     edges_2t: dict[int, int] | None = None
     stacks: tuple[tuple[tuple[int, ...], tuple[int, ...], int], ...] = ()
     two_t_problem: str | None = None
@@ -203,7 +202,6 @@ class Fake:
         while queue:
             ev = queue.popleft()
             before = self.state
-            self.steps += 1
             try:
                 result = transition(before, ev, self.world())
             except Exception as exc:

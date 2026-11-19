@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import copy
+import functools
 import os
-from dataclasses import dataclass, field, replace
+import sys
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from corecycler.engine.detector import ProgramFault, ProgramFaults
-from corecycler.tuner.live import resident_at_death
+from corecycler.history.db import JournalRow
 from corecycler.tuner.machine.session import ALLCORE_LOADS, HELD
 from corecycler.tuner.machine.types import (
     HELD_STATUSES,
@@ -108,56 +110,44 @@ def clone(fake: Fake) -> Fake:
     return twin
 
 
-def journal_summary(fake: Fake) -> tuple:
-    return tuple(
-        sorted(
-            (
-                core,
-                (held.last.value, held.last.confirmed, held.last.survived),
-                None
-                if held.confirmed_before is None
-                else (held.confirmed_before.value, held.confirmed_before.survived),
-            )
-            for core, held in resident_at_death(fake.journal).items()
-        )
-    )
+KEY_LEAVES_OUT = {
+    "log": "the lines one move printed, read after that move and emptied on every clone",
+    "journal_seq": "the number the next journal row takes, above every row's: the world reads row numbers only "
+    "against each other, so the key holds the rows renumbered by rank",
+    "handling": "the event the world is handling, set by every event before its one read",
+}
+
+
+def renumbered(rows: tuple[JournalRow, ...]) -> tuple[JournalRow, ...]:
+    rank = {number: index for index, number in enumerate(sorted(row.id for row in rows))}
+    return tuple(replace(row, id=rank[row.id]) for row in rows)
+
+
+@functools.cache
+def field_names(kind: type) -> tuple[str, ...]:
+    return tuple(f.name for f in fields(kind))
+
+
+def keyed(value: object) -> object:
+    kind = type(value)
+    if kind.__hash__ is not None:
+        return value
+    if isinstance(value, dict):
+        return frozenset((k, keyed(v)) for k, v in value.items())
+    if isinstance(value, set):
+        return frozenset(keyed(v) for v in value)
+    if isinstance(value, list):
+        return tuple(keyed(v) for v in value)
+    if is_dataclass(kind):
+        return (kind, *(keyed(getattr(value, name)) for name in field_names(kind)))
+    return value
+
+
+KEYED = tuple(name for name in field_names(Fake) if name not in KEY_LEAVES_OUT)
 
 
 def key(fake: Fake) -> tuple:
-    return (
-        journal_summary(fake),
-        fake.dead_suspects,
-        tuple(sorted(fake.proven.items())),
-        fake.state,
-        tuple(sorted(fake.co.items())),
-        tuple(sorted(fake.resident.items())),
-        fake.db,
-        fake.worker,
-        fake.timer,
-        fake.now,
-        fake.temperature,
-        fake.crash_note,
-        fake.power,
-        fake.setup,
-        tuple(sorted(fake.edges.items())),
-        fake.boot - fake.stored_boot,
-        fake.faults.refuse_writes,
-        fake.faults.fail_commits,
-        frozenset(fake.failed_at),
-        frozenset(fake.failed_allcore),
-        frozenset(fake.failed_vectors),
-        frozenset(fake.failed_twice),
-        frozenset(fake.failed_slots),
-        frozenset(fake.stock_fail_owed),
-        frozenset(fake.superseded),
-        frozenset(fake.outside),
-        fake.crashed_bisect,
-        fake.marker,
-        frozenset(fake.behind),
-        frozenset(fake.owed),
-        fake.died_between_slots,
-        fake.epoch,
-    )
+    return tuple(keyed(renumbered(fake.journal) if name == "journal" else getattr(fake, name)) for name in KEYED)
 
 
 def resumable(fake: Fake) -> bool:
@@ -327,14 +317,10 @@ def act(fake: Fake, move: str) -> None:
             raise AssertionError(move)
 
 
-LONGEST_FUTURE = 2000
-
-
 @dataclass
 class Survey:
     states: int = 0
     leaves: dict[str, int] = field(default_factory=dict)
-    deepest: int = 0
     taken: dict[str, int] = field(default_factory=dict)
     by_itself: int = 0
     bisected: set[Stage] = field(default_factory=set)
@@ -342,6 +328,10 @@ class Survey:
     tightened_after_one_off: set[Stage] = field(default_factory=set)
     crashed: set[int] = field(default_factory=set)
     reached: set[str] = field(default_factory=set)
+    longest_own_run: int = 0
+
+
+MACHINE_MOVES = frozenset({"deliver", "fire"})
 
 
 def validation_reach(node: Fake, move: str) -> str | None:
@@ -364,59 +354,128 @@ def validation_reach(node: Fake, move: str) -> str | None:
 BETWEEN_SLOTS = "a dead boot between two slots of a bisection, every owned core at its baseline"
 
 
+def state_key(fake: Fake, left: dict[str, int]) -> tuple:
+    return (key(fake), tuple(sorted(left.items())))
+
+
+def place(fake: Fake) -> str:
+    s = fake.state
+    words = [s.lifecycle.value]
+    if s.flow is not None:
+        words.append(s.flow.stage.value)
+    if s.pause is not None:
+        words.append(s.pause.reason.value)
+    return sys.intern(" ".join(words))
+
+
+LONGEST_RUN = 2000
+
+
+def ran_too_long(run: int, trail: tuple[str, ...]) -> Broken:
+    return Broken(f"the machine ran {run} steps by itself without coming to rest: {trail[-12:]}")
+
+
+def judge_own_steps(edges: list[tuple]) -> int:
+    out: dict = {}
+    for source, target, move, where in edges:
+        out.setdefault(source, []).append((target, move, where))
+    longest: dict = {}
+    for root in sorted(out):
+        if root in longest:
+            continue
+        trail: list = [root]
+        steps: list = []
+        at = {root: 0}
+        branches = [iter(out[root])]
+        while branches:
+            target, move, where = next(branches[-1], (None, None, None))
+            if target is None:
+                node = trail.pop()
+                del at[node]
+                longest[node] = max((1 + longest[after] for after, _, _ in out.get(node, ())), default=0)
+                branches.pop()
+                if steps:
+                    steps.pop()
+                continue
+            if target in at:
+                loop = [*steps[at[target] :], f"{where} {move}"]
+                raise Broken(f"a loop of the machine's own steps never comes to rest: {' -> '.join(loop)}")
+            if target in longest:
+                continue
+            at[target] = len(trail)
+            trail.append(target)
+            steps.append(f"{where} {move}")
+            branches.append(iter(out.get(target, ())))
+    run = max(longest.values(), default=0)
+    if run > LONGEST_RUN:
+        raise ran_too_long(run, ())
+    return run
+
+
 def explore(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
     survey = Survey()
-    seen: set[int] = set()
-    stack = [(fake, budget, ())]
+    ids = {state_key(fake, budget): 0}
+    machine: list[tuple] = []
+    stack = [(fake, budget, (), 0, 0)]
     while stack:
-        node, left, path = stack.pop()
-        depth = len(path)
-        k = hash((key(node), tuple(sorted(left.items()))))
-        if k in seen:
-            continue
-        seen.add(k)
-        survey.states += 1
+        node, left, path, number, run = stack.pop()
+        where = place(node)
+        for child, after, trail in expand(survey, node, left, path):
+            own = trail[-1] in MACHINE_MOVES
+            k = state_key(child, after)
+            reached = ids.get(k)
+            if reached is None:
+                if own and run >= LONGEST_RUN:
+                    raise ran_too_long(run + 1, trail)
+                reached = ids[k] = len(ids)
+                stack.append((child, after, trail, reached, run + 1 if own else 0))
+            if own:
+                machine.append((number, reached, trail[-1], where))
         if survey.states > cap:
             raise Broken(f"more than {cap} reachable states: the machine may not be bounded")
-        if depth > LONGEST_FUTURE:
-            raise Broken(
-                f"a future longer than {LONGEST_FUTURE} moves: the machine may never come to rest: {path[-12:]}"
-            )
-        options = moves(node, left)
-        if not options:
-            leaf = node.state.lifecycle.value
-            if node.state.pause is not None:
-                leaf += ":" + node.state.pause.reason.value
-            survey.leaves[leaf] = survey.leaves.get(leaf, 0) + 1
-            survey.deepest = max(survey.deepest, depth)
-            if not settled(node):
-                raise Broken(f"a future ends at rest in {leaf}, neither completed nor quarantined: {path}")
-            continue
-        for move, after in options:
-            survey.taken[move] = survey.taken.get(move, 0) + 1
-            reach = validation_reach(node, move)
-            if reach is not None:
-                survey.reached.add(reach)
-            child = clone(node)
-            try:
-                act(child, move)
-            except Broken as broken:
-                raise Broken(f"{broken} after {(*path, move)}") from broken
-            if move == "crash_mce_between" and child.died_between_slots:
-                survey.reached.add(BETWEEN_SLOTS)
-            if any(line.startswith("continued: the kernel changed") for line in child.log):
-                survey.by_itself += 1
-            flow = child.state.flow
-            if flow is not None and flow.bisect is not None:
-                survey.bisected.add(flow.bisect.entry)
-            if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None and node.worker.spec.quick:
-                survey.quick_crashes += 1
-            if flow is not None and flow.stage is Stage.TIGHTEN and flow.one_off is not None:
-                survey.tightened_after_one_off.add(flow.one_off[0])
-            if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None:
-                survey.crashed.add(node.state.session_id)
-            stack.append((child, after, (*path, move)))
+    survey.longest_own_run = judge_own_steps(machine)
     return survey
+
+
+def expand(
+    survey: Survey, node: Fake, left: dict[str, int], path: tuple[str, ...]
+) -> list[tuple[Fake, dict[str, int], tuple[str, ...]]]:
+    survey.states += 1
+    options = moves(node, left)
+    if not options:
+        leaf = node.state.lifecycle.value
+        if node.state.pause is not None:
+            leaf += ":" + node.state.pause.reason.value
+        survey.leaves[leaf] = survey.leaves.get(leaf, 0) + 1
+        if not settled(node):
+            raise Broken(f"a future ends at rest in {leaf}, neither completed nor quarantined: {path}")
+        return []
+    children = []
+    for move, after in options:
+        survey.taken[move] = survey.taken.get(move, 0) + 1
+        reach = validation_reach(node, move)
+        if reach is not None:
+            survey.reached.add(reach)
+        child = clone(node)
+        try:
+            act(child, move)
+        except Broken as broken:
+            raise Broken(f"{broken} after {(*path, move)}") from broken
+        if move == "crash_mce_between" and child.died_between_slots:
+            survey.reached.add(BETWEEN_SLOTS)
+        if any(line.startswith("continued: the kernel changed") for line in child.log):
+            survey.by_itself += 1
+        flow = child.state.flow
+        if flow is not None and flow.bisect is not None:
+            survey.bisected.add(flow.bisect.entry)
+        if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None and node.worker.spec.quick:
+            survey.quick_crashes += 1
+        if flow is not None and flow.stage is Stage.TIGHTEN and flow.one_off is not None:
+            survey.tightened_after_one_off.add(flow.one_off[0])
+        if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None:
+            survey.crashed.add(node.state.session_id)
+        children.append((child, after, (*path, move)))
+    return children
 
 
 def settled(fake: Fake) -> bool:
@@ -474,6 +533,101 @@ ONE_OF_EACH = {
         "crash_mce_between",
     )
 }
+
+
+@pytest.mark.parametrize("name", [f.name for f in fields(Fake) if f.name not in KEY_LEAVES_OUT])
+@pytest.mark.req("EXPLORER.key")
+def test_two_worlds_that_differ_in_one_field_are_two_states(name):
+    fake = tiny(2, [-3, -2])
+    twin = clone(fake)
+    setattr(twin, name, (journal_row(7, 0, -1),) if name == "journal" else object())
+    assert key(twin) != key(fake)
+
+
+def journal_row(number: int, core: int, value: int) -> JournalRow:
+    return JournalRow(number, 1, core, value, "0", None, True, True, False, "")
+
+
+@pytest.mark.req("EXPLORER.key")
+def test_two_journals_that_differ_only_in_their_row_numbers_are_one_state_and_any_other_difference_is_two():
+    fake = tiny(2, [-3, -2])
+    fake.journal = (journal_row(1, 0, -1), journal_row(2, 1, -2))
+    renumbered = clone(fake)
+    renumbered.journal = (journal_row(41, 0, -1), journal_row(42, 1, -2))
+    renumbered.journal_seq = fake.journal_seq + 40
+    reordered = clone(fake)
+    reordered.journal = (journal_row(2, 0, -1), journal_row(1, 1, -2))
+    assert key(renumbered) == key(fake)
+    assert key(reordered) != key(fake)
+
+
+@pytest.mark.req("EXPLORER.key")
+def test_a_world_whose_journal_numbers_start_higher_walks_every_future_step_for_step_like_the_same_world():
+    low = tiny(2, [-3, -2], 2)
+    high = clone(low)
+    high.journal_seq += 1000
+    pairs = [(low, high, {"crash": 1, "refuse": 1, "pause": 1, "total": 2})]
+    walked = 0
+    crashed_over_rows = False
+    while pairs and walked < 3000:
+        a, b, left = pairs.pop()
+        walked += 1
+        offered = moves(a, left)
+        assert offered == moves(b, left)
+        for move, after in offered:
+            crashed_over_rows |= move == "crash" and bool(a.journal)
+            a_next, b_next = clone(a), clone(b)
+            act(a_next, move)
+            act(b_next, move)
+            assert key(b_next) == key(a_next)
+            pairs.append((a_next, b_next, after))
+    assert walked == 3000
+    assert crashed_over_rows
+
+
+@pytest.mark.req("EXPLORER.loops")
+def test_a_loop_fails_the_walk_only_when_the_machine_makes_it_alone(monkeypatch):
+    here = sys.modules[__name__]
+    monkeypatch.setattr(here, "act", lambda fake, move: None)
+    monkeypatch.setattr(here, "moves", lambda fake, budget: [("resume", budget)])
+    survey = explore(tiny(1, [-3]), {"total": 0}, cap=100)
+    assert (survey.states, survey.taken) == (1, {"resume": 1})
+    monkeypatch.setattr(here, "moves", lambda fake, budget: [("deliver", budget)])
+    with pytest.raises(Broken, match=r"a loop of the machine's own steps.*deliver"):
+        explore(tiny(1, [-3]), {"total": 0}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.loops")
+def test_a_loop_of_the_machine_s_own_steps_fails_the_walk_when_the_walk_first_enters_it_by_a_resume(monkeypatch):
+    def toggled(fake: Fake, move: str) -> None:
+        fake.epoch = 1 - fake.epoch
+
+    def offered(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]]:
+        return [("resume", budget), ("deliver", budget)] if fake.epoch == 0 else [("deliver", budget)]
+
+    monkeypatch.setattr(sys.modules[__name__], "moves", offered)
+    monkeypatch.setattr(sys.modules[__name__], "act", toggled)
+    with pytest.raises(Broken, match=r"a loop of the machine's own steps.*deliver"):
+        explore(tiny(1, [-3]), {"total": 0}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.loops")
+def test_a_machine_that_runs_on_by_itself_stops_the_walk_past_the_longest_run(monkeypatch):
+    def counted(fake: Fake, move: str) -> None:
+        fake.epoch += 1
+
+    monkeypatch.setattr(sys.modules[__name__], "moves", lambda fake, budget: [("fire", budget)])
+    monkeypatch.setattr(sys.modules[__name__], "act", counted)
+    with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
+        explore(tiny(1, [-3]), {"total": 0}, cap=10 * LONGEST_RUN)
+
+
+@pytest.mark.req("EXPLORER.loops")
+def test_the_longest_run_of_the_machine_s_own_steps_is_read_from_the_whole_graph():
+    chain = [(number, number + 1, "deliver", "running steady") for number in range(LONGEST_RUN + 1)]
+    assert judge_own_steps(chain[:-1]) == LONGEST_RUN
+    with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
+        judge_own_steps(chain)
 
 
 @pytest.mark.parametrize(
@@ -753,7 +907,7 @@ def test_every_future_with_a_deeper_fault_budget():
         {**ONE_OF_EACH, "crash": 2, "profile": 2, "setup": 2, "outside": 1, "total": total},
         cap=cap,
     )
-    print(f"\nreachable states {survey.states}, leaves {survey.leaves}, longest future {survey.deepest} moves")
+    print(f"\nreachable states {survey.states}, leaves {survey.leaves}")
     assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
 
 

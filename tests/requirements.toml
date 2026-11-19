@@ -5580,3 +5580,13 @@ proof = "built"
 id = "HEAVY.gui"
 statement = "Start Test and the Memory tab's stress test each take the shared lock as corecycler-gui before their run begins and their worker lets it go when the run ends, however it ends: finished, stopped or crashed; while another tool holds it either refuses naming the holder's line and starts nothing (scratch/design/brief-shared-lock.md)."
 proof = "built"
+
+[[requirement]]
+id = "EXPLORER.key"
+statement = "The explorer tells two states apart by every field of the fake world compared whole, never by a hash, except the lines one move printed, the event being handled, which every event sets before its one read, and the number the next journal row takes; journal rows enter renumbered by rank, since the world reads row numbers only against each other. Two worlds that differ in any other way are two states, so no future is skipped because it looked like one already walked."
+proof = "built"
+
+[[requirement]]
+id = "EXPLORER.loops"
+statement = "Every step a walk takes by the machine alone, a worker's report or a timer, is an edge of one graph read after the walk: a cycle in it, or a run of more than 2000 such steps, fails the walk, since that machine never comes to rest without an outside action, and a walk stops at once when it meets such a run. A loop that needs a resume is walked past. The graph is read after the walk, so the order the walk took cannot change the verdict."
+proof = "built"
