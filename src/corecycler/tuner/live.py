@@ -80,6 +80,9 @@ if TYPE_CHECKING:
     from corecycler.history.db import HistoryDB, JournalRow
 
 
+Loss = tuple[int, str]
+
+
 @dataclass(frozen=True, slots=True)
 class BootFacts:
     bios_version: str
@@ -708,7 +711,7 @@ class Store:
     def mark_survived(self, session_id: int, boot: str, exclude: tuple[int, ...]) -> None:
         self.db.journal_mark_survived(session_id, boot_id=boot, exclude_cores=exclude)
 
-    def test_returned(self, boot: str, row: int, report: Report, ccd_of: dict[int, int | None]) -> None:
+    def test_returned(self, boot: str, row: int, report: Report, ccd_of: dict[int, int | None]) -> Loss | None:
         faults = report.program_faults
         evidence = {
             "records": [asdict(e) for e in report.evidence],
@@ -722,7 +725,7 @@ class Store:
                 "dropped": faults.dropped,
             },
         }
-        self.write_block()
+        lost = self.write_block()
         samples = self.db.tuner_test_samples(row)
         self.db.end_tuner_test(
             row,
@@ -734,10 +737,11 @@ class Store:
             report.detail,
             json.dumps(report.speeds),
             report.output,
-            peaks_json=json.dumps(peaks(samples)),
-            coverage_json=json.dumps(coverage(samples, ccd_of)),
+            peaks_json=None if lost is not None else json.dumps(peaks(samples)),
+            coverage_json=None if lost is not None else json.dumps(coverage(samples, ccd_of)),
         )
         self.db.checkpoint()
+        return lost
 
     def boot_seen(self, boot: str, facts: BootFacts) -> None:
         self.db.insert_tuner_boot(
@@ -763,9 +767,10 @@ class Store:
     def taken_over(self, session_id: int, boot: str) -> bool:
         return self.db.journal_taken_over(session_id, boot) is not None
 
-    def sample(self, row: int, sample: telemetry.Sample, durable: bool) -> None:
+    def sample(self, row: int, sample: telemetry.Sample, durable: bool) -> Loss | None:
+        lost = None
         if self.unwritten_row != row:
-            self.write_block()
+            lost = self.write_block()
             self.unwritten_row = row
         taken = {
             "mono_ns": sample.mono_ns,
@@ -779,25 +784,41 @@ class Store:
         }
         self.unwritten.append(taken)
         if len(self.unwritten) >= telemetry.BLOCK:
-            self.write_block()
-        elif durable and len(self.unwritten) % telemetry.TAIL_GROUP == 0:
-            self.db.insert_tuner_samples(row, self.unwritten[-telemetry.TAIL_GROUP :])
+            return self.write_block()
+        if durable and len(self.unwritten) % telemetry.TAIL_GROUP == 0:
+            try:
+                self.db.insert_tuner_samples(row, self.unwritten[-telemetry.TAIL_GROUP :])
+            except sqlite3.Error as exc:
+                return row, f"{telemetry.TAIL_GROUP} samples of test {row} could not be kept for a crash: {exc}"
+        return lost
 
-    def write_block(self) -> None:
-        if self.unwritten:
-            self.db.insert_tuner_block(self.unwritten_row, self.unwritten)
-            self.unwritten = []
+    def write_block(self) -> Loss | None:
+        if not self.unwritten:
+            return None
+        row, block = self.unwritten_row, self.unwritten
+        self.unwritten = []
+        try:
+            self.db.insert_tuner_block(row, block)
+        except sqlite3.Error as exc:
+            return row, f"a block of {len(block)} samples of test {row} could not be written: {exc}"
+        return None
 
-    def pack_dead_tail(self, session_id: int, boot: str) -> None:
+    def pack_dead_tail(self, session_id: int, boot: str) -> Loss | None:
         test = self.db.open_tuner_test(session_id, boot)
-        if test is not None:
+        if test is None:
+            return None
+        try:
             self.db.pack_tuner_tail(test["id"])
+        except sqlite3.Error as exc:
+            return test["id"], f"the samples test {test['id']} left in the last boot could not be packed: {exc}"
+        return None
 
-    def test_broken(self, row: int, detail: str) -> None:
+    def test_broken(self, row: int, detail: str) -> Loss | None:
         evidence = {"records": [], "unblamed_corrected": False}
-        self.write_block()
+        lost = self.write_block()
         self.db.end_tuner_test(row, "internal_error", None, "[]", None, json.dumps(evidence), detail, "[]", "")
         self.db.checkpoint()
+        return lost
 
     def event(self, session_id: int, kind: str, text: str, boot: str) -> None:
         self.db.insert_tuner_event(session_id, text, boot, kind)
@@ -965,6 +986,7 @@ class LiveRig:
         init=False,  # equivalent-mutant: init only lets a caller pass the points, and no caller does
         default_factory=dict,
     )
+    lost_rows: set[int] = field(init=False, default_factory=set)
     reads_to: dict[int, tuple[tuple[int, tuple[tuple[int, int | None], ...]], ...]] = field(
         init=False,  # equivalent-mutant: init only lets a caller pass the reads, and no caller does
         default_factory=dict,
@@ -1194,16 +1216,29 @@ class LiveRig:
     def _journal(self, acting: SessionState, core: int, value: int) -> int:
         return self.store.journal_intent(acting.session_id, core, value, self.boot, time.monotonic_ns())
 
-    def _end_test(self, token: int, write: Callable[[int], None]) -> DatabaseFailed | None:
+    def _end_test(self, token: int, write: Callable[[int], Loss | None]) -> DatabaseFailed | None:
         if self.test_row is None or self.test_row[0] != token:
             return None
         row = self.test_row[1]
         self.test_row = None
         try:
-            write(row)
+            lost = write(row)
         except sqlite3.Error as exc:
             return DatabaseFailed(f"the test result could not be written: {exc}")
+        if lost is not None:
+            self._lost_telemetry(self.state.session_id, lost)
         return None
+
+    def _lost_telemetry(self, session_id: int, lost: Loss) -> None:
+        row, text = lost
+        self.say(f"telemetry_unwritten: {text}")
+        if row in self.lost_rows:
+            return
+        self.lost_rows.add(row)
+        try:
+            self.store.event(session_id, "telemetry_unwritten", text, self.boot)
+        except sqlite3.Error as exc:
+            self.say(f"the lost telemetry could not be recorded: {exc}")
 
     def _crash_evidence(self, acting: SessionState, child_id: int | None) -> CrashEvidenceRead | DatabaseFailed:
         self.read_to.clear()
@@ -1221,11 +1256,12 @@ class LiveRig:
                 return DatabaseFailed(unread)
             rows = self.store.journal_rows(session, last)
             other = not same and self.store.taken_over(session, last)
-            if not same:
-                self.store.pack_dead_tail(session, last)
+            lost = None if same else self.store.pack_dead_tail(session, last)
             told = self.store.told(session, "program_fault")
         except (sqlite3.Error, CorruptSessionError, StockMarkerError) as exc:
             return DatabaseFailed(f"the session could not be read back: {exc}")
+        if lost is not None:
+            self._lost_telemetry(session, lost)
         marker = named if owned else None
         if named in (now, last) and not owned:
             self.say(
@@ -1380,10 +1416,9 @@ class LiveRig:
             return False
         if isinstance(event, Sampled):
             if self.test_row is not None and self.test_row[0] == event.token:
-                try:
-                    self.store.sample(self.test_row[1], event.sample, self.test_row[2])
-                except sqlite3.Error as exc:
-                    self.say(f"a telemetry sample could not be written: {exc}")
+                lost = self.store.sample(self.test_row[1], event.sample, self.test_row[2])
+                if lost is not None:
+                    self._lost_telemetry(self.state.session_id, lost)
             return True
         failed = None
         if isinstance(event, WorkerReported):
@@ -1397,9 +1432,10 @@ class LiveRig:
                 self._show_program_faults(event.token, report.program_faults)
             session, boot = self.state.session_id, self.boot
 
-            def returned(row: int) -> None:
-                self.store.test_returned(boot, row, event.report, dict(self.physical_ccd_of))
+            def returned(row: int) -> Loss | None:
+                lost = self.store.test_returned(boot, row, event.report, dict(self.physical_ccd_of))
                 self.read_to[session] = event.report.kernel_read_ns
+                return lost
 
             failed = self._end_test(event.token, returned)
         elif isinstance(event, InternalError) and self.test_row is not None:

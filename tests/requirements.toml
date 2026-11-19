@@ -5603,5 +5603,5 @@ proof = "built"
 
 [[requirement]]
 id = "SAMPLE.unwritten"
-statement = "A telemetry sample that cannot be written is said and the session runs on: only a failed save of the session's own state pauses it and marks the store as behind, so a lost sample never makes the next resume count a cut test as failed."
+statement = "A telemetry sample, a block of samples, the tail kept for a crash or a dead test's samples that cannot be written are said in the log, and the first loss of each test is also announced as a telemetry_unwritten event, with a second log line when that event cannot be written. The session runs on: a test's verdict is written without its lost samples and with no coverage or peak record, a resume goes on with the dead test's samples left unpacked, and a block that failed is never tried again, so a lost sample never makes the next resume count a cut test as failed."
 proof = "built"

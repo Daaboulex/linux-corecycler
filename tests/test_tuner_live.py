@@ -1576,18 +1576,127 @@ def test_a_boot_that_cannot_be_recorded_pauses_as_database(tmp_path, monkeypatch
     assert hardware.co == {0: 0, 1: 0, 8: 0}
 
 
-@pytest.mark.req("SAMPLE.unwritten")
-def test_a_sample_that_cannot_be_written_is_said_and_the_session_runs_on(tmp_path, monkeypatch):
+def finished(
+    path: Path, samples_fail: bool, events_fail: bool = False
+) -> tuple[LiveRig, SessionState, list[tuple[str, int, int]], list[str]]:
+    path.mkdir()
     hardware = FakeHardware()
-    r = rig(tmp_path, hardware, SamplingRunner(hardware))
+    r = rig(path, hardware, SamplingRunner(hardware))
     said: list[str] = []
     r.say = said.append
-    monkeypatch.setattr(r.store, "sample", broken)
+    tried: list[tuple[str, int, int]] = []
+
+    def refused(kind: str):
+        def write(row, samples, *_):
+            tried.append((kind, row, samples[0]["mono_ns"]))
+            raise sqlite3.OperationalError("database is locked")
+
+        return write
+
+    if samples_fail:
+        r.store.db.insert_tuner_block = refused("block")
+        r.store.db.insert_tuner_samples = refused("tail")
+    if events_fail:
+        event = r.store.db.insert_tuner_event
+
+        def unrecorded(session_id, text, boot, kind):
+            if kind == "telemetry_unwritten":
+                raise sqlite3.OperationalError("database is locked")
+            return event(session_id, text, boot, kind)
+
+        r.store.db.insert_tuner_event = unrecorded
     r.start(config(), 1, 7, True)
-    final = r.run_until_rest(0.01)
-    assert final.pause is None
-    assert final.lifecycle is Lifecycle.COMPLETED
-    assert any(line.startswith("a telemetry sample could not be written: ") for line in said)
+    return r, r.run_until_rest(0.01), tried, said
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_samples_that_cannot_be_written_are_announced_once_a_test_and_every_verdict_stands(tmp_path):
+    _, control, _, _ = finished(tmp_path / "written", False)
+    r, final, tried, said = finished(tmp_path / "refused", True)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+    assert [(c.core, c.value, c.fb) for c in final.cores] == [(c.core, c.value, c.fb) for c in control.cores]
+    assert tried and len(tried) == len(set(tried))
+    lossy = {row for _, row, _ in tried}
+    told = r.store.told(1, "telemetry_unwritten")
+    assert sorted(int(line.split("of test ")[1].split()[0]) for line in told) == sorted(lossy)
+    assert all(line.endswith(": database is locked") for line in told)
+    assert sum(line.startswith("telemetry_unwritten: ") for line in said) == len(tried)
+    unrecorded = {
+        row["id"] for row in rows(r, "SELECT id FROM tuner_tests WHERE coverage_json IS NULL AND peaks_json IS NULL")
+    }
+    assert lossy <= unrecorded
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_lost_sample_whose_event_cannot_be_written_is_said_and_the_session_runs_on(tmp_path):
+    r, final, tried, said = finished(tmp_path / "refused", True, events_fail=True)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+    assert not r.store.told(1, "telemetry_unwritten")
+    assert sum(line.startswith("the lost telemetry could not be recorded: ") for line in said) == len(
+        {row for _, row, _ in tried}
+    )
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_dead_test_s_samples_that_cannot_be_packed_are_announced_and_the_resume_goes_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "ALLCORE", frozenset(Stage))
+    hardware = FakeHardware()
+    hold = threading.Event()
+    r = rig(tmp_path, hardware, SamplingRunner(hardware, hold=hold))
+    r.start(config(), 1, 7, True)
+    deadline = time.monotonic() + 30
+    while rows(r, "SELECT count(*) AS n FROM tuner_samples")[0]["n"] < telemetry.TAIL_GROUP:
+        assert time.monotonic() < deadline, "the durable tail never reached one group"
+        r.step(0.01)
+    hardware.boot = "boot-b"
+    monkeypatch.setattr(r.store.db, "pack_tuner_tail", broken)
+    read, _, said = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
+    hold.set()
+    assert read.dirty_end
+    assert any(line.startswith("telemetry_unwritten: ") and "could not be packed" in line for line in said)
+    assert r.store.told(1, "telemetry_unwritten")
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_block_an_earlier_test_left_that_cannot_be_written_is_named_with_that_test(tmp_path):
+    store = Store(database(":memory:"), tmp_path / "state", IDENTITY)
+    store.db.insert_tuner_block = broken
+    assert [store.sample(7, taken(0, n), False) for n in range(3)] == [None, None, None]
+    assert store.sample(8, taken(0, 3), False) == (
+        7,
+        "a block of 3 samples of test 7 could not be written: disk I/O error",
+    )
+    assert len(store.unwritten) == 1
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_broken_test_whose_block_cannot_be_written_names_its_loss(tmp_path):
+    store = Store(database(":memory:"), tmp_path / "state", IDENTITY)
+    store.db.insert_tuner_block = broken
+    store.db.end_tuner_test = lambda *_: None
+    store.db.checkpoint = lambda: None
+    store.sample(9, taken(0, 0), False)
+    assert store.test_broken(9, "the runner raised") == (
+        9,
+        "a block of 1 samples of test 9 could not be written: disk I/O error",
+    )
+
+
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_resume_in_the_same_boot_leaves_the_open_test_s_samples_unpacked(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "ALLCORE", frozenset(Stage))
+    hardware = FakeHardware()
+    hold = threading.Event()
+    r = rig(tmp_path, hardware, SamplingRunner(hardware, hold=hold))
+    r.start(config(), 1, 7, True)
+    deadline = time.monotonic() + 30
+    while rows(r, "SELECT count(*) AS n FROM tuner_samples")[0]["n"] < telemetry.TAIL_GROUP:
+        assert time.monotonic() < deadline, "the durable tail never reached one group"
+        r.step(0.01)
+    read, _, _ = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
+    hold.set()
+    assert read.same_boot
+    assert rows(r, "SELECT count(*) AS n FROM tuner_samples")[0]["n"] >= telemetry.TAIL_GROUP
 
 
 @pytest.mark.req("L25.h", "SC.4b")
