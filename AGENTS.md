@@ -17,3 +17,8 @@ Instructions for AI assistants. CONTRIBUTING.md applies to you as well; read it 
   no check catches.
 
 ## This project
+
+- Before work that runs on a test machine, read its full current state and say it: the power
+  profile, the PBO limits, the CO and Curve Shaper the BIOS applied, and whether those values are
+  proven or still guessed. A result is judged against that state, never against stock, and a crash
+  under guessed values is not blamed on one knob.
