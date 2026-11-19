@@ -5598,7 +5598,7 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.memory"
-statement = "A walk keeps each equal part of its state keys once, so a state costs under 3 KiB and the walks fit beside each other in memory; the keys stay exact, since sharing equal values changes no comparison."
+statement = "A walk keeps one copy of each equal part of its state keys, the whole value of each field and of each container it turns into a key, and empties that table when it ends, also when it fails; equal values compare as before, so the keys stay exact. A walk of a two-core CPU with a crash and a pause in its budget holds a state in under 3 KiB, measured from an empty table and a collected heap with its own peak, also when memory tracing already runs."
 proof = "built"
 
 [[requirement]]

@@ -5,6 +5,7 @@ import copy
 import ctypes
 import fcntl
 import functools
+import gc
 import hashlib
 import multiprocessing
 import os
@@ -454,6 +455,13 @@ def too_many(cap: int) -> Broken:
 
 def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
     SHARED.clear()
+    try:
+        return walk_in_one_process(fake, budget, cap)
+    finally:
+        SHARED.clear()
+
+
+def walk_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
     survey = Survey()
     ids = {state_key(fake, budget): 0}
     machine: list[tuple] = []
@@ -664,6 +672,7 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
         stop.set()
         results.put((index, None, None, traceback.format_exc(), False))
         return
+    SHARED.clear()
     results.put((index, survey, machine, None, True))
 
 
@@ -915,13 +924,21 @@ def test_a_walk_process_that_dies_or_cannot_send_a_state_ends_the_walk_with_its_
 
 @pytest.mark.req("EXPLORER.memory")
 def test_a_walk_holds_a_state_in_under_3_kib():
-    tracemalloc.start()
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
+        SHARED.clear()
+        gc.collect()
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
         survey = explore_in_one_process(tiny(2, [-3, -2], 2), {"crash": 1, "pause": 1, "total": 2}, cap=2_000_000)
-        peak = tracemalloc.get_traced_memory()[1]
+        peak = tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
     assert peak / survey.states < 3 * 1024
+    assert SHARED == {}
 
 
 @pytest.mark.req("EXPLORER.parallel")
