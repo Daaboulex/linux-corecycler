@@ -1576,13 +1576,18 @@ def test_a_boot_that_cannot_be_recorded_pauses_as_database(tmp_path, monkeypatch
     assert hardware.co == {0: 0, 1: 0, 8: 0}
 
 
-def test_a_sample_that_cannot_be_written_pauses_as_database(tmp_path, monkeypatch):
+@pytest.mark.req("SAMPLE.unwritten")
+def test_a_sample_that_cannot_be_written_is_said_and_the_session_runs_on(tmp_path, monkeypatch):
     hardware = FakeHardware()
     r = rig(tmp_path, hardware, SamplingRunner(hardware))
+    said: list[str] = []
+    r.say = said.append
     monkeypatch.setattr(r.store, "sample", broken)
     r.start(config(), 1, 7, True)
-    assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
-    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    final = r.run_until_rest(0.01)
+    assert final.pause is None
+    assert final.lifecycle is Lifecycle.COMPLETED
+    assert any(line.startswith("a telemetry sample could not be written: ") for line in said)
 
 
 @pytest.mark.req("L25.h", "SC.4b")
@@ -2246,6 +2251,7 @@ def test_a_database_pause_writes_nothing_more_of_the_test_it_stopped_into_the_fa
 
     r.store.test_returned = spy
     r.store.sample = full
+    r.post(live.DatabaseFailed("the session could not be written: database or disk is full"))
     r.run_until_rest(0.01)
     assert (r.state.lifecycle, r.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.DATABASE)
     assert written == []

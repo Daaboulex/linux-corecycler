@@ -1383,7 +1383,7 @@ class LiveRig:
                 try:
                     self.store.sample(self.test_row[1], event.sample, self.test_row[2])
                 except sqlite3.Error as exc:
-                    self.post(DatabaseFailed(f"a telemetry sample could not be written: {exc}"))
+                    self.say(f"a telemetry sample could not be written: {exc}")
             return True
         failed = None
         if isinstance(event, WorkerReported):

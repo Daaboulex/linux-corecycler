@@ -5600,3 +5600,8 @@ proof = "built"
 id = "EXPLORER.memory"
 statement = "A walk keeps each equal part of its state keys once, so a state costs under 3 KiB and the walks fit beside each other in memory; the keys stay exact, since sharing equal values changes no comparison."
 proof = "built"
+
+[[requirement]]
+id = "SAMPLE.unwritten"
+statement = "A telemetry sample that cannot be written is said and the session runs on: only a failed save of the session's own state pauses it and marks the store as behind, so a lost sample never makes the next resume count a cut test as failed."
+proof = "built"
