@@ -763,6 +763,8 @@ def test_a_pause_during_the_wait_between_cores_keeps_the_picked_core_owed():
     assert fake.state.flow.owed == 1
     fake.post(Resume(1))
     fake.fire()
+    assert fake.worker is None
+    fake.fire()
     assert fake.worker.spec.core == 1
 
 

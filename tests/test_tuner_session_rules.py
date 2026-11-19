@@ -251,7 +251,7 @@ def test_a_core_picked_before_a_pause_starts_at_once_on_resume_without_a_second_
     _, effects = _recording(fake)
     fake.post(Resume(1))
     assert _next_worker(fake).core == 1
-    assert [effect.seconds for effect in effects if isinstance(effect, Schedule)] == [0.0]
+    assert [effect.seconds for effect in effects if isinstance(effect, Schedule)] == [0.0, 0.0]
 
 
 @pytest.mark.req("G3.backoff")

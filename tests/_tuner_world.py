@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from typing import TYPE_CHECKING
 
 from corecycler.history.db import JournalRow
 from corecycler.tuner.live import crash_suspects, resident_at_death
@@ -16,6 +17,7 @@ from corecycler.tuner.machine.types import (
     CloseDb,
     Commit,
     ContinuationDue,
+    ContinueOnSetup,
     CrashEvidenceRead,
     DatabaseFailed,
     Evidence,
@@ -23,6 +25,7 @@ from corecycler.tuner.machine.types import (
     ForgetResident,
     Group,
     InFlight,
+    InternalError,
     KernelLogRead,
     Lifecycle,
     Load,
@@ -33,6 +36,7 @@ from corecycler.tuner.machine.types import (
     Phase,
     ReadCrashEvidence,
     Report,
+    RestartOnSetup,
     Resume,
     RevertAll,
     Schedule,
@@ -52,6 +56,9 @@ from corecycler.tuner.machine.types import (
     WriteCO,
     WriteStockMarker,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class Broken(AssertionError):
@@ -164,6 +171,8 @@ class Fake:
     owed: set[Stage | None] = field(default_factory=set)
     died_between_slots: bool = False
     epoch: int = 0
+    unread: set[int] = field(default_factory=set)
+    lies: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.co:
@@ -199,11 +208,17 @@ class Fake:
 
     def post(self, event) -> None:
         queue = deque([event])
+        lies, self.lies = self.lies, ()
         while queue:
             ev = queue.popleft()
             before = self.state
+            world = self.world()
+            if isinstance(ev, Start | ContinueOnSetup | RestartOnSetup | ValidateProfile):
+                world = replace(world, bios_co=tuple((core, self.co.get(core)) for core, _ in self.layout.cpus_of))
+            if lies:
+                world, ev = told(world, lies, self), told(ev, lies, self)
             try:
-                result = transition(before, ev, self.world())
+                result = transition(before, ev, world)
             except Exception as exc:
                 raise Broken(f"transition raised on {type(ev).__name__} from {before.lifecycle}: {exc!r}") from exc
             self.gap_grew = False
@@ -309,6 +324,8 @@ class Fake:
                     self.journal = ()
                     self.forget_session()
                 self.db = st
+                if st.status == "completed":
+                    self.completed = (*(c for c in self.completed if c.session_id != st.session_id), st)
                 self.retract(st)
                 self.stored_boot = self.boot
             case Supersede(parent=parent, child=child, origin=origin):
@@ -344,6 +361,8 @@ class Fake:
             case ReadCrashEvidence(session_id=session, child_id=child_id):
                 dirty = self.stored_boot != self.boot
                 read = self.stored_boot if dirty else self.boot
+                if not dirty:
+                    self.unread.add(session)
                 if self.marker == (read, session) and (session, read) not in self.behind:
                     raise Broken(
                         f"session {session}'s resume read a lost verdict in boot {read}, where its stored state did "
@@ -661,13 +680,23 @@ class Fake:
             for core, values in self.proven.items()
         }
 
-    def fire(self) -> None:
+    def fire(self, evidence: tuple[Evidence, ...] = (), problem: str | None = None) -> None:
         if self.timer is None:
             raise Broken("no timer to fire")
         token, due = self.timer
         self.timer = None
         self.now = max(self.now, due)
+        if self.state.session_id in self.unread:
+            self.unread.discard(self.state.session_id)
+            self.post(KernelLogRead(token, evidence, problem))
+            return
         self.post(ContinuationDue(token))
+
+    def raise_in_runner(self) -> None:
+        if self.worker is None:
+            raise Broken("no test runner to raise")
+        self.worker = None
+        self.post(InternalError("the test runner raised RuntimeError('injected')"))
 
     def crash(self, evidence: tuple[Evidence, ...] = (), shared: bool = False) -> None:
         st = self.db
@@ -685,6 +714,7 @@ class Fake:
         self.state = SessionState(next_token=self.state.next_token)
         self.worker = None
         self.timer = None
+        self.unread = set()
         self.boot += 1
         self.co = dict(self.bios)
         self.resident = {}
@@ -707,6 +737,70 @@ def run_to_rest(fake: Fake, limit: int) -> int:
         if moves > limit:
             raise Broken(f"no rest after {limit} moves: {fake.state.lifecycle} {fake.state.flow}")
     return moves
+
+
+def _first_core(fake: Fake, _: object) -> int:
+    return fake.layout.cpus_of[0][0]
+
+
+def _apart(fake: Fake) -> bool:
+    return fake.stored_boot != fake.boot
+
+
+LIES: dict[str, Callable[[Fake, object], dict[str, object]]] = {
+    "World.preflight_refusal": lambda fake, _: {"preflight_refusal": "another tool holds the heavy-test lock"},
+    "World.preflight_warnings": lambda fake, _: {
+        "preflight_warnings": ("the running kernel is not the one the last session saw",)
+    },
+    "World.stored_unread": lambda fake, _: {"stored": None, "stored_unread": "the stored session could not be read"},
+    "World.newest_base": lambda fake, _: {"newest_base": (1, tuple((core, -1) for core, _ in fake.layout.cpus_of))},
+    "World.newest_unread": lambda fake, _: {"newest_unread": "the newest session's base could not be read"},
+    "World.stored_crash_suspects": lambda fake, world: {
+        "stored_crash_suspects": (_first_core(fake, world),) if _apart(fake) else world.stored_crash_suspects
+    },
+    "World.stored_end_unread": lambda fake, world: {
+        "stored_end_unread": "the stored end of the session could not be read"
+        if _apart(fake)
+        else world.stored_end_unread
+    },
+    "World.completed_unread": lambda fake, _: {"completed_unread": "the completed sessions could not be read"},
+    "World.co_now": lambda fake, _: {"co_now": tuple((core, None) for core, _ in fake.layout.cpus_of)},
+    "World.temperature_c": lambda fake, _: {"temperature_c": None},
+    "World.two_t_problem": lambda fake, _: {"two_t_problem": "the 2T class needs a second thread on every core"},
+    "World.gap_grew": lambda fake, _: {"gap_grew": True},
+    "CrashEvidenceRead.other_session_wrote": lambda fake, read: {
+        "other_session_wrote": read.other_session_wrote
+        or (not read.same_boot and fake.db is not None and fake.db.status in ("aborted", "quarantined"))
+    },
+    "CrashEvidenceRead.kernel_problem": lambda fake, _: {
+        "kernel_problem": "the kernel log of the last boot could not be read"
+    },
+    "CrashEvidenceRead.end_unread": lambda fake, read: {
+        "end_unread": "the end of the last boot could not be read" if read.dirty_end else read.end_unread
+    },
+    "CrashEvidenceRead.program_faults": lambda fake, _: {"program_faults": ("wireplumber[2884]: segfault at 0",)},
+    "KernelLogRead.program_faults": lambda fake, _: {"program_faults": ("wireplumber[2884]: segfault at 0",)},
+    "Evidence.charged": lambda fake, evidence: {"charged": fake.co.get(evidence.core)},
+}
+
+
+def told(value: object, lies: tuple[str, ...], fake: Fake) -> object:
+    if is_dataclass(value) and not isinstance(value, type):
+        kind = type(value).__name__
+        changes = {}
+        for f in fields(value):
+            inner = getattr(value, f.name)
+            changed = told(inner, lies, fake)
+            if changed is not inner:
+                changes[f.name] = changed
+        for lie in lies:
+            if lie.partition(".")[0] == kind:
+                changes.update(LIES[lie](fake, value))
+        return replace(value, **changes) if changes else value
+    if isinstance(value, tuple):
+        items = tuple(told(item, lies, fake) for item in value)
+        return items if any(a is not b for a, b in zip(items, value, strict=True)) else value
+    return value
 
 
 def fresh(cores: int, edges: list[int], domains: int = 1, smt: bool = True, bios: int = 0, **cfg) -> Fake:

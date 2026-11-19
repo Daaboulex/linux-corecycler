@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import ctypes
@@ -17,6 +18,7 @@ import tempfile
 import time
 import traceback
 import tracemalloc
+import typing
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,20 +29,31 @@ from hypothesis import strategies as st
 
 from corecycler.engine.detector import ProgramFault, ProgramFaults
 from corecycler.history.db import JournalRow
+from corecycler.tuner.machine import session as session_module
 from corecycler.tuner.machine.session import ALLCORE_LOADS, HELD
 from corecycler.tuner.machine.types import (
     HELD_STATUSES,
+    ContinuationDue,
     ContinueOnSetup,
+    Event,
     FailContext,
+    InternalError,
+    KernelLogRead,
     Lifecycle,
     Load,
+    Mode,
     PauseReason,
     RestartOnSetup,
     Stage,
+    Start,
     ValidateProfile,
+    WorkerReported,
+    World,
 )
-from corecycler.tuner.orders import Method, order_problem
+from corecycler.tuner.orders import Method, default_method, order_problem
+from tests import _tuner_world
 from tests._tuner_world import (
+    LIES,
     Abort,
     Broken,
     Close,
@@ -91,7 +104,14 @@ FAULTS = (
     "named_unowned",
     "skipped",
     "crash_mce_between",
+    "runner_raised",
+    "kernel_unreadable",
+    "kernel_mce",
+    "ccd_map_unknown",
+    "co_range_unknown",
+    "tjmax_read",
 )
+BETWEEN_RUNS = ("ccd_map_unknown", "co_range_unknown", "tjmax_read")
 FOREIGN_FAULTS = ProgramFaults(
     100_000_000_000,
     (
@@ -109,21 +129,69 @@ FOREIGN_FAULTS = ProgramFaults(
 )
 
 
+def next_id(fake: Fake) -> int:
+    return max(fake.state.session_id or 0, fake.db.session_id if fake.db is not None else 0) + 1
+
+
+def held_id(fake: Fake) -> int:
+    return fake.db.session_id if fake.db is not None else fake.state.session_id or 1
+
+
+def started(fake: Fake, acknowledged: bool = True, **changes) -> Start:
+    method = default_method(fake.config.selected, dict(fake.layout.domain_of))
+    return Start(replace(fake.config, **{"method": method, **changes}), next_id(fake), 7, acknowledged=acknowledged)
+
+
+def first_selected(fake: Fake) -> int:
+    return fake.config.selected[0]
+
+
+PRESSES: dict[str, typing.Callable[[Fake], object]] = {
+    "start": lambda fake: started(fake),
+    "start_unacknowledged": lambda fake: started(fake, acknowledged=False),
+    "start_knob_below_floor": lambda fake: started(fake, coarse_step=0),
+    "start_fine_above_coarse": lambda fake: started(fake, fine_step=fake.config.coarse_step + 1),
+    "start_offset_outside_the_cpu": lambda fake: started(fake, max_offset=-1000),
+    "start_core_started_twice": lambda fake: started(
+        fake, starts=((first_selected(fake), -1), (first_selected(fake), -1))
+    ),
+    "start_outside_the_offset": lambda fake: started(
+        fake, starts=((first_selected(fake), fake.config.max_offset - 1),)
+    ),
+    "start_cooling_inverted": lambda fake: started(fake, cool_min_s=fake.config.cool_cap_s + 1),
+    "start_stage_seconds_missing": lambda fake: started(fake, stage_seconds=()),
+    "start_no_cores": lambda fake: started(fake, selected=(), starts=()),
+    "start_core_selected_twice": lambda fake: started(fake, selected=(first_selected(fake), first_selected(fake))),
+    "start_unmapped_core": lambda fake: started(fake, selected=(*fake.config.selected, 99), method=Method.SEQUENTIAL),
+    "start_alternate": lambda fake: started(fake, method=Method.ALTERNATE),
+    "start_shaper": lambda fake: started(fake, mode=Mode.SHAPER),
+    "resume": lambda fake: Resume(held_id(fake), child_id=next_id(fake)),
+    "resume_to_abort": lambda fake: Resume(held_id(fake), abort=True),
+    "resume_another": lambda fake: Resume(held_id(fake) + 1, child_id=next_id(fake) + 1),
+    "reengage": lambda fake: Resume(held_id(fake), reengage=True),
+    "validate": lambda fake: ValidateProfile(held_id(fake)),
+    "continue": lambda fake: ContinueOnSetup(next_id(fake)),
+    "restart": lambda fake: RestartOnSetup(next_id(fake), acknowledged=True),
+    "restart_unacknowledged": lambda fake: RestartOnSetup(next_id(fake)),
+    "pause": lambda fake: PauseRequest(),
+    "abort": lambda fake: Abort(),
+    "close": lambda fake: Close(),
+}
+LATE: dict[str, typing.Callable[[Fake], object]] = {
+    "report": lambda fake: WorkerReported(-1, Report(Group.PASS, 1.0)),
+    "timer": lambda fake: ContinuationDue(-1),
+    "kernel_log": lambda fake: KernelLogRead(-1),
+    "runner_error": lambda fake: InternalError("the test runner raised RuntimeError('late')"),
+}
+TOLD = {"lie": LIES, "press": PRESSES, "late": LATE}
+
+
 def clone(fake: Fake) -> Fake:
     twin = copy.copy(fake)
-    twin.co = dict(fake.co)
-    twin.resident = dict(fake.resident)
-    twin.failed_at = set(fake.failed_at)
-    twin.failed_allcore = set(fake.failed_allcore)
-    twin.failed_vectors = set(fake.failed_vectors)
-    twin.failed_twice = set(fake.failed_twice)
-    twin.failed_slots = set(fake.failed_slots)
-    twin.stock_fail_owed = set(fake.stock_fail_owed)
-    twin.superseded = set(fake.superseded)
-    twin.outside = set(fake.outside)
-    twin.behind = set(fake.behind)
-    twin.faults = copy.copy(fake.faults)
-    twin.owed = set(fake.owed)
+    for name in field_names(Fake):
+        value = getattr(fake, name)
+        if isinstance(value, dict | set | list) or (is_dataclass(value) and type(value).__hash__ is None):
+            setattr(twin, name, copy.copy(value))
     twin.log = []
     return twin
 
@@ -212,6 +280,12 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault in ("crash_mce", "crash_shared") and fake.worker is None:
             continue
+        if fault == "runner_raised" and fake.worker is None:
+            continue
+        if fault in ("kernel_unreadable", "kernel_mce") and not (
+            fake.worker is None and fake.timer is not None and fake.state.session_id in fake.unread
+        ):
+            continue
         if fault == "paused_hot" and (fake.worker is None or fake.worker.spec.load is not Load.HOT):
             continue
         if fault == "named_unowned" and (fake.worker is None or fake.worker.spec.load not in ALLCORE_LOADS):
@@ -226,9 +300,13 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault in ("close", "crash") and s.lifecycle is Lifecycle.IDLE:
             continue
-        if fault in ("refuse", "dbfail", "hot") and s.lifecycle is not Lifecycle.RUNNING:
+        if fault in ("refuse", "hot") and s.lifecycle is not Lifecycle.RUNNING:
+            continue
+        if fault == "dbfail" and s.lifecycle not in (Lifecycle.RUNNING, Lifecycle.IDLE):
             continue
         if fault in ("setup", "kernel") and s.lifecycle in (Lifecycle.RUNNING, Lifecycle.PAUSING):
+            continue
+        if fault in BETWEEN_RUNS and s.lifecycle is not Lifecycle.IDLE:
             continue
         if fault == "outside" and not (
             s.lifecycle is Lifecycle.RUNNING
@@ -244,10 +322,22 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
         ):
             continue
         out.append((fault, spent))
+    for family, table in TOLD.items():
+        if budget.get(family, 0) <= 0 or budget["total"] <= 0:
+            continue
+        spent = {**budget, family: budget[family] - 1, "total": budget["total"] - 1}
+        out.extend((f"{family}:{name}", spent) for name in table)
     return out
 
 
 def act(fake: Fake, move: str) -> None:
+    family, _, name = move.partition(":")
+    if family == "lie":
+        fake.lies = (*fake.lies, name)
+        return
+    if family in TOLD:
+        fake.post(TOLD[family][name](fake))
+        return
     worker_spec = fake.worker.spec if fake.worker is not None else None
     match move:
         case "deliver":
@@ -336,6 +426,19 @@ def act(fake: Fake, move: str) -> None:
             fake.deliver(Report(Group.SILICON, worker_spec.seconds, named=(unowned,)))
         case "skipped":
             fake.deliver(Report(Group.PASS, 0.0, skipped="injected"))
+        case "ccd_map_unknown":
+            fake.layout = replace(fake.layout, domain_of=tuple((core, None) for core, _ in fake.layout.domain_of))
+            fake.setup = tuple(sorted({**dict(fake.setup), "ccd map": "unknown"}.items()))
+        case "co_range_unknown":
+            fake.co_range = None
+        case "tjmax_read":
+            fake.tjmax_c = 89.0
+        case "runner_raised":
+            fake.raise_in_runner()
+        case "kernel_unreadable":
+            fake.fire(problem="injected")
+        case "kernel_mce":
+            fake.fire(evidence=(Evidence(fake.layout.cpus_of[0][0], False),))
         case "crash_mce_between":
             fake.crash(evidence=tuple(Evidence(core, False) for core, _ in fake.state.baseline))
         case _:
@@ -469,7 +572,12 @@ def walk_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
     while stack:
         node, left, path, number, run = stack.pop()
         where = place(node)
-        for child, after, trail in expand(survey, node, left, path):
+        here = state_key(node, left)
+
+        def same(child: Fake, after: dict[str, int], here: tuple = here) -> bool:
+            return state_key(child, after) == here
+
+        for child, after, trail in expand(survey, node, left, path, same):
             own = trail[-1] in MACHINE_MOVES
             k = state_key(child, after)
             reached = ids.get(k)
@@ -599,6 +707,7 @@ def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: in
 
 TAKEN_AT_ONCE = 4096
 SWITCH_S = 0.0001
+LOWEST_PRIORITY = 19
 
 
 def packed(items: list) -> bytes:
@@ -622,6 +731,7 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
     if os.getppid() == 1:
         return
+    os.nice(LOWEST_PRIORITY - os.nice(0))
     sys.setswitchinterval(SWITCH_S)
     SHARED.clear()
     for inbox in inboxes:
@@ -646,7 +756,11 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
                     number = ids[k] = (index, len(ids))
                     fresh += 1
                     where = place(node)
-                    for child, after, trail in expand(survey, node, left, path):
+
+                    def same(child: Fake, after: dict[str, int], k: tuple = k) -> bool:
+                        return owner(child, after, len(inboxes)) == index and state_key(child, after) == k
+
+                    for child, after, trail in expand(survey, node, left, path, same):
                         own = trail[-1] in MACHINE_MOVES
                         if own and run >= LONGEST_RUN:
                             raise ran_too_long(run + 1, trail)
@@ -677,17 +791,16 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
 
 
 def expand(
-    survey: Survey, node: Fake, left: dict[str, int], path: tuple[str, ...]
+    survey: Survey,
+    node: Fake,
+    left: dict[str, int],
+    path: tuple[str, ...],
+    same: typing.Callable[[Fake, dict[str, int]], bool],
 ) -> list[tuple[Fake, dict[str, int], tuple[str, ...]]]:
     survey.states += 1
     options = moves(node, left)
     if not options:
-        leaf = node.state.lifecycle.value
-        if node.state.pause is not None:
-            leaf += ":" + node.state.pause.reason.value
-        survey.leaves[leaf] = survey.leaves.get(leaf, 0) + 1
-        if not settled(node):
-            raise Broken(f"a future ends at rest in {leaf}, neither completed nor quarantined: {path}")
+        rest(survey, node, path)
         return []
     children = []
     for move, after in options:
@@ -714,12 +827,29 @@ def expand(
         if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None:
             survey.crashed.add(node.state.session_id)
         children.append((child, after, (*path, move)))
+    if not any(trail[-1] in MACHINE_MOVES or not same(child, after) for child, after, trail in children):
+        rest(survey, node, path)
+        return []
     return children
+
+
+def rest(survey: Survey, node: Fake, path: tuple[str, ...]) -> None:
+    leaf = node.state.lifecycle.value
+    if node.state.pause is not None:
+        leaf += ":" + node.state.pause.reason.value
+    survey.leaves[leaf] = survey.leaves.get(leaf, 0) + 1
+    if not settled(node):
+        raise Broken(f"a future ends at rest in {leaf}, neither completed nor quarantined: {path}")
+
+
+AT_REST = {"completed", "quarantined", "idle", *(f"paused:{reason.value}" for reason in PauseReason)}
 
 
 def settled(fake: Fake) -> bool:
     if fake.state.lifecycle in (Lifecycle.COMPLETED, Lifecycle.QUARANTINED):
         return True
+    if fake.state.lifecycle is Lifecycle.PAUSED:
+        return fake.co == fake.bios
     if fake.state.lifecycle is not Lifecycle.IDLE:
         return False
     if fake.db is None:
@@ -728,7 +858,7 @@ def settled(fake: Fake) -> bool:
         if fake.boot != fake.stored_boot:
             return fake.co == fake.bios
         return all(fake.co.get(r.core) == r.value for r in fake.db.cores)
-    return fake.db.status == "quarantined"
+    return fake.db.status == "quarantined" or fake.co == fake.bios
 
 
 def tiny(cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored, ...] = (), **cfg) -> Fake:
@@ -738,7 +868,7 @@ def tiny(cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored
         domains,
         max_offset=cfg.pop("max_offset", -6),
         k_1t=cfg.pop("k_1t", 2),
-        wait_between_cores_s=0.0,
+        wait_between_cores_s=cfg.pop("wait_between_cores_s", 0.0),
         hot_seconds=1.0,
         bisect_seconds=1.0,
         stage_seconds=(("burst", 1.0), ("warm", 1.0), ("idle", 1.0)),
@@ -770,6 +900,7 @@ ONE_OF_EACH = {
         "named_unowned",
         "skipped",
         "crash_mce_between",
+        *BETWEEN_RUNS,
     )
 }
 
@@ -829,10 +960,20 @@ def test_a_loop_fails_the_walk_only_when_the_machine_makes_it_alone(monkeypatch)
     here = sys.modules[__name__]
     monkeypatch.setattr(here, "act", lambda fake, move: None)
     monkeypatch.setattr(here, "moves", lambda fake, budget: [("resume", budget)])
+    monkeypatch.setattr(here, "settled", lambda fake: True)
     survey = explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
-    assert (survey.states, survey.taken) == (1, {"resume": 1})
+    assert (survey.states, survey.taken, survey.leaves) == (1, {"resume": 1}, {"running": 1})
     monkeypatch.setattr(here, "moves", lambda fake, budget: [("deliver", budget)])
     with pytest.raises(Broken, match=r"a loop of the machine's own steps.*deliver"):
+        explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.rest")
+def test_a_future_whose_every_outside_move_changes_nothing_is_judged_at_rest(monkeypatch):
+    here = sys.modules[__name__]
+    monkeypatch.setattr(here, "act", lambda fake, move: None)
+    monkeypatch.setattr(here, "moves", lambda fake, budget: [("resume", budget), ("press:start", budget)])
+    with pytest.raises(Broken, match="a future ends at rest in running"):
         explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
 
 
@@ -867,6 +1008,107 @@ def test_the_longest_run_of_the_machine_s_own_steps_is_read_from_the_whole_graph
     assert judge_own_steps(chain[:-1]) == LONGEST_RUN
     with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
         judge_own_steps(chain)
+
+
+def calls(path: Path) -> list[ast.Call]:
+    return [node for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call)]
+
+
+def built_fields(kind: type) -> set[str]:
+    named: set[str] = set()
+    for path in (Path(_tuner_world.__file__), Path(__file__)):
+        for call in calls(path):
+            name = call.func.id if isinstance(call.func, ast.Name) else None
+            if name == kind.__name__:
+                named |= set(field_names(kind)[: len(call.args)])
+            if name == kind.__name__:
+                named |= {word.arg for word in call.keywords if word.arg is not None}
+    return named | {name.partition(".")[2] for name in GIVEN_BY_MOVES if name.partition(".")[0] == kind.__name__}
+
+
+GIVEN_BY_MOVES = {"Report.program_faults": "program_fault"}
+
+
+def test_every_value_a_move_gives_is_given_by_a_move_the_walk_has():
+    assert set(GIVEN_BY_MOVES.values()) <= set(FAULTS)
+
+
+def read_by_the_machine() -> set[str]:
+    machine = Path(session_module.__file__).parent
+    return {
+        node.attr
+        for path in machine.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Attribute)
+    }
+
+
+def events_built(paths: typing.Iterable[Path]) -> set[str]:
+    named = set()
+    for path in paths:
+        for call in calls(path):
+            func = call.func
+            named.add(func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else "")
+    return named & {kind.__name__ for kind in typing.get_args(Event)}
+
+
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_event_the_program_sends_the_tuner_is_sent_by_the_simulated_world():
+    program = Path(session_module.__file__).parents[2]
+    sent = events_built(path for path in program.rglob("*.py") if "machine" not in path.parts)
+    assert sent - events_built([Path(_tuner_world.__file__), Path(__file__)]) == set()
+    assert {"Start", "Resume", "WorkerReported", "KernelLogRead", "InternalError"} <= sent
+
+
+@pytest.mark.parametrize("kind", (World, Report, Evidence, *typing.get_args(Event)), ids=lambda kind: kind.__name__)
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_field_the_tuner_reads_is_given_by_the_simulated_world_or_named_as_a_lie(kind):
+    lied = {name.partition(".")[2] for name in LIES if name.partition(".")[0] == kind.__name__}
+    assert set(field_names(kind)) & read_by_the_machine() - built_fields(kind) - lied == set()
+
+
+@pytest.mark.parametrize("family", sorted(TOLD))
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_future_of_every_outside_input_comes_to_rest_and_breaks_no_rule(family):
+    budget = {family: 1, "crash": 1, "crash_mce": 1, "pause": 1, "setup": 1, "total": 2}
+    survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+    assert {name for name in TOLD[family] if survey.taken.get(f"{family}:{name}", 0) == 0} == set()
+
+
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_future_of_a_lie_told_before_a_press_comes_to_rest_and_breaks_no_rule():
+    survey = explore(tiny(1, [-3]), {"lie": 1, "press": 1, "crash": 1, "setup": 1, "total": 3}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+
+
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_future_of_a_session_hinted_by_a_completed_one_with_no_usable_value_comes_to_rest():
+    done = tiny(2, [-3, -2], 2)
+    run_to_rest(done, 10_000)
+    zeroed = replace(done.db, cores=tuple(replace(r, value=0) for r in done.db.cores))
+    survey = explore(tiny(2, [-3, -2], 2, completed=(zeroed,)), {"crash": 1, "total": 1}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+
+
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_future_of_a_session_that_cools_between_cores_comes_to_rest():
+    fake = tiny(2, [-3, -2], 2, wait_between_cores_s=1.0)
+    survey = explore(fake, {"lie": 1, "hot": 1, "total": 1}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+
+
+@pytest.mark.req("EXPLORER.inputs")
+def test_every_future_of_a_cpu_whose_facts_change_between_two_runs_of_the_program_comes_to_rest():
+    budget = {**{fact: 1 for fact in BETWEEN_RUNS}, "crash": 1, "pause": 1, "total": 2}
+    survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+    assert {fact for fact in BETWEEN_RUNS if survey.taken.get(fact, 0) == 0} == set()
 
 
 class StuckWorld(Fake):
@@ -995,7 +1237,7 @@ def test_every_future_of_a_tiny_cpu_ends_completed_or_quarantined_and_breaks_no_
     fake.stacks = stacks
     survey = explore(fake, {**ONE_OF_EACH, "total": total}, cap=2_000_000)
     assert survey.states > 100
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1017,7 +1259,7 @@ def test_every_future_of_a_cpu_whose_all_core_loads_fail_reaches_a_rest(edges, h
     fake.edges_hot = hot
     fake.edges_transient = transient
     survey = explore(fake, {**ONE_OF_EACH, "total": 1}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1026,7 +1268,7 @@ def test_every_future_of_a_cpu_whose_all_core_loads_fail_reaches_a_rest(edges, h
 def test_every_future_of_an_unnamed_soak_failure_bisects_it_and_completes_short_of_the_failed_vector(fault):
     survey = explore(tiny(2, [-3, -2], 2), {fault: 1, "total": 1}, cap=2_000_000)
     assert Stage.SOAK in survey.bisected
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1037,7 +1279,7 @@ def test_every_future_of_a_soak_failure_whose_bisection_fails_in_two_groups_comp
         assert fake.progress()
     survey = explore(fake, {"false_fail": 3, "total": 3}, cap=2_000_000)
     assert Stage.SOAK in survey.bisected
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1049,7 +1291,7 @@ def test_no_future_of_three_crashes_from_a_soak_watch_or_a_first_live1_test_comp
         assert fake.progress()
     survey = explore(fake, {"crash": 3, "total": 3}, cap=2_000_000)
     assert stage in survey.bisected
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1059,7 +1301,7 @@ def test_every_future_of_a_crash_inside_a_quick_group_runs_the_rest_of_its_bisec
     fake.edges_hot = {0: 0, 1: 0, 2: 0}
     survey = explore(fake, {"crash": 1, "crash_mce": 1, "crash_shared": 1, "total": 1}, cap=2_000_000)
     assert survey.quick_crashes > 0
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1069,7 +1311,7 @@ def test_no_dead_boot_between_the_slots_of_an_all_core_bisection_moves_a_core_th
     fake.edges_hot = {0: 0, 1: 0}
     survey = explore(fake, {"crash_mce_between": 1, "total": 1}, cap=2_000_000)
     assert BETWEEN_SLOTS in survey.reached
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1086,7 +1328,7 @@ def test_no_dead_boot_after_the_stock_slot_of_a_live1_begun_bisection_moves_a_co
     fake.deliver()
     survey = explore(fake, {"crash_mce_between": 1, "total": 1}, cap=2_000_000)
     assert BETWEEN_SLOTS in survey.reached
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1094,7 +1336,7 @@ def test_no_dead_boot_after_the_stock_slot_of_a_live1_begun_bisection_moves_a_co
 def test_no_future_tightens_at_or_past_an_all_core_vector_whose_failure_was_a_one_off():
     survey = explore(tiny(2, [-4, -3], 2), {"false_fail": 1, "total": 1}, cap=2_000_000)
     assert {Stage.STEADY, Stage.TRANSIENT} <= survey.tightened_after_one_off
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1110,7 +1352,7 @@ def test_no_future_of_an_aborted_database_failure_reads_its_lost_verdict_into_a_
     fake.post(Abort())
     survey = explore(fake, {"start": 1, "crash": 1, "total": 2}, cap=2_000_000)
     assert survey.crashed == {1, 2}
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1118,7 +1360,7 @@ def test_every_future_of_a_cpu_whose_memory_lanes_fail_reaches_a_rest():
     fake = tiny(2, [-3, -2], 2)
     fake.edges_memory = {0: -2, 1: -1}
     survey = explore(fake, {**ONE_OF_EACH, "total": 1}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1144,7 +1386,7 @@ def test_every_future_of_a_validation_with_two_faults_left_completes_owing_nothi
     run_to_rest(fake, 10_000)
     survey = explore(fake, {**dict.fromkeys(faults, 1), "validate": 1, "total": 3}, cap=2_000_000)
     assert reach <= survey.reached
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1152,7 +1394,7 @@ def test_every_future_of_a_validation_with_two_faults_left_completes_owing_nothi
 def test_no_future_runs_a_test_on_a_setup_changed_while_the_session_was_away():
     budget = {"setup": 2, "kernel": 1, "pause": 2, "crash": 1, "close": 1, "abort": 1, "validate": 1, "total": 3}
     survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
     assert survey.by_itself > 0
 
@@ -1161,7 +1403,7 @@ def test_no_future_runs_a_test_on_a_setup_changed_while_the_session_was_away():
 def test_a_session_continued_or_restarted_on_a_new_setup_never_runs_its_parent_again():
     budget = {"setup": 1, "kernel": 1, "pause": 1, "crash": 1, "continue": 1, "restart": 1, "total": 3}
     survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
     assert survey.by_itself > 0
 
@@ -1169,7 +1411,7 @@ def test_a_session_continued_or_restarted_on_a_new_setup_never_runs_its_parent_a
 @pytest.mark.req("KERNEL.explorer")
 def test_every_future_of_a_session_carried_onto_two_fresh_kernels_reaches_a_rest():
     survey = explore(tiny(2, [-3, -2], 2), {"kernel": 2, "pause": 2, "total": 4}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
     assert survey.by_itself > 0
 
@@ -1177,7 +1419,7 @@ def test_every_future_of_a_session_carried_onto_two_fresh_kernels_reaches_a_rest
 def test_no_future_resumes_round_a_power_state_changed_while_the_session_was_away():
     budget = {"profile": 2, "pause": 2, "crash": 1, "abort": 1, "close": 1, "total": 3}
     survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1185,7 +1427,7 @@ def test_no_future_resumes_round_a_power_state_changed_while_the_session_was_awa
 def test_no_future_resumes_over_a_co_another_tool_wrote_while_the_session_was_paused():
     budget = {"outside": 2, "pause": 2, "crash": 1, "dbfail": 1, "total": 3}
     survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1193,7 +1435,7 @@ def test_no_future_resumes_over_a_co_another_tool_wrote_while_the_session_was_pa
 def test_every_future_of_a_quarantined_session_re_engaged_on_proven_ground_reaches_a_rest():
     fake = tiny(2, [-6, -4], 2, max_offset=-6, starts=((0, -5), (1, -5)))
     survey = explore(fake, {"crash": 3, "reengage": 1, "total": 4}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert survey.taken["reengage"] > 0
     assert "completed" in survey.leaves
 
@@ -1209,14 +1451,14 @@ def test_every_future_of_a_session_started_from_a_completed_sessions_values_reac
     assert (1, -3) in unfaulted.failed_at
     assert [(r.core, r.value, r.start) for r in unfaulted.db.cores] == [(0, -3, -2), (1, -1, 0)]
     survey = explore(fake, {**ONE_OF_EACH, "total": 1}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
 @pytest.mark.req("PROGRAM_FAULT.explorer")
 def test_no_transition_of_any_future_reads_the_program_faults_a_report_carries():
     survey = explore(tiny(2, [-3, -2], 2), {"program_fault": 2, "crash": 1, "pause": 1, "total": 3}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
     assert survey.taken["program_fault"] > 0
 
@@ -1224,7 +1466,7 @@ def test_no_transition_of_any_future_reads_the_program_faults_a_report_carries()
 @pytest.mark.req("ENTRY_READS.3", "U27")
 def test_an_outside_write_while_running_is_caught_before_the_next_test():
     survey = explore(tiny(2, [-3, -2], 2), {"outside": 2, "pause": 1, "total": 2}, cap=2_000_000)
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
 
@@ -1238,7 +1480,7 @@ def test_every_future_with_a_deeper_fault_budget():
         cap=cap,
     )
     print(f"\nreachable states {survey.states}, leaves {survey.leaves}")
-    assert set(survey.leaves) <= {"completed", "quarantined", "idle"}
+    assert set(survey.leaves) <= AT_REST
 
 
 @st.composite
