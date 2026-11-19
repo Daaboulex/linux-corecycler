@@ -52,6 +52,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "TCH", "TID251"]
 source = ["corecycler"]
 branch = false
 omit = ["*/main.py"]
+concurrency = ["thread", "multiprocessing"]
 
 [tool.coverage.report]
 exclude_lines = [

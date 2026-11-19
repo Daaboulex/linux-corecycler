@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+import contextlib
 import copy
+import ctypes
+import fcntl
 import functools
+import hashlib
+import multiprocessing
 import os
+import pickle
+import queue
+import signal
 import sys
+import tempfile
+import time
+import traceback
 from dataclasses import dataclass, field, fields, is_dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -41,6 +54,9 @@ from tests._tuner_world import (
     run_to_rest,
     start,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 FAULTS = (
     "thermal",
@@ -328,7 +344,19 @@ class Survey:
     tightened_after_one_off: set[Stage] = field(default_factory=set)
     crashed: set[int] = field(default_factory=set)
     reached: set[str] = field(default_factory=set)
+    own_steps: int = 0
     longest_own_run: int = 0
+
+    def add(self, other: Survey) -> None:
+        for f in fields(self):
+            mine, theirs = getattr(self, f.name), getattr(other, f.name)
+            if isinstance(mine, int):
+                setattr(self, f.name, mine + theirs)
+            elif isinstance(mine, dict):
+                for name, count in theirs.items():
+                    mine[name] = mine.get(name, 0) + count
+            else:
+                mine |= theirs
 
 
 MACHINE_MOVES = frozenset({"deliver", "fire"})
@@ -412,7 +440,11 @@ def judge_own_steps(edges: list[tuple]) -> int:
     return run
 
 
-def explore(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
+def too_many(cap: int) -> Broken:
+    return Broken(f"more than {cap} reachable states: the machine may not be bounded")
+
+
+def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
     survey = Survey()
     ids = {state_key(fake, budget): 0}
     machine: list[tuple] = []
@@ -432,9 +464,197 @@ def explore(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
             if own:
                 machine.append((number, reached, trail[-1], where))
         if survey.states > cap:
-            raise Broken(f"more than {cap} reachable states: the machine may not be bounded")
+            raise too_many(cap)
+    survey.own_steps = len(machine)
     survey.longest_own_run = judge_own_steps(machine)
     return survey
+
+
+def owner(fake: Fake, left: dict[str, int], processes: int) -> int:
+    s = fake.state
+    seen_from = (
+        fake.now,
+        fake.temperature,
+        sorted(fake.co.items()),
+        s.lifecycle.value,
+        s.session_id,
+        s.flow and s.flow.stage.value,
+        len(fake.journal),
+        fake.boot,
+        sorted(left.items()),
+    )
+    return int.from_bytes(hashlib.blake2b(repr(seen_from).encode(), digest_size=8).digest()) % processes
+
+
+PROCESSES_PER_WALK = int(os.environ.get("TUNER_WALK_PROCESSES", "8"))
+GRACE_S = 5.0
+PR_SET_PDEATHSIG = 1
+
+
+def explore(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
+    if PROCESSES_PER_WALK < 1:
+        raise ValueError(f"TUNER_WALK_PROCESSES is {PROCESSES_PER_WALK}: a walk needs at least one process")
+    cores = len(os.sched_getaffinity(0))
+    processes = min(cores, PROCESSES_PER_WALK)
+    with walk_slot(cores // processes):
+        return explore_on_cores(fake, budget, cap, processes)
+
+
+@contextlib.contextmanager
+def walk_slot(slots: int) -> Iterator[None]:
+    folder = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    handles = [(folder / f"corecycler-walk-{index}.lock").open("a") for index in range(slots)]
+    try:
+        while True:
+            for handle in handles:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+            time.sleep(0.1)
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: int) -> Survey:
+    context = multiprocessing.get_context("forkserver")
+    context.set_forkserver_preload([__name__])
+    inboxes = [context.Queue() for _ in range(processes)]
+    results = context.Queue()
+    in_flight_and_walked = context.Array("q", [1, 0])
+    stop = context.Event()
+    inboxes[owner(fake, budget, processes)].put(packed([(fake, budget, (), None, 0)]))
+    walkers = [
+        context.Process(target=walk_share, args=(index, inboxes, results, in_flight_and_walked, stop, cap), daemon=True)
+        for index in range(processes)
+    ]
+    survey = Survey()
+    machine: list[tuple] = []
+    failures: list[tuple[str, bool]] = []
+    try:
+        for walker in walkers:
+            walker.start()
+        waiting = set(range(processes))
+
+        def receive(item: tuple) -> None:
+            index, share, edges, failure, broken = item
+            waiting.discard(index)
+            if failure is not None:
+                failures.append((failure, broken))
+                return
+            survey.add(share)
+            machine.extend(edges)
+
+        while waiting:
+            try:
+                receive(results.get(timeout=1.0))
+            except queue.Empty:
+                ended = [index for index in sorted(waiting) if walkers[index].exitcode is not None]
+                while True:
+                    try:
+                        receive(results.get_nowait())
+                    except queue.Empty:
+                        break
+                for index in ended:
+                    if index in waiting:
+                        code = walkers[index].exitcode
+                        failures.append((f"walk process {index} ended with code {code} before it reported", False))
+                        waiting.discard(index)
+                        stop.set()
+    finally:
+        stop.set()
+        for walker in walkers:
+            if walker.pid is not None:
+                walker.join(GRACE_S)
+                if walker.is_alive():
+                    walker.kill()
+                    walker.join()
+    if failures:
+        failure, broken = failures[0]
+        raise Broken(failure) if broken else RuntimeError(failure)
+    survey.own_steps = len(machine)
+    survey.longest_own_run = judge_own_steps(machine)
+    return survey
+
+
+TAKEN_AT_ONCE = 4096
+SWITCH_S = 0.0001
+
+
+def packed(items: list) -> bytes:
+    return pickle.dumps(items, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def taken(inbox) -> list | None:
+    try:
+        items = pickle.loads(inbox.get(timeout=0.05))
+    except queue.Empty:
+        return None
+    while len(items) < TAKEN_AT_ONCE:
+        try:
+            items += pickle.loads(inbox.get_nowait())
+        except queue.Empty:
+            break
+    return items
+
+
+def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, cap: int) -> None:
+    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+    if os.getppid() == 1:
+        return
+    sys.setswitchinterval(SWITCH_S)
+    for inbox in inboxes:
+        inbox.cancel_join_thread()
+    survey = Survey()
+    ids: dict[tuple, tuple[int, int]] = {}
+    machine: list[tuple] = []
+    try:
+        while not stop.is_set():
+            batch = taken(inboxes[index])
+            if batch is None:
+                with in_flight_and_walked.get_lock():
+                    if in_flight_and_walked[0] == 0:
+                        break
+                continue
+            outgoing: dict[int, list] = {}
+            fresh = 0
+            for node, left, path, parent, run in batch:
+                k = state_key(node, left)
+                number = ids.get(k)
+                if number is None:
+                    number = ids[k] = (index, len(ids))
+                    fresh += 1
+                    where = place(node)
+                    for child, after, trail in expand(survey, node, left, path):
+                        own = trail[-1] in MACHINE_MOVES
+                        if own and run >= LONGEST_RUN:
+                            raise ran_too_long(run + 1, trail)
+                        outgoing.setdefault(owner(child, after, len(inboxes)), []).append(
+                            (child, after, trail, (number, where), run + 1 if own else 0)
+                        )
+                if parent is not None and path[-1] in MACHINE_MOVES:
+                    machine.append((parent[0], number, path[-1], parent[1]))
+            sending = {target: packed(items) for target, items in outgoing.items()}
+            with in_flight_and_walked.get_lock():
+                in_flight_and_walked[0] += sum(map(len, outgoing.values())) - len(batch)
+                in_flight_and_walked[1] += fresh
+                walked = in_flight_and_walked[1]
+            if walked > cap:
+                raise too_many(cap)
+            for target, blob in sending.items():
+                inboxes[target].put(blob)
+    except Broken as broken:
+        stop.set()
+        results.put((index, None, None, str(broken), True))
+        return
+    except Exception:
+        stop.set()
+        results.put((index, None, None, traceback.format_exc(), False))
+        return
+    results.put((index, survey, machine, None, True))
 
 
 def expand(
@@ -590,11 +810,11 @@ def test_a_loop_fails_the_walk_only_when_the_machine_makes_it_alone(monkeypatch)
     here = sys.modules[__name__]
     monkeypatch.setattr(here, "act", lambda fake, move: None)
     monkeypatch.setattr(here, "moves", lambda fake, budget: [("resume", budget)])
-    survey = explore(tiny(1, [-3]), {"total": 0}, cap=100)
+    survey = explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
     assert (survey.states, survey.taken) == (1, {"resume": 1})
     monkeypatch.setattr(here, "moves", lambda fake, budget: [("deliver", budget)])
     with pytest.raises(Broken, match=r"a loop of the machine's own steps.*deliver"):
-        explore(tiny(1, [-3]), {"total": 0}, cap=100)
+        explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
 
 
 @pytest.mark.req("EXPLORER.loops")
@@ -608,7 +828,7 @@ def test_a_loop_of_the_machine_s_own_steps_fails_the_walk_when_the_walk_first_en
     monkeypatch.setattr(sys.modules[__name__], "moves", offered)
     monkeypatch.setattr(sys.modules[__name__], "act", toggled)
     with pytest.raises(Broken, match=r"a loop of the machine's own steps.*deliver"):
-        explore(tiny(1, [-3]), {"total": 0}, cap=100)
+        explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
 
 
 @pytest.mark.req("EXPLORER.loops")
@@ -619,7 +839,7 @@ def test_a_machine_that_runs_on_by_itself_stops_the_walk_past_the_longest_run(mo
     monkeypatch.setattr(sys.modules[__name__], "moves", lambda fake, budget: [("fire", budget)])
     monkeypatch.setattr(sys.modules[__name__], "act", counted)
     with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
-        explore(tiny(1, [-3]), {"total": 0}, cap=10 * LONGEST_RUN)
+        explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=10 * LONGEST_RUN)
 
 
 @pytest.mark.req("EXPLORER.loops")
@@ -628,6 +848,78 @@ def test_the_longest_run_of_the_machine_s_own_steps_is_read_from_the_whole_graph
     assert judge_own_steps(chain[:-1]) == LONGEST_RUN
     with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
         judge_own_steps(chain)
+
+
+class StuckWorld(Fake):
+    def deliver(self, report: Report | None = None) -> None:
+        return
+
+    def fire(self) -> None:
+        return
+
+
+class RunawayWorld(Fake):
+    def deliver(self, report: Report | None = None) -> None:
+        self.epoch += 1
+
+    def fire(self) -> None:
+        self.epoch += 1
+
+
+class DyingWorld(Fake):
+    def deliver(self, report: Report | None = None) -> None:
+        os._exit(3)
+
+    def fire(self) -> None:
+        os._exit(3)
+
+
+class UnpackableWorld(Fake):
+    def deliver(self, report: Report | None = None) -> None:
+        self.marker = lambda: None
+
+    def fire(self) -> None:
+        self.marker = lambda: None
+
+
+def recast(fake: Fake, kind: type[Fake]) -> Fake:
+    return kind(**{name: getattr(fake, name) for name in field_names(Fake)})
+
+
+@pytest.mark.req("EXPLORER.loops", "EXPLORER.parallel")
+def test_both_walks_fail_on_a_machine_that_loops_or_runs_on_by_itself():
+    for walk in (explore_in_one_process, explore):
+        with pytest.raises(Broken, match=r"a loop of the machine's own steps"):
+            walk(recast(tiny(1, [-3]), StuckWorld), {"total": 0}, cap=100)
+        with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
+            walk(recast(tiny(1, [-3]), RunawayWorld), {"total": 0}, cap=10 * LONGEST_RUN)
+
+
+@pytest.mark.req("EXPLORER.parallel")
+def test_a_walk_process_that_dies_or_cannot_send_a_state_ends_the_walk_with_its_reason():
+    with pytest.raises(RuntimeError, match=r"walk process \d+ ended with code 3 before it reported"):
+        explore(recast(tiny(1, [-3]), DyingWorld), {"total": 0}, cap=100)
+    with pytest.raises(RuntimeError, match=r"(?i)pickle"):
+        explore(recast(tiny(1, [-3]), UnpackableWorld), {"total": 0}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.parallel")
+def test_the_walk_on_every_core_finds_exactly_what_the_walk_in_one_process_finds():
+    budget = {**ONE_OF_EACH, "total": 1}
+    one = explore_in_one_process(tiny(2, [-6, -1]), budget, cap=2_000_000)
+    every = explore(tiny(2, [-6, -1]), budget, cap=2_000_000)
+    assert every == one
+    assert one.states > 1000
+    assert one.own_steps > 1000
+    assert one.longest_own_run > 0
+
+
+@pytest.mark.req("EXPLORER.parallel")
+def test_the_walk_on_every_core_stops_where_the_walk_in_one_process_stops():
+    budget = {**ONE_OF_EACH, "total": 1}
+    for walk in (explore_in_one_process, explore):
+        with pytest.raises(Broken, match="more than 500 reachable states"):
+            walk(tiny(2, [-6, -1]), budget, cap=500)
 
 
 @pytest.mark.parametrize(

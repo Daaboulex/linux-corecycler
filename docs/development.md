@@ -85,7 +85,9 @@ checks its rules, among them:
 
 To run: `pytest tests/test_tuner_futures.py -m "not slow" -v`. Without the marker filter
 the deeper fault budget runs too, sized by `TUNER_FUTURES_FAULTS` and `TUNER_FUTURES_CAP`.
-`TUNER_FUZZ_EXAMPLES` sets how many random futures run.
+`TUNER_FUZZ_EXAMPLES` sets how many random futures run. `TUNER_WALK_PROCESSES` sets how many
+processes one walk spreads over; walks share the cores in slots of that size, so a lower number
+runs more walks side by side.
 
 ### Adding Tests for New CPU Generations
 

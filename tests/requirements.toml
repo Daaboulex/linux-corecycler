@@ -5590,3 +5590,8 @@ proof = "built"
 id = "EXPLORER.loops"
 statement = "Every step a walk takes by the machine alone, a worker's report or a timer, is an edge of one graph read after the walk: a cycle in it, or a run of more than 2000 such steps, fails the walk, since that machine never comes to rest without an outside action, and a walk stops at once when it meets such a run. A loop that needs a resume is walked past. The graph is read after the walk, so the order the walk took cannot change the verdict."
 proof = "built"
+
+[[requirement]]
+id = "EXPLORER.parallel"
+statement = "A walk runs on TUNER_WALK_PROCESSES processes, 8 unless set, in one of as many slots as the cores hold walks of that size, taken through lock files in the user's runtime directory, so several walks share the cores without crowding them: each state has one owner process, chosen by a digest of what the state holds, which walks it once and hands each child to the child's owner, and the walk ends when no state is left in flight. It finds the same states, leaves, rule results, steps of the machine alone and longest run of them as the walk in one process, stops at the same cap, and fails on the same loop or runaway. A walk process that dies or cannot send a state ends the walk with its reason, and every walk process is stopped however the walk ends, its parent killed included."
+proof = "built"
