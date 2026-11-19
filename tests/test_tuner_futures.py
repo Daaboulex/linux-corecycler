@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
+import tracemalloc
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -144,18 +145,25 @@ def field_names(kind: type) -> tuple[str, ...]:
     return tuple(f.name for f in fields(kind))
 
 
+SHARED: dict = {}
+
+
+def shared(value: object) -> object:
+    return SHARED.setdefault(value, value)
+
+
 def keyed(value: object) -> object:
     kind = type(value)
     if kind.__hash__ is not None:
-        return value
+        return shared(value)
     if isinstance(value, dict):
-        return frozenset((k, keyed(v)) for k, v in value.items())
+        return shared(frozenset((k, keyed(v)) for k, v in value.items()))
     if isinstance(value, set):
-        return frozenset(keyed(v) for v in value)
+        return shared(frozenset(keyed(v) for v in value))
     if isinstance(value, list):
-        return tuple(keyed(v) for v in value)
+        return shared(tuple(keyed(v) for v in value))
     if is_dataclass(kind):
-        return (kind, *(keyed(getattr(value, name)) for name in field_names(kind)))
+        return shared((kind, *(keyed(getattr(value, name)) for name in field_names(kind))))
     return value
 
 
@@ -445,6 +453,7 @@ def too_many(cap: int) -> Broken:
 
 
 def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
+    SHARED.clear()
     survey = Survey()
     ids = {state_key(fake, budget): 0}
     machine: list[tuple] = []
@@ -606,6 +615,7 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
     if os.getppid() == 1:
         return
     sys.setswitchinterval(SWITCH_S)
+    SHARED.clear()
     for inbox in inboxes:
         inbox.cancel_join_thread()
     survey = Survey()
@@ -901,6 +911,17 @@ def test_a_walk_process_that_dies_or_cannot_send_a_state_ends_the_walk_with_its_
         explore(recast(tiny(1, [-3]), DyingWorld), {"total": 0}, cap=100)
     with pytest.raises(RuntimeError, match=r"(?i)pickle"):
         explore(recast(tiny(1, [-3]), UnpackableWorld), {"total": 0}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.memory")
+def test_a_walk_holds_a_state_in_under_3_kib():
+    tracemalloc.start()
+    try:
+        survey = explore_in_one_process(tiny(2, [-3, -2], 2), {"crash": 1, "pause": 1, "total": 2}, cap=2_000_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak / survey.states < 3 * 1024
 
 
 @pytest.mark.req("EXPLORER.parallel")
