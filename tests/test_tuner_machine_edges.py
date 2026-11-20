@@ -1763,7 +1763,7 @@ def test_a_resume_that_finds_only_the_kernel_changed_continues_under_it_and_supe
     child = fake.state
     assert (child.session_id, child.lifecycle, child.setup) == (2, Lifecycle.RUNNING, KERNEL_K2)
     assert (child.cores, child.flow.allcore.floors) == (parent.cores, parent.flow.allcore.floors)
-    assert (fake.superseded, fake.db.session_id) == ({1}, 2)
+    assert (set(fake.superseded), fake.db.session_id) == ({1}, 2)
     [said] = [line for line in fake.log if line.startswith("continued: ")]
     assert said.startswith(
         "continued: the kernel changed (K1 to K2): session 2 continues session 1 under it by itself; "
@@ -1793,7 +1793,7 @@ def test_any_other_change_with_or_without_the_kernel_still_pauses_as_setup_chang
         Lifecycle.PAUSED,
         PauseReason.SETUP_CHANGED,
     )
-    assert (fake.superseded, fake.db.session_id) == (set(), 1)
+    assert (set(fake.superseded), fake.db.session_id) == (set(), 1)
 
 
 @pytest.mark.req("KERNEL.boot")
@@ -1938,7 +1938,7 @@ def test_a_kernel_change_that_cannot_be_read_in_full_pauses_instead_of_continuin
         Lifecycle.PAUSED,
         PauseReason.SETUP_CHANGED,
     )
-    assert fake.superseded == set()
+    assert set(fake.superseded) == set()
 
 
 def four_cores_in_their_final_pass_on_k2():

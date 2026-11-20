@@ -5598,7 +5598,7 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.parallel"
-statement = "A walk runs on TUNER_WALK_PROCESSES processes, 8 unless set, in one of as many slots as the cores hold walks of that size, taken through lock files in the user's runtime directory, so several walks share the cores without crowding them, each walk process at the lowest CPU priority, so the walks take only the cores the other tests leave free: each state has one owner process, chosen by a digest of what the state holds, which walks it once and hands each child to the child's owner, and the walk ends when no state is left in flight. It finds the same states, leaves, rule results, steps of the machine alone and longest run of them as the walk in one process, stops at the same cap, and fails on the same loop or runaway. A walk process that dies or cannot send a state ends the walk with its reason, and every walk process is stopped however the walk ends, its parent killed included."
+statement = "A walk runs on TUNER_WALK_PROCESSES processes, 8 unless set, in one of as many slots as the cores hold walks of that size, taken through lock files in the user's runtime directory, so several walks share the cores without crowding them, each walk process at the lowest CPU priority, so the walks take only the cores the other tests leave free: each state has one owner process, chosen by a digest of what the state holds, which walks it once and hands each child to the child's owner, and the walk ends when no state is left in flight. It finds the same states, leaves, rule results, steps of the machine alone and longest run of them as the walk in one process, stops at the same cap, and fails on the same loop or runaway. A walk process that dies or cannot send a state ends the walk with its reason, and every walk process is stopped however the walk ends, its parent killed included; the walk ends at the first broken rule a process reports, without waiting for a process that is held, and every process left is stopped."
 proof = "built"
 
 [[requirement]]
@@ -5613,10 +5613,20 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.inputs"
-statement = "Every event the program sends the tuner, read from its sources outside the machine, is sent by the simulated world, and every field of the world and of each event the tuner reads is given by the simulated world or named as a lie it can tell, and a lie, a press of any button in any state, and an event that arrives late with an old token are moves of the walk; every future of each comes to rest and breaks no rule."
+statement = "Every event the program sends the tuner, read from its sources outside the machine, is sent by the simulated world, and every field of the world and of each event the tuner reads is given by the simulated world or named as a lie it can tell, and a lie, a press of any button in any state, and an event that arrives late with an old token are moves of the walk. Each button starts its own process, whose memory starts empty; a signal reaches only a process still running; the boot resume comes once per boot; and between two runs the BIOS, kernel, power profile, BIOS CO, CCD map, CO range, database and kernel log can change. Every future of each comes to rest and breaks no rule."
 proof = "built"
 
 [[requirement]]
 id = "EXPLORER.rest"
-statement = "A state whose every move is an outside action that changes nothing, such as a resume refused for good, is at rest and is judged as one: it must be completed or quarantined, idle with nothing applied, or paused waiting for the user with every core at its BIOS value; a session left held after its resumes are refused passes only with every core at its BIOS value."
+statement = "A move that changes nothing but the budget left is not walked on, since every future after it is a future of the state before it; a state whose every move is an outside action that changes nothing, such as a resume refused for good, is at rest and is judged as one: it must be completed or quarantined, idle with nothing applied, or paused waiting for the user or aborted by the user, with every core at its BIOS value, or completed in an earlier run and sent to stock with a stock marker after its database failed; a session left held after its resumes are refused passes only with every core at its BIOS value. A rest where the program still waits for a test, a timer or a kept worker fails, since that program never ends, and every session a later run can read keeps each core value inside its range and above its fail bound."
+proof = "built"
+
+[[requirement]]
+id = "EXPLORER.coverage"
+statement = "The walk alone runs every line and both sides of every branch of the tuner's machine and its round order, measured by the walk-reaches-every-branch check; a line it never runs is named in tests/walk-coverage.toml with the reason a correct machine never runs it, as is a branch side it never takes, and a name that no longer matches a line fails, so code added to the machine joins the walk or names why it cannot."
+proof = "built"
+
+[[requirement]]
+id = "EXPLORER.resumes"
+statement = "Only a session a crash left running resumes by itself, as the boot service resumes it; a resume of a paused or aborted session is the user's, and a future holds at most three, after which a session still paused is at rest and judged as one, so a pause that comes back after every resume cannot run a walk without end."
 proof = "built"

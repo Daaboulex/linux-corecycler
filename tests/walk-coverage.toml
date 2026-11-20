@@ -1,0 +1,71 @@
+[tool.coverage.run]
+source = ["corecycler.tuner.machine", "corecycler.tuner.orders"]
+branch = true
+concurrency = ["thread", "multiprocessing"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+skip_covered = true
+exclude_also = [
+  'if TYPE_CHECKING:',
+  'raise TypeError\(f"no transition for',
+  'raise ValueError\("only a session can be stored"\)',
+  'raise ValueError\(f"a lost verdict has no stage rule',
+  'raise ValueError\(f"a crash with a core in test has no flow rule',
+  'raise ValueError\("illegal session state: "',
+  '^\s*yield "',
+  'raise KeyError\(f"core \{core\} is not owned by this session"\)',
+  'has no test to pass in phase',
+  'has no test to fail in phase',
+  'raise ValueError\(problem\)',
+  'is owed a test but is not one of the class',
+  'is outside a round of',
+  'refused="a session is held: pause or abort it first"',
+  'refused="the session is running"',
+  'if s\.session_id != e\.session_id:',
+  '^ {8}if _database_paused\(s\):',
+  'if s\.pause is not None and s\.pause\.reason is PauseReason\.RESUMING:',
+  'resuming = replace\(s, pause=Pause\(PauseReason\.RESUMING',
+  'return Transition\(resuming, \(ReadCrashEvidence',
+  'return "only a session paused as setup_changed can continue or restart under a new setup"',
+  '(?<=def _smu_refused\(s: SessionState, e: SmuRefused\) -> Transition:\n)    if s\.lifecycle not in HELD:',
+  'if s\.lifecycle is Lifecycle\.PAUSED and s\.pause is not None and s\.pause\.reason is not PauseReason\.RESUMING:',
+  'if s\.lifecycle is not Lifecycle\.PAUSED or s\.pause is None or s\.pause\.reason is not PauseReason\.RESUMING:',
+  '^    if _database_paused\(s\):$',
+  '(?<=def on_crash\(rec: CoreRecord, cfg: MachineConfig\) -> CoreStep:\n    v = rec\.value\n)    if v == 0:',
+  '^    if outside:\n(?=        core, value = outside\[0\])',
+]
+partial_also = ['if ev\.charged is not None:']
+
+[walk.unreachable]
+'if TYPE_CHECKING:' = "imports for type checkers, never run"
+'raise TypeError\(f"no transition for' = "every event type of Event has its own case in transition"
+'raise ValueError\("only a session can be stored"\)' = "stored is called only for a state that holds a session"
+'raise ValueError\(f"a lost verdict has no stage rule' = "every stage that can lose a verdict has a rule in _stale_fail"
+'raise ValueError\(f"a crash with a core in test has no flow rule' = "every stage that can run a test has a rule in _flow_crash"
+'raise ValueError\("illegal session state: "' = "raised only when _state_problems finds a broken state, which a correct transition never builds"
+'^\s*yield "' = "each names one way a session state can be broken, which a correct transition never builds"
+'raise KeyError\(f"core \{core\} is not owned by this session"\)' = "a record is asked only for a core the session selected"
+'has no test to pass in phase' = "a pass reaches a core only while it has a test in flight"
+'has no test to fail in phase' = "a fail reaches a core only while it has a test in flight"
+'raise ValueError\(problem\)' = "round_sequence runs only after order_problem found no problem, at Start and again at every resume"
+'is owed a test but is not one of the class' = "a core is owed a test only by the class that tested it"
+'is outside a round of' = "the round cursor only moves inside its round"
+'refused="a session is held: pause or abort it first"' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'refused="the session is running"' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'if s\.session_id != e\.session_id:' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'^ {8}if _database_paused\(s\):' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'if s\.pause is not None and s\.pause\.reason is PauseReason\.RESUMING:' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'resuming = replace\(s, pause=Pause\(PauseReason\.RESUMING' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'return Transition\(resuming, \(ReadCrashEvidence' = "every Start, Resume and Validate Profile is the first event of its own process, which finds the session idle"
+'return "only a session paused as setup_changed can continue or restart under a new setup"' = "Continue and Restart are sent only when their process comes to rest paused as setup_changed"
+'(?<=def _smu_refused\(s: SessionState, e: SmuRefused\) -> Transition:\n)    if s\.lifecycle not in HELD:' = "a refused write answers the CO write of the transition just taken, and every transition that writes the CO leaves the session running"
+'if s\.lifecycle is Lifecycle\.PAUSED and s\.pause is not None and s\.pause\.reason is not PauseReason\.RESUMING:' = "a refused write answers the CO write of the transition just taken, and every transition that writes the CO leaves the session running"
+'if s\.lifecycle is not Lifecycle\.PAUSED or s\.pause is None or s\.pause\.reason is not PauseReason\.RESUMING:' = "the crash evidence is read as the very next event after the resume that asked for it, which leaves the session resuming"
+'^    if _database_paused\(s\):$' = "a session paused for the database writes nothing more to it, so no later database failure reaches it"
+'(?<=def on_crash\(rec: CoreRecord, cfg: MachineConfig\) -> CoreStep:\n    v = rec\.value\n)    if v == 0:' = "its one caller, the crash conviction, returns before it for a core at 0"
+
+'^    if outside:\n(?=        core, value = outside\[0\])' = "every test vector holds values inside the range and above each fail bound: the planner builds no other, and the stored reader refuses a record that holds one"
+[walk.one_way]
+'if ev\.charged is not None:' = "every record judged against an owned core was charged first: placed in this boot, charged to its core's value when the last boot ended, or set aside unjudged"

@@ -115,6 +115,7 @@ def kept_rows(rows: tuple[JournalRow, ...]) -> tuple[JournalRow, ...]:
 class Faults:
     refuse_writes: int = 0
     fail_commits: int = 0
+    slow_stops: int = 0
 
 
 @dataclass
@@ -158,13 +159,14 @@ class Fake:
     edges_transient: dict[int, int] | None = None
     names_cores: bool = False
     edges_memory: dict[int, int] | None = None
+    edges_endurance: dict[int, int] | None = None
     memory_skip: str = ""
     crash_note: tuple[tuple[Evidence, ...], bool] = ((), False)
     journal: tuple[JournalRow, ...] = ()
     journal_seq: int = 0
     dead_suspects: tuple[int, ...] = ()
-    proven: dict[int, frozenset[int]] = field(default_factory=dict)
-    superseded: set[int] = field(default_factory=set)
+    proven: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    superseded: dict[int, Stored] = field(default_factory=dict)
     outside: set[int] = field(default_factory=set)
     completed: tuple[Stored, ...] = ()
     crashed_bisect: bool = False
@@ -173,6 +175,14 @@ class Fake:
     epoch: int = 0
     unread: set[int] = field(default_factory=set)
     lies: tuple[str, ...] = ()
+    dead_co: dict[int, int] = field(default_factory=dict)
+    then: str | None = None
+    boot_resume_due: bool = False
+    clean_ends: frozenset[int] = frozenset()
+    cools: bool = True
+    logged: tuple[tuple[int, Evidence], ...] = ()
+    slept: bool = False
+    lingering: InFlight | None = None
 
     def __post_init__(self) -> None:
         if not self.co:
@@ -182,7 +192,7 @@ class Fake:
         return World(
             bios_co=tuple(sorted(self.bios.items())),
             resident=tuple(sorted(self.resident.items())),
-            gap_grew=self.gap_grew,
+            gap_grew=self.gap_grew or self.slept,
             power=self.power,
             setup=self.setup,
             tjmax_c=self.tjmax_c,
@@ -202,19 +212,23 @@ class Fake:
         )
 
     def proven_newest_first(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
-        kept = [row for row in reversed(self.journal) if row.survived and not row.retracted]
-        cores = sorted({row.core_id for row in kept})
-        return tuple((core, tuple(row.value for row in kept if row.core_id == core)) for core in cores)
+        return tuple((core, values) for core, values in sorted(self.proven.items()) if values)
 
-    def post(self, event) -> None:
+    def survived(self, core: int, value: int) -> None:
+        self.proven = {**self.proven, core: (value, *(v for v in self.proven.get(core, ()) if v != value))}
+
+    def post(self, event) -> str | None:
         queue = deque([event])
         lies, self.lies = self.lies, ()
+        refused = None
         while queue:
             ev = queue.popleft()
             before = self.state
             world = self.world()
             if isinstance(ev, Start | ContinueOnSetup | RestartOnSetup | ValidateProfile):
                 world = replace(world, bios_co=tuple((core, self.co.get(core)) for core, _ in self.layout.cpus_of))
+            if isinstance(ev, Resume | ValidateProfile) and ev.session_id in self.superseded:
+                world = replace(world, stored=self.superseded[ev.session_id], proven=())
             if lies:
                 world, ev = told(world, lies, self), told(ev, lies, self)
             try:
@@ -225,6 +239,9 @@ class Fake:
             self.handling = type(ev).__name__
             if isinstance(ev, CrashEvidenceRead) and result.state.lifecycle is Lifecycle.RUNNING and self.outside:
                 raise Broken(f"resumed over an outside write on cores {sorted(self.outside)}")
+            if isinstance(ev, CrashEvidenceRead):
+                self.dead_co = {}
+            refused = result.refused or refused
             stored_before = self.db
             follow = self.run(before, result)
             self.state = result.state
@@ -258,6 +275,42 @@ class Fake:
             elif self.stopped is not None:
                 stopped, self.stopped = self.stopped, None
                 queue.append(self.returned(stopped, cut=True))
+        return refused
+
+    def new_process(self) -> None:
+        self.state = SessionState()
+        self.resident = {}
+        self.slept = False
+        self.worker = None
+        self.stopped = None
+        self.timer = None
+        self.last_report = None
+        self.unread = set()
+        self.then = None
+        self.lingering = None
+
+    def reboot(self) -> None:
+        self.new_process()
+        self.clean_ends = self.clean_ends | {self.boot}
+        self.journal = ()
+        self.boot += 1
+        self.co = dict(self.bios)
+        self.resident = {}
+        self.outside = set()
+        self.boot_resume_due = True
+
+    def abort_unread(self) -> None:
+        session = self.db.session_id
+        rows = [row for row in self.journal if row.session_id == session]
+        taken = bool(rows) and any(
+            row.session_id != session and row.id > max(own.id for own in rows) for row in self.journal
+        )
+        for core in () if taken else sorted({row.core_id for row in rows}):
+            self.co[core] = 0
+            self.resident[core] = 0
+        self.db = replace(self.db, status="aborted")
+        if self.marker is not None and self.marker[1] == session:
+            self.marker = None
 
     def run(self, before: SessionState, result: Transition):
         acting = result.state if result.state.session_id is not None else before
@@ -287,12 +340,12 @@ class Fake:
                 if self.faults.refuse_writes > 0:
                     self.faults.refuse_writes -= 1
                     self.resident[core] = None
-                    self.journaled(core, value, confirmed=False)
+                    self.journaled(state.session_id, core, value, confirmed=False)
                     return SmuRefused(core, value, "injected refusal")
                 self.co[core] = value
                 self.resident[core] = value
                 self.outside.discard(core)
-                self.journaled(core, value, confirmed=True)
+                self.journaled(state.session_id, core, value, confirmed=True)
             case RevertAll(values=values, journal=journal):
                 if journal and self.handling == "DatabaseFailed":
                     raise Broken("the database-failure handler journaled its revert into the failed database")
@@ -303,9 +356,13 @@ class Fake:
                     self.resident[core] = value
                     self.outside.discard(core)
                     if journal:
-                        self.journaled(core, value, confirmed=True)
+                        self.journaled(state.session_id, core, value, confirmed=True)
             case StopWorker(token=token):
-                if self.worker is not None and self.worker.token == token:
+                if self.worker is not None and self.worker.token == token and self.faults.slow_stops > 0:
+                    self.faults.slow_stops -= 1
+                    self.lingering = self.worker
+                    self.worker = None
+                elif self.worker is not None and self.worker.token == token:
                     cut = None if state.pause is None else state.pause.cut
                     self.stopped = self.worker if cut == self.worker else None
                     self.worker = None
@@ -334,7 +391,7 @@ class Fake:
                     return DatabaseFailed("injected database failure")
                 if self.db is None or parent.session_id != self.db.session_id or parent.status != "superseded":
                     raise Broken(f"superseded {parent.session_id} ({parent.status}), not the stored session")
-                self.superseded.add(parent.session_id)
+                self.superseded = {**self.superseded, parent.session_id: parent}
                 self.landed(parent.session_id, child.session_id)
                 self.db = child
                 self.journal = ()
@@ -342,9 +399,11 @@ class Fake:
                     self.forget_session()
                 else:
                     self.epoch += 1
+                    self.proven = {core: (min(values),) for core, values in self.proven.items() if values}
                 self.stored_boot = self.boot
             case StartWorker(token=token, spec=spec):
                 self.check_start(state, spec)
+                self.slept = False
                 self.worker = InFlight(token, spec)
             case Schedule(token=token, seconds=seconds):
                 self.timer = (token, self.now + seconds)
@@ -359,9 +418,10 @@ class Fake:
                     raise Broken(f"values marked survived after a report that proves nothing: {rep}")
                 self.mark_survived(set(exclude))
             case ReadCrashEvidence(session_id=session, child_id=child_id):
-                dirty = self.stored_boot != self.boot
-                read = self.stored_boot if dirty else self.boot
-                if not dirty:
+                elsewhere = self.stored_boot != self.boot
+                dirty = elsewhere and self.stored_boot not in self.clean_ends
+                read = self.stored_boot if elsewhere else self.boot
+                if not elsewhere:
                     self.unread.add(session)
                 if self.marker == (read, session) and (session, read) not in self.behind:
                     raise Broken(
@@ -369,12 +429,15 @@ class Fake:
                         "not fall behind or has been stored since"
                     )
                 evidence, shared = self.crash_note if dirty else ((), False)
+                dead = tuple(ev for boot, ev in self.logged if elsewhere and boot == read)
+                this = tuple(ev for boot, ev in self.logged if boot == self.boot)
+                evidence, self.logged = (*dead, *evidence, *this), ()
                 self.crash_note = ((), False)
                 suspects = self.dead_suspects if dirty else ()
                 self.dead_suspects = ()
                 return CrashEvidenceRead(
                     dirty_end=dirty,
-                    same_boot=not dirty,
+                    same_boot=not elsewhere,
                     was_running=self.db is not None and self.db.status == "running",
                     stale_db=self.marker == (read, session),
                     shared_uncorrected=shared,
@@ -382,7 +445,7 @@ class Fake:
                     evidence=evidence,
                     co_now=tuple((core, self.co.get(core)) for core, _ in self.layout.cpus_of),
                     last_written=()
-                    if dirty
+                    if elsewhere
                     else tuple(sorted({row.core_id: row.value for row in self.journal if row.confirmed}.items())),
                     marked_now=self.marker == (self.boot, session),
                     child_id=child_id,
@@ -544,7 +607,8 @@ class Fake:
             finals = {r.core: r.value for r in s.cores}
             if self.stacked(finals):
                 raise Broken(f"completed with values {finals} that fail together")
-            for edges in (self.edges_hot, self.edges_transient, self.edges_memory):
+            endurance = self.edges_endurance if s.config.endurance else None
+            for edges in (self.edges_hot, self.edges_transient, self.edges_memory, endurance):
                 if edges is not None and any(finals[core] < edges[core] for core in finals):
                     raise Broken(f"completed with values {finals} that fail an all-core load")
             for vector, *_ in self.failed_allcore:
@@ -560,6 +624,13 @@ class Fake:
                     raise Broken(f"completed with core {r.core} at {r.value}, past its true edge {edge}")
                 if r.phase is not Phase.PROVEN:
                     raise Broken(f"completed with core {r.core} still {r.phase}")
+                if r.fb is not None and r.value <= r.fb:
+                    raise Broken(f"completed with core {r.core} at {r.value}, at or past its fail bound {r.fb}")
+                failed = [value for core, value in self.failed_at if core == r.core and value != 0]
+                if failed and r.value <= max(failed):
+                    raise Broken(
+                        f"completed with core {r.core} at {r.value}, at or past its failed test at {max(failed)}"
+                    )
                 if self.co.get(r.core) != r.value:
                     raise Broken(f"completed but core {r.core} sits at {self.co.get(r.core)}, not {r.value}")
 
@@ -573,6 +644,10 @@ class Fake:
             (lane is None or lane in lanes) and sum(abs(vector.get(core, 0)) for core in cores) > limit
             for lanes, cores, limit in self.stacks
         )
+
+    def stage_of(self, spec) -> Stage:
+        flow = self.state.flow
+        return flow.bisect.entry if spec.stage is Stage.BISECT and flow is not None and flow.bisect else spec.stage
 
     def verdict_for(self, spec) -> Report:
         vector = dict(spec.vector)
@@ -589,6 +664,8 @@ class Fake:
             return Report(Group.SILICON, spec.seconds, named=failing)
         if load in ("hot", "burst", "warm", "idle"):
             edges = (self.edges_hot if load == "hot" else self.edges_transient) or self.edges
+            if self.edges_endurance is not None and self.stage_of(spec) is Stage.ENDURANCE:
+                edges = self.edges_endurance
             failing = tuple(core for core, value in vector.items() if value < edges[core])
             if not failing and not self.stacked(vector):
                 return Report(Group.PASS, spec.seconds)
@@ -653,12 +730,14 @@ class Fake:
             None,
         )
 
-    def journaled(self, core: int, value: int, confirmed: bool) -> None:
-        envelope = self.proven.get(core, frozenset())
+    def journaled(self, session: int, core: int, value: int, confirmed: bool) -> None:
+        envelope = self.proven.get(core, ())
         survived = value == 0 or (bool(envelope) and value >= min(envelope))
         self.journal_seq += 1
-        row = JournalRow(self.journal_seq, 1, core, value, str(self.boot), None, confirmed, survived, False, "")
+        row = JournalRow(self.journal_seq, session, core, value, str(self.boot), None, confirmed, survived, False, "")
         self.journal = kept_rows((*self.journal, row))
+        if survived:
+            self.survived(core, value)
 
     def mark_survived(self, exclude: set[int]) -> None:
         latest = {row.core_id: row.id for row in self.journal}
@@ -668,15 +747,13 @@ class Fake:
             if latest[row.core_id] == row.id and row.confirmed and row.core_id not in exclude
         ]
         self.journal = tuple(replace(row, survived=True) if row in marked else row for row in self.journal)
-        proven = dict(self.proven)
         for row in marked:
-            proven[row.core_id] = proven.get(row.core_id, frozenset()) | {row.value}
-        self.proven = proven
+            self.survived(row.core_id, row.value)
 
     def retract(self, st: Stored) -> None:
         bounds = {r.core: r.fb for r in st.cores}
         self.proven = {
-            core: frozenset(v for v in values if bounds.get(core) is None or v > bounds[core])
+            core: tuple(v for v in values if bounds.get(core) is None or v > bounds[core])
             for core, values in self.proven.items()
         }
 
@@ -698,11 +775,11 @@ class Fake:
         self.worker = None
         self.post(InternalError("the test runner raised RuntimeError('injected')"))
 
-    def crash(self, evidence: tuple[Evidence, ...] = (), shared: bool = False) -> None:
+    def crash(self, evidence: tuple[Evidence, ...] = (), shared: bool = False, blamed: bool = True) -> None:
         st = self.db
         if st is not None and st.status == "running" and st.flow is not None and st.flow.validating == held(st):
             self.owed.add(None)
-        if self.worker is not None and remembered(self.worker.spec) and not shared:
+        if self.worker is not None and remembered(self.worker.spec) and blamed and not shared:
             self.failed_allcore.add(replay_of(self.worker.spec, self.epoch))
             self.failed_once_more(self.worker.spec)
         if self.worker is not None and self.worker.spec.stage is Stage.BISECT:
@@ -711,10 +788,14 @@ class Fake:
         self.crash_note = (evidence, shared)
         self.dead_suspects = tuple(sorted(crash_suspects(resident_at_death(self.journal), -1)))
         self.journal = ()
-        self.state = SessionState(next_token=self.state.next_token)
+        self.state = SessionState()
         self.worker = None
         self.timer = None
         self.unread = set()
+        self.then = None
+        self.boot_resume_due = True
+        self.dead_co = dict(self.co)
+        self.lingering = None
         self.boot += 1
         self.co = dict(self.bios)
         self.resident = {}
@@ -780,7 +861,9 @@ LIES: dict[str, Callable[[Fake, object], dict[str, object]]] = {
     },
     "CrashEvidenceRead.program_faults": lambda fake, _: {"program_faults": ("wireplumber[2884]: segfault at 0",)},
     "KernelLogRead.program_faults": lambda fake, _: {"program_faults": ("wireplumber[2884]: segfault at 0",)},
-    "Evidence.charged": lambda fake, evidence: {"charged": fake.co.get(evidence.core)},
+    "Evidence.charged": lambda fake, evidence: {"charged": fake.dead_co.get(evidence.core, fake.co.get(evidence.core))},
+    "World.bios_co": lambda fake, _: {"bios_co": tuple((core, None) for core, _ in fake.layout.cpus_of)},
+    "CrashEvidenceRead.co_now": lambda fake, _: {"co_now": tuple((core, None) for core, _ in fake.layout.cpus_of)},
 }
 
 

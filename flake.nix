@@ -278,6 +278,16 @@
                 package = "corecycler";
               };
 
+              walk-reaches-every-branch = b.default.overridePythonAttrs (_: {
+                pname = "corecycler-walk";
+                checkPhase = ''
+                  runHook preCheck
+                  python scripts/fit.py -- -m "not slow" -p no:cacheprovider tests/test_tuner_futures.py \
+                    --cov --cov-config=tests/walk-coverage.toml --cov-report=term-missing
+                  runHook postCheck
+                '';
+              });
+
               package-source-holds-no-rule-file = b.pkgs.runCommand "package-source-holds-no-rule-file" { } ''
                 for outside in AGENTS.md CONTRIBUTING.md CHANGELOG.md SECURITY.md .github flake.lock flake.nix; do
                   if [ -e ${b.default.src}/$outside ]; then

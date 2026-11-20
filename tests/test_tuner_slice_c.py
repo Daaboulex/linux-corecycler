@@ -646,7 +646,7 @@ def test_a_quarantined_session_re_engaged_never_tightens_at_or_past_a_vector_it_
     remembered = [dict(vector) for vector in fake.state.failed_vectors]
     assert remembered == [failed, stepped(failed, (0, 1)), stepped(stepped(failed, (0, 1)), (0, 1))]
     assert (values(fake), fake.state.cleared_vectors) == ({0: 0, 1: 0}, ())
-    assert len([line for line in fake.log if line.startswith("loosened: ")]) == 1
+    assert any(line.startswith("reengaged: ") and "(proven)" in line for line in fake.log)
 
 
 @pytest.mark.req("L12.failed", "D118.cleared")
