@@ -550,13 +550,20 @@ def stored_from_json(raw: dict, *, continued: bool) -> Stored:
     baseline = _pairs(raw["baseline"])
     config = config_from_json(raw["config"])
     failed, cleared, clearable = _remembered_from_json(raw, baseline)
+    cores = tuple(CoreRecord(**{**core, "phase": Phase(core["phase"])}) for core in raw["cores"])
+    for rec in cores:
+        if type(rec.value) is not int or not rec.inside(rec.value, config.max_offset):
+            raise ValueError(
+                f"the stored core {rec.core}'s value is {rec.value!r}, not an integer in {config.max_offset}..0 "
+                f"above its fail bound {rec.fb}"
+            )
     return Stored(
         session_id=raw["session_id"],
         status=raw["status"],
         config=config,
         seed=raw["seed"],
         baseline=baseline,
-        cores=tuple(CoreRecord(**{**core, "phase": Phase(core["phase"])}) for core in raw["cores"]),
+        cores=cores,
         flow=_flow_from_json(raw["flow"], continued, config),
         resume_streak=raw["resume_streak"],
         incidents=_incidents(raw["incidents"]),

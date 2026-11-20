@@ -5655,8 +5655,23 @@ def as_written(r: LiveRig) -> tuple:
         (NO_BASE_CO, "KeyError('base_co')"),
         ("'{'", "JSONDecodeError("),
         ("json_set(machine_json, '$.flow.allcore', json('[1]'))", "AttributeError("),
+        ("json_set(machine_json, '$.cores[0].value', -9)", "ValueError(\"the stored core 0's value is -9, not an"),
+        ("json_set(machine_json, '$.cores[0].value', 1)", "ValueError(\"the stored core 0's value is 1, not an"),
+        ("json_set(machine_json, '$.cores[0].value', -2.5)", "ValueError(\"the stored core 0's value is -2.5, not"),
+        (
+            "json_set(machine_json, '$.cores[0].fb', json_extract(machine_json, '$.cores[0].value'))",
+            "ValueError(\"the stored core 0's value is ",
+        ),
     ],
-    ids=["no-base-co", "malformed-json", "allcore-a-list"],
+    ids=[
+        "no-base-co",
+        "malformed-json",
+        "allcore-a-list",
+        "value-past-the-range",
+        "value-above-0",
+        "value-not-an-integer",
+        "value-at-its-fail-bound",
+    ],
 )
 @pytest.mark.parametrize("flag", ["--resume", "--continue", "--restart", "--validate"])
 def test_a_command_on_a_session_whose_stored_state_cannot_be_read_is_refused_by_name_and_writes_nothing(

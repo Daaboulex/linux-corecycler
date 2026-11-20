@@ -168,7 +168,8 @@ def session_with_shaper(db, root, shaper):
     saved = save_machine_session(db, root, "paused")
     setup = () if shaper is None else (("curve_shaper", shaper),)
     convicted = replace(saved.cores[0], value=-29, fb=-32, crash_count=1)
-    recorded = replace(saved, setup=setup, cores=(convicted, *saved.cores[1:]))
+    deep = replace(saved.config, max_offset=-40)
+    recorded = replace(saved, config=deep, setup=setup, cores=(convicted, *saved.cores[1:]))
     Store(db, root / "state", Identity("bios-1", "cpu-1", None)).save(recorded, this_boot())
     return saved.session_id, convicted.core
 
