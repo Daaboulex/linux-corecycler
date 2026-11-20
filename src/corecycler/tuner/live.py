@@ -1465,7 +1465,8 @@ class LiveRig:
     def at_rest(self) -> bool:
         s = self.state
         if s.lifecycle in (Lifecycle.COMPLETED, Lifecycle.ABORTED, Lifecycle.QUARANTINED, Lifecycle.IDLE):
-            return self.worker is None and self.timer is None
+            ended = self.worker is None or (not self.worker.thread.is_alive() and self.inbox.empty())
+            return ended and self.timer is None
         unread = s.pause is not None and s.pause.cut is not None and self.worker is None and not self.inbox.empty()
         return (
             s.lifecycle is Lifecycle.PAUSED

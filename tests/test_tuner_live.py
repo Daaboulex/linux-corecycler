@@ -4289,6 +4289,41 @@ def test_a_worker_that_outlives_its_bound_is_said_and_kept(tmp_path):
     assert (r.worker, len(said)) == (None, 1)
 
 
+@pytest.mark.req("L29.f")
+def test_a_worker_kept_past_its_bound_that_then_raises_lets_an_aborted_driver_come_to_rest(tmp_path):
+    release = threading.Event()
+
+    class RaisesAfterItsStop(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            stop.wait()
+            release.wait()
+            raise RuntimeError("runner broke after its stop")
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, RaisesAfterItsStop(hardware))
+    r.start(config(stop_bound_s=1.0), 1, 7, True)
+    while r.worker is None:
+        r.step(0.01)
+    r.signals.append(Abort())
+    r.step(0.01)
+    kept = r.worker
+    assert (r.state.lifecycle, r.at_rest()) == (Lifecycle.ABORTED, False)
+    release.set()
+    kept.thread.join()
+    assert not r.at_rest()
+    assert r.step(0.01) is True
+    assert r.at_rest()
+
+
+@pytest.mark.req("L29.f")
+def test_a_timer_still_set_keeps_an_ended_driver_from_rest(tmp_path):
+    r = rig(tmp_path)
+    r.timer = (1, 0.0)
+    assert not r.at_rest()
+    r.timer = None
+    assert r.at_rest()
+
+
 @pytest.mark.req("L29.e")
 def test_a_late_report_for_an_old_test_changes_no_row(tmp_path):
     r = rig(tmp_path)

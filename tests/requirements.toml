@@ -3237,6 +3237,11 @@ statement = "A late report is dropped by its token"
 proof = "built"
 
 [[requirement]]
+id = "L29.f"
+statement = "An ended session's driver rests only with no timer set and no worker left; a kept worker whose thread ended with nothing left unread counts as gone, so a runner that raises after its stop lets the driver rest"
+proof = "built"
+
+[[requirement]]
 id = "L30.a"
 statement = "Validate Profile re-proves a completed session's values"
 proof = "built"
