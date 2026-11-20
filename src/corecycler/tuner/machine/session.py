@@ -872,7 +872,9 @@ def _left(moved: tuple[int, ...], reads: dict[int, int | None], expected: dict[i
     return "; ".join(f"core {c} reads {reads[c]}, the session left it at {expected[c]}" for c in moved)
 
 
-def _co_reads_problem(s: SessionState, w: World) -> tuple[PauseReason, str, tuple[int, ...]] | None:
+def _co_reads_problem(
+    s: SessionState, w: World, finals: tuple[tuple[int, int], ...] = ()
+) -> tuple[PauseReason, str, tuple[int, ...]] | None:
     cores = tuple(core for core, _ in w.cpus_of)
     reads = dict(w.co_now or ())
     unread = tuple(core for core in cores if reads.get(core) is None)
@@ -881,6 +883,7 @@ def _co_reads_problem(s: SessionState, w: World) -> tuple[PauseReason, str, tupl
     owned, base = {core for core, _ in s.baseline}, dict(s.base_co)
     cached = {} if w.gap_grew else dict(w.resident)
     expected = {core: cached.get(core) if core in owned else base.get(core) for core in cores}
+    expected.update(finals)
     moved = tuple(core for core in cores if expected[core] is not None and reads[core] != expected[core])
     if not moved:
         return None
@@ -1745,10 +1748,10 @@ def _finalize(s: SessionState, w: World) -> Transition:
     if not flow.applied:
         token = s.next_token
         applied = replace(s, flow=replace(flow, applied=True), slot=Waiting(token, 0.0), next_token=token + 1)
-        effects: list = [WriteCO(r.core, r.value) for r in s.cores if w.resident_of(r.core) != r.value]
+        effects: list = [WriteCO(r.core, r.value) for r in s.cores if w.gap_grew or w.resident_of(r.core) != r.value]
         effects += [Schedule(token, 0.0)]
         return Transition(applied, tuple(effects))
-    problem = _co_reads_problem(s, w)
+    problem = _co_reads_problem(s, w, tuple((r.core, r.value) for r in s.cores))
     if problem is not None:
         return _enter_pause(s, *problem)
     done = replace(s, lifecycle=Lifecycle.COMPLETED, flow=None, slot=None, incidents=())

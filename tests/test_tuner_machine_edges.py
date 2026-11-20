@@ -1513,7 +1513,36 @@ def test_a_start_asks_nothing_when_no_selected_core_changed_and_starts_once_a_ch
 
 
 @pytest.mark.req("L17.d.readback")
-def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_instead_of_completing_it():
+def test_a_sleep_before_the_final_values_are_applied_writes_every_one_of_them_again():
+    fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
+    start(fake)
+    while fake.state.flow.stage is not Stage.FINALIZE:
+        fake.deliver() if fake.worker is not None else fake.fire()
+    final = {r.core: r.value for r in fake.state.cores}
+    fake.resident = dict(final)
+    fake.co = dict(fake.bios)
+    fake.gap_grew = True
+    fake.fire()
+    fake.fire()
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert {core: fake.co[core] for core in final} == final
+
+
+@pytest.mark.req("L17.d.readback")
+def test_without_a_sleep_a_final_value_the_core_already_holds_is_not_written_again():
+    fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
+    start(fake)
+    while fake.state.flow.stage is not Stage.FINALIZE:
+        fake.deliver() if fake.worker is not None else fake.fire()
+    final = {r.core: r.value for r in fake.state.cores}
+    fake.resident = {**final, 1: 0}
+    applied = transition(fake.state, ContinuationDue(fake.timer[0]), fake.world())
+    assert [(e.core, e.value) for e in applied.effects if type(e).__name__ == "WriteCO"] == [(1, final[1])]
+
+
+@pytest.mark.parametrize("slept", [False, True])
+@pytest.mark.req("L17.d.readback")
+def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_instead_of_completing_it(slept):
     fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
     start(fake)
     while not (fake.state.flow.stage is Stage.FINALIZE and fake.state.flow.applied):
@@ -1521,6 +1550,7 @@ def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_inst
     final = {r.core: r.value for r in fake.state.cores}
     fake.co[0] = -9
     fake.outside.add(0)
+    fake.gap_grew = slept
     fake.fire()
     assert (fake.state.lifecycle, fake.state.pause.reason, fake.state.pause.cores) == (
         Lifecycle.PAUSED,
