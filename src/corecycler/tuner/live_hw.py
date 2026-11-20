@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from corecycler.cli import (
     EXIT_ABORTED,
     EXIT_ABORTED_UNREAD,
+    EXIT_ASKS,
     EXIT_COMPLETED,
     EXIT_LOCKED,
     EXIT_PAUSED,
@@ -74,6 +75,7 @@ from corecycler.tuner.machine.types import (
     Report,
 )
 from corecycler.tuner.orders import default_method
+from corecycler.tuner.wording import NO_SHAPER, shaper_off_zero, shaper_words
 
 if TYPE_CHECKING:
     import threading
@@ -243,17 +245,8 @@ def with_pm_table(
     return read
 
 
-def shaper_words(bands: tuple[tuple[int, int, int], ...]) -> str:
-    return ", ".join(
-        f"{name} {'/'.join(map(str, margins))}" for name, margins in zip(SHAPER_BAND_NAMES, bands, strict=True)
-    )
-
-
-NO_SHAPER = "none on this generation"
-
-
 def shaper_at_zero(fact: str | None) -> bool:
-    return fact in (NO_SHAPER, shaper_words(((0, 0, 0),) * len(SHAPER_BAND_NAMES)))
+    return fact is not None and not shaper_off_zero(fact)
 
 
 def shaper_read(smu) -> tuple[tuple[tuple[int, int, int], ...] | None, str]:
@@ -262,7 +255,7 @@ def shaper_read(smu) -> tuple[tuple[tuple[int, int, int], ...] | None, str]:
     bands = smu.get_curve_shaper()
     if bands is None:
         return None, "unreadable: the SMU refused the read or its band check failed"
-    return bands, shaper_words(bands)
+    return bands, shaper_words(SHAPER_BAND_NAMES, bands)
 
 
 def shaper_fact(smu) -> str:
@@ -272,7 +265,7 @@ def shaper_fact(smu) -> str:
 def shaper_problem(smu) -> str | None:
     if smu.commands.get_curve_shaper_cmd is None or smu.get_curve_shaper() is not None:
         return None
-    return "the BIOS Curve Shaper could not be read, so a session could not record the Shaper it tunes under"
+    return "Cannot read the Curve Shaper."
 
 
 def _setting(path: Path) -> str:
@@ -1022,6 +1015,10 @@ def run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> i
         raise
 
 
+def _refused_exit(rig: LiveRig) -> int:
+    return EXIT_ASKS if rig.asks else EXIT_REFUSED
+
+
 def _run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> int:
     if args.start:
         try:
@@ -1044,7 +1041,7 @@ def _run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> 
     else:
         rig.resume(args.session, args.reengage, carry=args.resume or args.continue_on)
     if rig.refused is not None:
-        return EXIT_REFUSED
+        return _refused_exit(rig)
     if args.abort:
         rig.post(Abort())
     final = rig.run_until_rest()
@@ -1058,7 +1055,7 @@ def _run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> 
         else:
             rig.continue_on_setup()
         if rig.refused is not None:
-            return EXIT_REFUSED
+            return _refused_exit(rig)
         final = rig.run_until_rest()
     reason = f" ({final.pause.reason.value}: {final.pause.detail})" if final.pause is not None else ""
     say(f"rest: {final.lifecycle.value}{reason}")

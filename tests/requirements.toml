@@ -1434,12 +1434,12 @@ task = "T31"
 
 [[requirement]]
 id = "L01.15.zero"
-statement = "All BIOS CO at 0: Start needs no acknowledgement and no dialog shows"
+statement = "Nothing to name at Start (every CO at 0, the Curve Shaper at 0, no fact changed since the newest session): Start needs no acknowledgement and no dialog shows"
 proof = "built"
 
 [[requirement]]
 id = "L01.15.list"
-statement = "Any non-zero BIOS CO: one dialog listing every core's value; declined refuses and writes no session row"
+statement = "A tuned core's CO other than 0 is named in one line, how many of the tuned cores and the span of their values; declined refuses and writes no session row"
 proof = "built"
 
 [[requirement]]
@@ -1455,7 +1455,32 @@ proof = "built"
 
 [[requirement]]
 id = "L01.15.cli"
-statement = "The CLI without an acknowledgement refuses a non-zero BIOS CO"
+statement = "The CLI without an acknowledgement prints each line it would start over and exits asking for --acknowledge"
+proof = "built"
+
+[[requirement]]
+id = "L01.15.shaper"
+statement = "A Curve Shaper other than 0 at Start is named with the bands off 0, since the values found hold only with it"
+proof = "built"
+
+[[requirement]]
+id = "L01.15.held"
+statement = "An untuned core holding a CO other than 0 at Start is named with its value"
+proof = "built"
+
+[[requirement]]
+id = "L01.15.setup"
+statement = "Every setup and power fact that differs from the newest session's start is named at Start, in a few words of value where they fit, the facts recorded only for the record left out"
+proof = "built"
+
+[[requirement]]
+id = "L01.15.words"
+statement = "Cores, values and moved CO read as short words: three or more neighbouring cores as a span, a span of values from the highest to the deepest, more than three moved cores as a count"
+proof = "built"
+
+[[requirement]]
+id = "L01.15.driver"
+statement = "The GUI asks with the lines the driver printed and runs the same launch again with --acknowledge only after Start, so the dialog and the command line say the same"
 proof = "built"
 
 [[requirement]]

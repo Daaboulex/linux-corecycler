@@ -624,12 +624,12 @@ class Store:
         newest = self.db.list_machine_sessions(limit=1)  # equivalent-mutant: only the first row is read
         return (newest[0].id, newest[0].status) if newest and newest[0].status in HELD_STATUSES else None
 
-    def newest_base(self) -> tuple[tuple[int, tuple[tuple[int, int | None], ...]] | None, str | None]:
+    def newest(self) -> tuple[Stored | None, int | None]:
         newest = self.db.list_machine_sessions(limit=1)  # equivalent-mutant: only the first row is read
         if not newest:
             return None, None
-        stored, unread = read_stored(self.db, newest[0].id)
-        return (None, unread) if stored is None else ((newest[0].id, stored.base_co), None)
+        stored, _ = read_stored(self.db, newest[0].id)
+        return (None, newest[0].id) if stored is None else (stored, None)
 
     def completed(self) -> tuple[tuple[Stored, ...], str | None]:
         found: list[Stored] = []
@@ -1001,6 +1001,10 @@ class LiveRig:
     test_row: tuple[int, int, bool] | None = field(init=False, default=None)
     boot_recorded: bool = field(init=False, default=False)
     refused: str | None = field(init=False, default=None)
+    asks: tuple[str, ...] = field(
+        init=False,  # equivalent-mutant: init only lets a caller pass the asks, and no caller does
+        default=(),
+    )
     abort_taken: bool = field(
         init=False,  # equivalent-mutant: init only lets a caller pass the flag, and no caller does
         default=False,
@@ -1039,12 +1043,12 @@ class LiveRig:
 
     def world_for_start(self) -> World:
         completed, unread = self.store.completed()
-        newest_base, newest_unread = self.store.newest_base()
+        newest, newest_unread = self.store.newest()
         return replace(
             self.world_checked(),
             bios_co=self.co_reads(),
             held_session=self.store.held_session(),
-            newest_base=newest_base,
+            newest=newest,
             newest_unread=newest_unread,
             completed=completed,
             completed_unread=unread,
@@ -1065,7 +1069,9 @@ class LiveRig:
             before = self.state
             result = transition(before, ev, world if world is not None and ev is event else self.world())
             if result.refused is not None:
-                self.refused = result.refused
+                self.refused, self.asks = result.refused, result.asks
+                for line in result.asks:
+                    self.say(f"ask: {line}")
                 self.say(f"refused: {result.refused}")
             elif isinstance(ev, Abort):
                 self.abort_taken = True

@@ -28,7 +28,8 @@ from corecycler.gui.style import theme
 from corecycler.smu.commands import CPUGeneration, SMUCommandSet, detect_generation, get_commands
 from corecycler.smu.driver import SHAPER_BAND_NAMES, SHAPER_MARGINS, RyzenSMU, core_map_blocked
 from corecycler.smu.writer_lock import WriterBusy, co_writer
-from corecycler.tuner.live_hw import shaper_read, shaper_words
+from corecycler.tuner.live_hw import shaper_read
+from corecycler.tuner.wording import shaper_words
 
 if TYPE_CHECKING:
     from corecycler.engine.topology import CPUTopology
@@ -344,7 +345,9 @@ class SMUTab(QWidget):
             return
         if self._refused_while_tuning():
             return
-        if not self._confirm_write("the Curve Shaper", f"The Curve Shaper becomes: {shaper_words(bands)}."):
+        if not self._confirm_write(
+            "the Curve Shaper", f"The Curve Shaper becomes: {shaper_words(SHAPER_BAND_NAMES, bands)}."
+        ):
             return
         self._write(lambda: self._set_shaper(bands))
 

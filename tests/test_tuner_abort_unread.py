@@ -97,9 +97,9 @@ def test_an_unreadable_held_session_of_an_earlier_boot_ends_aborted_unread_writi
     assert code == cli.EXIT_ABORTED_UNREAD
     unacknowledged = rig(tmp_path, FakeHardware(boot="boot-b"), db=db)
     unacknowledged.start(config(), 2, 7, False)
-    assert unacknowledged.refused == (
-        f"session 1 could not be read: {error}, so whether the CO moved since it started cannot be judged:"
-        " acknowledge to start"
+    assert (unacknowledged.refused, unacknowledged.asks) == (
+        "Run again with --acknowledge to start.",
+        ("Starts every core from 0.", "Session 1 could not be read, so changes since it are unknown."),
     )
     acknowledged = rig(tmp_path, FakeHardware(boot="boot-b"), db=db)
     acknowledged.start(config(), 2, 7, True)

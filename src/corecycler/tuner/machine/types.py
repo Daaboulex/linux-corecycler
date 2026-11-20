@@ -545,8 +545,8 @@ class World:
     stored: Stored | None = None
     stored_unread: str | None = None
     held_session: tuple[int, str] | None = None
-    newest_base: tuple[int, tuple[tuple[int, int | None], ...]] | None = None
-    newest_unread: str | None = None
+    newest: Stored | None = None
+    newest_unread: int | None = None
     cpus_of: tuple[tuple[int, tuple[int, ...]], ...] = ()
     domain_of: tuple[tuple[int, int | None], ...] = ()
     two_t_problem: str | None = None
@@ -671,3 +671,4 @@ class Transition:
     state: SessionState
     effects: tuple[Effect, ...] = field(default=())
     refused: str | None = None
+    asks: tuple[str, ...] = ()

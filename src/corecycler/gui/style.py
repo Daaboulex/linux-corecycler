@@ -20,6 +20,7 @@ from PySide6.QtGui import QColor, QFont, QPalette
 
 from corecycler.config.paths import child_environment
 from corecycler.tuner.machine.types import Group, PauseReason, Phase, Stage
+from corecycler.tuner.wording import ON_OFF
 
 DARK = "dark"
 LIGHT = "light"
@@ -138,7 +139,6 @@ POWER_LABELS = {
     "boost": "boost {}",
     "scaling maximum MHz": "max MHz {}",
 }
-ON_OFF = {"1": "on", "0": "off"}
 
 GRID_STATE_LABELS: dict[str, str] = {
     "pending": "Pending",

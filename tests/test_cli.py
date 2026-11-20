@@ -63,6 +63,10 @@ class TestArgHandling:
         assert entry.main() == 9
         assert seen == [[command, "x"]]
 
+    @pytest.mark.req("L01.15.cli")
+    def test_the_usage_names_the_exit_code_of_a_start_that_waits_for_the_acknowledgement(self):
+        assert "10 waits for your OK at Start: run again with --acknowledge" in " ".join(cli.USAGE.split())
+
     @pytest.mark.parametrize("command", cli.SESSION_COMMANDS)
     @pytest.mark.parametrize("rest", [[], ["four"], ["--db", "x.db"], ["-1"]])
     def test_a_session_command_needs_an_id_first(self, command, rest, driven, capsys):

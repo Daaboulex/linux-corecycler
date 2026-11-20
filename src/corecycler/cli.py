@@ -29,6 +29,7 @@ EXIT_ABORTED = 6
 EXIT_LOCKED = 7
 EXIT_VALIDATION_ABORTED = 8  # equivalent-mutant: any free code below 128 reads the same through EXIT_MEANINGS
 EXIT_ABORTED_UNREAD = 9  # equivalent-mutant: any free code below 128 reads the same through EXIT_MEANINGS
+EXIT_ASKS = 10
 EXIT_SIGNAL = 130
 
 EXIT_MEANINGS = {
@@ -40,6 +41,7 @@ EXIT_MEANINGS = {
     EXIT_LOCKED: "another CO writer holds the lock",
     EXIT_VALIDATION_ABORTED: "validation aborted; the session stays completed",
     EXIT_ABORTED_UNREAD: "aborted unread; the session could not be read, and the log says what became of the CO",
+    EXIT_ASKS: "waits for your OK at Start: run again with --acknowledge",
     EXIT_SIGNAL: "stopped by a signal; every owned core is sent back to its baseline",
 }
 
@@ -93,7 +95,8 @@ corecycler headless commands:
                                    its database has ended for that long, while its
                                    process lives and is not stopped
 
-tune and restart take --acknowledge to start over a CO the BIOS already sets.
+tune and restart print what they would start over, a CO or Curve Shaper already
+set or a setup changed since the last session, and start once given --acknowledge.
 Every tuning command but resume --interrupted takes --db FILE and
 --state-dir DIR; one runs at a time.
 

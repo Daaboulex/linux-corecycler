@@ -1283,7 +1283,7 @@ def test_a_new_start_is_refused_while_the_newest_session_is_held_and_allowed_onc
     assert first.state.lifecycle in (Lifecycle.PAUSING, Lifecycle.PAUSED)
     second = rig(tmp_path, FakeHardware(), db=db)
     second.start(config(), 2, 7, True)
-    assert second.refused is not None and second.refused.startswith("session 1 is paused")
+    assert second.refused == "Session 1 is paused: Resume or Abort it first."
     first.post(live.Abort())
     third = rig(tmp_path, FakeHardware(), db=db)
     third.start(config(), 2, 7, True)
@@ -1298,7 +1298,8 @@ def test_a_new_start_asks_about_a_core_whose_co_differs_from_the_newest_session_
     first.post(live.Abort())
     second = rig(tmp_path, FakeHardware(), db=db)
     second.start(config(), 2, 7, False)
-    assert second.refused == "the CO differs from when session 1 started: C0 -10 to 0: acknowledge to start"
+    assert second.refused == "Run again with --acknowledge to start."
+    assert second.asks == ("Starts every core from 0.", "Changed since session 1: CO on core 0 -10 to 0.")
     third = rig(tmp_path, FakeHardware(), db=db)
     third.start(config(), 2, 7, True)
     assert third.refused is None
@@ -1318,10 +1319,13 @@ def test_a_start_over_a_newest_session_that_cannot_be_read_refuses_naming_it_and
     second = rig(tmp_path, hardware, db=db)
     second.start(config(), 2, 7, False)
     named = (
-        "cores [8] read a CO other than 0 at Start, set by the BIOS or written since boot; session 1 could not be "
-        f"read: {error}, so whether the CO moved since it started cannot be judged"
+        "CO already set on 1 of the 3 tuned cores (-3); the tuner replaces it until the next reboot.",
+        "Session 1 could not be read, so changes since it are unknown.",
     )
-    assert second.refused == f"{named}: acknowledge to start"
+    assert (second.refused, second.asks) == (
+        "Run again with --acknowledge to start.",
+        ("Starts every core from 0.", *named),
+    )
     assert second.state.lifecycle is Lifecycle.IDLE
     assert rows(second, "SELECT id FROM tuner_sessions") == [{"id": 1}]
     assert rows(second, "SELECT count(*) AS n FROM tuner_events WHERE session_id = 2") == [{"n": 0}]
@@ -1330,7 +1334,7 @@ def test_a_start_over_a_newest_session_that_cannot_be_read_refuses_naming_it_and
     third.start(config(), 2, 7, True)
     assert third.refused is None
     acknowledged = "SELECT message FROM tuner_events WHERE session_id = 2 AND severity = 'acknowledged'"
-    assert rows(third, acknowledged) == [{"message": named}]
+    assert rows(third, acknowledged) == [{"message": " ".join(named)}]
 
 
 def completed_session(tmp_path, db: HistoryDB) -> Stored:
@@ -1351,9 +1355,7 @@ def test_a_new_session_starts_each_core_at_the_last_completed_value_and_its_stor
     r = rig(tmp_path, FakeHardware(), db=db)
     r.start(config(), 2, 7, True)
     assert {record.core: record.start for record in live.read_stored(db, 2)[0].cores} == EDGES
-    assert starts_said(r, 2) == [
-        {"message": "from session 1's values, core 0 at -6, core 1 at -2, core 8 at -4; any other core from 0"}
-    ]
+    assert starts_said(r, 2) == [{"message": "from session 1's values"}]
     assert r.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
     first: dict[int, int] = {}
     for spec in r.runner.seen:
@@ -5409,6 +5411,21 @@ def test_a_restart_refused_at_start_s_gates_is_a_refusal(tmp_path):
     assert rows(again, "SELECT id, status FROM tuner_sessions") == [{"id": 1, "status": "paused"}]
 
 
+@pytest.mark.req("L01.15.cli")
+def test_a_restart_without_the_acknowledgement_prints_its_lines_and_exits_asking(tmp_path):
+    _, again = paused_then_moved_to_a_new_setup(tmp_path)
+    said = []
+    again.say = said.append
+    args = live_hw.parse(["--state-dir", str(tmp_path / "state"), "--session", "1", "--restart"])
+    assert live_hw.run(args, again, said.append) == live_hw.EXIT_ASKS
+    assert said[-3:] == [
+        "ask: Starts every core from 0.",
+        "ask: Changed since session 1: BIOS A to B.",
+        "refused: Run again with --acknowledge to start.",
+    ]
+    assert rows(again, "SELECT id, status FROM tuner_sessions") == [{"id": 1, "status": "paused"}]
+
+
 @pytest.mark.req("L24.l24b.supersede")
 def test_a_continued_session_inherits_its_parent_s_proven_values_and_a_restart_does_not(tmp_path):
     for choice in ("continue", "restart"):
@@ -5813,7 +5830,22 @@ def test_a_refused_start_names_no_session_and_no_seed(tmp_path):
     second.say = said.append
     args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--cores", "0,1,8", "--write", "--seed", "7"])
     assert live_hw.run(args, second, said.append) == live_hw.EXIT_REFUSED
-    assert said == ["refused: session 1 is paused: resume it or abort it before starting another"]
+    assert said == ["refused: Session 1 is paused: Resume or Abort it first."]
+
+
+@pytest.mark.req("L01.15.cli", "L01.15.list")
+def test_a_start_over_a_set_co_prints_its_lines_and_exits_asking_for_the_acknowledgement(tmp_path):
+    said = []
+    r = rig(tmp_path, FakeHardware(co={0: -4, 1: 0, 8: -6}), db=database(tmp_path / "ask.db"))
+    r.say = said.append
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--cores", "0,1,8", "--write", "--seed", "7"])
+    assert live_hw.run(args, r, said.append) == live_hw.EXIT_ASKS
+    assert said == [
+        "ask: Starts every core from 0.",
+        "ask: CO already set on 2 of the 3 tuned cores (-4 to -6); the tuner replaces it until the next reboot.",
+        "refused: Run again with --acknowledge to start.",
+    ]
+    assert rows(r, "SELECT id FROM tuner_sessions") == []
 
 
 @pytest.mark.req("VERDICT.27")
@@ -6380,7 +6412,7 @@ def test_the_bios_shaper_joins_the_setup_and_an_unreadable_one_refuses_start(
     smu = FakeSmu(shaper=shaper, commands=SimpleNamespace(co_range=(-50, 10), get_curve_shaper_cmd=0x84))
     assert live_hw.shaper_fact(smu) == fact
     refusal, _ = preflight(tmp_path, monkeypatch, smu=smu)
-    assert (refusal is not None and "Curve Shaper could not be read" in refusal) is refused
+    assert (refusal == "Cannot read the Curve Shaper.") is refused
 
 
 def test_a_shaper_read_of_the_wrong_length_is_never_shown_as_a_partial_table():

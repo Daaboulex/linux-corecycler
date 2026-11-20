@@ -178,15 +178,13 @@ and endurance stages; **Advanced settings** shows every other setting in four gr
 (the search, the all-core stages, temperature, and what happens when a test goes wrong).
 Every setting has its unit to the right of its box and a line saying what it does; a
 duration also reads in minutes or hours. Start refuses a setting outside its range and
-names it. When a selected core already runs a CO value, set by the BIOS or written since
-boot, Start lists those values and asks before it starts over them; the tuner searches
-each core from 0 or from the value of the newest completed session with the same setup
-and power state, never from the BIOS value, and a reboot brings the BIOS values back.
-Start also asks, naming the
-values then and now, when a selected core reads another CO than when the newest session
-started, even when every core reads 0, and asks, naming it, when the newest session
-cannot be read, as whether the CO moved since then cannot be judged. From the command
-line, `tune` and `restart` take `--acknowledge` for the same answer.
+names it. Before Start and Restart run over anything the tuner did not set, they ask once,
+in short lines: a CO already set on a tuned core, a Curve Shaper other than 0 (the values
+found hold only with it), a core left out of the session that holds a CO, and what changed
+since the newest session started. The tuner searches each core from 0 or from the newest
+completed session with the same setup and power state, never from the BIOS value, and a
+reboot brings the BIOS values back. From the command line, `tune` and `restart` print the
+same lines and start once given `--acknowledge`.
 
 ### Power state and clocks
 

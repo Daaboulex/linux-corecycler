@@ -209,6 +209,7 @@ class Fake:
             else None,
             proven=self.proven_newest_first() if self.db is not None and self.db.status == "quarantined" else (),
             completed=self.completed,
+            newest=self.db,
         )
 
     def proven_newest_first(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
@@ -834,8 +835,15 @@ LIES: dict[str, Callable[[Fake, object], dict[str, object]]] = {
         "preflight_warnings": ("the running kernel is not the one the last session saw",)
     },
     "World.stored_unread": lambda fake, _: {"stored": None, "stored_unread": "the stored session could not be read"},
-    "World.newest_base": lambda fake, _: {"newest_base": (1, tuple((core, -1) for core, _ in fake.layout.cpus_of))},
-    "World.newest_unread": lambda fake, _: {"newest_unread": "the newest session's base could not be read"},
+    "World.newest": lambda fake, world: {
+        "newest": None
+        if world.newest is None
+        else replace(world.newest, base_co=tuple((core, -1) for core, _ in fake.layout.cpus_of))
+    },
+    "World.newest_unread": lambda fake, world: {
+        "newest": None,
+        "newest_unread": 1 if world.newest is None else world.newest.session_id,
+    },
     "World.stored_crash_suspects": lambda fake, world: {
         "stored_crash_suspects": (_first_core(fake, world),) if _apart(fake) else world.stored_crash_suspects
     },

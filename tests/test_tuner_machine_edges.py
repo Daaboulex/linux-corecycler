@@ -474,7 +474,7 @@ def test_a_start_takes_the_final_values_of_the_newest_completed_session_with_thi
         )
     )
     assert starts == {0: -12, 1: -6}
-    assert said == ["from session 7's values, core 0 at -12, core 1 at -6; any other core from 0"]
+    assert said == ["from session 7's values"]
 
 
 SAVER = (("EPP", "power"), ("governor", "powersave"))
@@ -495,7 +495,7 @@ def test_a_start_takes_its_hint_only_from_a_session_completed_under_the_same_pow
 def test_a_session_completed_under_another_power_state_leaves_every_core_at_0():
     starts, said = started_from((completed(8, ((0, -14), (1, -9)), power=SAVER),), power=FULL)
     assert starts == {0: 0, 1: 0}
-    assert said == ["every core from 0; no completed session has this setup, power state and Curve Shaper"]
+    assert said == ["every core from 0"]
 
 
 @pytest.mark.req("L04.a.hint", "Q4.hint")
@@ -503,8 +503,7 @@ def test_a_session_completed_under_another_power_state_leaves_every_core_at_0():
 def test_a_final_value_at_0_or_past_the_deepest_offset_gives_that_core_no_hint(final, start):
     starts, said = started_from((completed(7, ((0, final), (1, -6), (5, -4))),))
     assert starts == {0: start, 1: -6}
-    listed = f"core 0 at {start}, " if start else ""
-    assert said == [f"from session 7's values, {listed}core 1 at -6; any other core from 0"]
+    assert said == ["from session 7's values"]
 
 
 @pytest.mark.req("U18", "Q4.hint")
@@ -514,24 +513,28 @@ def test_a_final_value_at_0_or_past_the_deepest_offset_gives_that_core_no_hint(f
         (
             (completed(7, ((0, -12), (1, -6)), (("bios", "B"),)),),
             None,
-            "no completed session has this setup, power state and Curve Shaper",
+            "every core from 0",
         ),
-        ((completed(7, ((0, 0), (1, -30))),), None, "session 7's values are 0 or outside -20..-1"),
-        ((), "session 4 could not be read: KeyError('setup')", "session 4 could not be read: KeyError('setup')"),
+        ((completed(7, ((0, 0), (1, -30))),), None, "every core from 0"),
+        (
+            (),
+            "session 4 could not be read: KeyError('setup')",
+            "every core from 0; session 4 could not be read: KeyError('setup')",
+        ),
     ],
     ids=["no-match", "no-value", "unread"],
 )
 def test_with_no_hint_every_core_starts_from_0_and_the_start_says_why(sessions, unread, why):
     starts, said = started_from(sessions, unread=unread)
     assert starts == {0: 0, 1: 0}
-    assert said == [f"every core from 0; {why}"]
+    assert said == [why]
 
 
 @pytest.mark.req("Q4.hint", "T25.start")
 def test_starts_named_in_the_configuration_win_over_a_hint():
     starts, said = started_from((completed(7, ((0, -12), (1, -6))),), cfg=replace(CFG, starts=((0, -10),)))
     assert starts == {0: -10, 1: 0}
-    assert said == ["from the configuration, core 0 at -10; any other core from 0"]
+    assert said == ["from the configuration's values"]
 
 
 @pytest.mark.req("L18.d.4.3a", "ALLCORE.bisect.replay")
@@ -586,18 +589,13 @@ def test_an_all_core_test_that_ends_without_a_verdict_sends_every_owned_core_bac
         (replace(CFG, method=Method.ALTERNATE), LAYOUT, True, "one"),
         (replace(CFG, selected=(0, 1, 5)), LAYOUT, True, "core map"),
         (CFG, replace(LAYOUT, bios_co=((0, 0), (1, None))), True, "the CO of cores [1] could not be read at Start"),
-        (
-            CFG,
-            replace(LAYOUT, bios_co=((0, -10), (1, -10))),
-            False,
-            "cores [0, 1] read a CO other than 0 at Start, set by the BIOS or written since boot: acknowledge to start",
-        ),
+        (CFG, replace(LAYOUT, bios_co=((0, -10), (1, -10))), False, "Run again with --acknowledge to start."),
         (replace(CFG, fine_step=0), LAYOUT, True, "fine_step 0 is below 1"),
         (replace(CFG, k_1t=0, test_seconds_1t=0.5), LAYOUT, True, "k_1t 0 is below 1; test_seconds_1t 0.5 is"),
         (replace(CFG, wait_between_cores_s=-1.0), LAYOUT, True, "wait_between_cores_s -1.0 is below 0.0"),
         (replace(CFG, fine_step=3, coarse_step=2), LAYOUT, True, "fine_step 3 is above coarse_step 2"),
         (CFG, replace(LAYOUT, co_range=None), True, "CO range is unknown"),
-        (CFG, replace(LAYOUT, held_session=(4, "paused")), True, "session 4 is paused: resume it or abort it"),
+        (CFG, replace(LAYOUT, held_session=(4, "paused")), True, "Session 4 is paused: Resume or Abort it first."),
         (replace(CFG, max_offset=-51), LAYOUT, True, "max_offset -51 is outside -50..-1"),
         (replace(CFG, max_offset=0), LAYOUT, True, "max_offset 0 is outside -50..-1"),
         (replace(CFG, max_offset=-2, fine_step=3, coarse_step=3), LAYOUT, True, "outside -50..-3"),
@@ -645,7 +643,7 @@ def test_start_with_a_bios_co_runs_once_acknowledged_and_logs_what_was_acknowled
     said = [(effect.kind, effect.text) for effect in result.effects if type(effect).__name__ == "Announce"]
     assert (
         "acknowledged",
-        "cores [0, 1] read a CO other than 0 at Start, set by the BIOS or written since boot",
+        "CO already set on the 2 tuned cores (-10); the tuner replaces it until the next reboot.",
     ) in said
     plain = transition(SessionState(), Start(CFG, 1, 0, acknowledged=True), LAYOUT)
     assert [effect.kind for effect in plain.effects if type(effect).__name__ == "Announce"] == ["started", "starts"]
@@ -984,7 +982,7 @@ def test_a_child_continued_from_memory_or_a_validation_keeps_its_stage(validatin
 
 
 @pytest.mark.req("L01.2.stored")
-@pytest.mark.parametrize(("held", "refused"), [((1, "paused"), None), ((9, "paused"), "session 9 is paused")])
+@pytest.mark.parametrize(("held", "refused"), [((1, "paused"), None), ((9, "paused"), "Session 9 is paused")])
 def test_a_restart_supersedes_its_own_held_parent_but_not_another_held_session(held, refused):
     fake = paused_on_a_new_setup()
     result = transition(fake.state, RestartOnSetup(2, acknowledged=True), replace(fake.world(), held_session=held))
@@ -1071,7 +1069,7 @@ def test_a_restart_the_start_gates_refuse_leaves_the_parent_paused_and_untouched
     [
         (Resume(1), []),
         (ContinueOnSetup(2), ["continued"]),
-        (RestartOnSetup(2, acknowledged=True), ["started", "restarted"]),
+        (RestartOnSetup(2, acknowledged=True), ["started", "starts", "acknowledged", "restarted"]),
     ],
     ids=["resume", "continue", "restart"],
 )
@@ -1475,41 +1473,105 @@ def test_a_loosening_core_is_written_before_a_core_whose_held_value_is_unknown()
     assert [effect.core for effect in result.effects if isinstance(effect, WriteCO)] == [0, 1]
 
 
-@pytest.mark.req("C14", "L01.15.changed", "D54")
+BALANCED = (("platform profile", "balanced"),)
+SHAPER_SET = "Min 0/0/0, Low -13/-11/-6, Medium -13/-9/-6, High -7/-5/-2, Max 0/0/0"
+
+
+def newest(base_co=((0, 0), (1, 0)), setup=(("bios", "A"),), power=BALANCED) -> Stored:
+    return replace(stored(running_fake().state), session_id=3, base_co=base_co, setup=setup, power=power)
+
+
+ASKED = replace(LAYOUT, setup=(("bios", "A"),), power=BALANCED)
+
+
+def asked(world: World, cfg: MachineConfig = CFG) -> tuple[str, ...]:
+    result = transition(SessionState(), Start(cfg, 4, 0, False), world)
+    assert (result.state, result.effects, result.refused) == (
+        SessionState(),
+        (),
+        "Run again with --acknowledge to start.",
+    )
+    return result.asks
+
+
+@pytest.mark.req("C14", "L01.15.changed", "L01.15.list", "L01.15.shaper", "L01.15.held", "L01.15.setup", "D54")
 @pytest.mark.parametrize(
-    ("bios", "newest", "says"),
+    ("world", "cfg", "line"),
     [
-        (((0, 0), (1, 0)), ((0, -10), (1, 0)), "the CO differs from when session 3 started: C0 -10 to 0"),
         (
-            ((0, 5), (1, 0)),
-            ((0, 5), (1, 0)),
-            "cores [0] read a CO other than 0 at Start, set by the BIOS or written since boot",
+            replace(ASKED, bios_co=((0, -5), (1, -7))),
+            CFG,
+            "CO already set on the 2 tuned cores (-5 to -7); the tuner replaces it until the next reboot.",
         ),
         (
-            ((0, -5), (1, 0)),
-            ((0, 0), (1, 0)),
-            "cores [0] read a CO other than 0 at Start, set by the BIOS or written since boot;"
-            " the CO differs from when session 3 started: C0 0 to -5",
+            replace(ASKED, bios_co=((0, 5), (1, 0))),
+            CFG,
+            "CO already set on 1 of the 2 tuned cores (5); the tuner replaces it until the next reboot.",
         ),
-        (((0, 0), (1, 0)), ((0, None),), "the CO differs from when session 3 started: C0 unread to 0, C1 unread to 0"),
+        (
+            replace(ASKED, setup=(("bios", "A"), ("curve_shaper", SHAPER_SET))),
+            CFG,
+            "Curve Shaper is not 0 (Low -13/-11/-6, Medium -13/-9/-6, High -7/-5/-2);"
+            " the values found hold only with it.",
+        ),
+        (
+            replace(ASKED, bios_co=((0, 0), (1, -31))),
+            replace(CFG, selected=(0,)),
+            "Core 1 is not tuned and keeps its CO (-31).",
+        ),
+        (
+            replace(
+                ASKED,
+                newest=newest(base_co=((0, -10), (1, 0))),
+                setup=(("bios", "B"), ("python", "3.14")),
+                power=(("platform profile", "power-saver"),),
+            ),
+            CFG,
+            "Changed since session 3: BIOS A to B, power profile balanced to power-saver, CO on core 0 -10 to 0.",
+        ),
+        (
+            replace(ASKED, newest=newest(base_co=((0, None),))),
+            CFG,
+            "Changed since session 3: CO on core 0 unread to 0, core 1 unread to 0.",
+        ),
+        (replace(ASKED, newest_unread=3), CFG, "Session 3 could not be read, so changes since it are unknown."),
     ],
+    ids=["tuned", "some-tuned", "shaper", "untuned", "setup", "co-unread", "newest-unread"],
 )
-def test_a_start_names_every_selected_core_whose_co_differs_from_the_newest_session_s_base(bios, newest, says):
-    world = replace(LAYOUT, bios_co=bios, newest_base=(3, newest))
-    assert refusal(SessionState(), Start(CFG, 4, 0, False), world) == f"{says}: acknowledge to start"
+def test_a_start_asks_first_naming_what_it_starts_over_in_short_lines(world, cfg, line):
+    assert asked(world, cfg) == ("Starts every core from 0.", line)
 
 
-@pytest.mark.req("C14", "L01.15.changed")
+@pytest.mark.req("L01.15.zero", "L01.15.changed")
 @pytest.mark.parametrize(
-    ("newest", "acknowledged"),
-    [(None, False), ((3, ((0, 0), (1, 0), (2, -7))), False), ((3, ((0, -10), (1, 0))), True)],
+    "world",
+    [
+        ASKED,
+        replace(ASKED, newest=newest()),
+        replace(ASKED, newest=newest(), setup=(("bios", "A"), ("python", "3.14"))),
+        replace(ASKED, setup=(("bios", "A"), ("curve_shaper", "Min 0/0/0, Low 0/0/0"))),
+        replace(ASKED, bios_co=((0, 0), (1, None)), cpus_of=((0, (0, 1)), (1, (2, 3)))),
+    ],
+    ids=["first", "same", "recorded-only", "shaper-at-0", "untuned-unread"],
 )
-def test_a_start_asks_nothing_when_no_selected_core_changed_and_starts_once_a_change_is_acknowledged(
-    newest, acknowledged
-):
-    result = transition(SessionState(), Start(CFG, 4, 0, acknowledged), replace(LAYOUT, newest_base=newest))
+def test_a_start_over_nothing_to_name_asks_nothing(world):
+    result = transition(SessionState(), Start(replace(CFG, selected=(0,)), 4, 0, False), world)
     assert result.refused is None
+    assert result.asks == ()
     assert result.state.session_id == 4
+
+
+@pytest.mark.req("L01.c.ack", "L01.15.setup")
+def test_an_acknowledged_start_logs_the_lines_it_was_started_over():
+    world = replace(ASKED, bios_co=((0, -5), (1, -7)), newest=newest(((0, -5), (1, -7)), (("bios", "B"),)))
+    result = transition(SessionState(), Start(CFG, 4, 0, True), world)
+    said = [(effect.kind, effect.text) for effect in result.effects if isinstance(effect, Announce)]
+    assert ("starts", "every core from 0") in said
+    assert (
+        "acknowledged",
+        "CO already set on the 2 tuned cores (-5 to -7); the tuner replaces it until the next reboot."
+        " Changed since session 3: BIOS B to A.",
+    ) in said
 
 
 @pytest.mark.req("L17.d.readback")

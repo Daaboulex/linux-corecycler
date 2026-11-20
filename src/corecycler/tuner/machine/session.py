@@ -70,6 +70,15 @@ from corecycler.tuner.machine.types import (
     WriteStockMarker,
 )
 from corecycler.tuner.orders import next_core, order_problem, round_sequence
+from corecycler.tuner.wording import (
+    co_moves,
+    fact_moves,
+    held_line,
+    power_moves,
+    shaper_off_zero,
+    tuned_cores,
+    value_span,
+)
 
 ALLCORE_LOADS = frozenset({Load.HOT, Load.BURST, Load.WARM, Load.IDLE, Load.MEMORY, Load.SOAK})
 QUARANTINE_STREAK = 3
@@ -83,6 +92,9 @@ SETUP_REMEDY = "put it back and resume, or continue or restart under it"
 
 RECORDED_ONLY = frozenset({"pm_table", "python", "qt", "zenpower"})
 KERNEL = "kernel"
+SHAPER = "curve_shaper"
+ASK = "Run again with --acknowledge to start."
+FROM_ZERO = "every core from 0"
 KERNEL_UNREAD = ("unreadable", "absent")
 
 INCIDENT_NAMES = {
@@ -249,12 +261,15 @@ def _start(s: SessionState, e: Start, w: World, *, hinted: bool) -> Transition:
     if s.lifecycle in HELD:
         return Transition(s, refused="a session is held: pause or abort it first")
     cfg = e.config
-    problem = _start_problem(cfg, e, w)
+    problem = _start_problem(cfg, w)
     if problem is not None:
         return Transition(s, refused=problem)
+    starts, said = _starts(cfg, w, hinted)
+    notes = _start_notes(cfg, w)
+    if notes and not e.acknowledged:
+        return Transition(s, refused=ASK, asks=(f"Starts {said}.", *notes))
     token = s.next_token
     baseline = tuple((core, 0) for core in sorted(cfg.selected))
-    starts, said = _starts(cfg, w, hinted)
     new = SessionState(
         lifecycle=Lifecycle.RUNNING,
         session_id=e.session_id,
@@ -272,42 +287,69 @@ def _start(s: SessionState, e: Start, w: World, *, hinted: bool) -> Transition:
     order = "1 core, not interleaved" if len(baseline) == 1 else f"{len(baseline)} cores, {cfg.method.value} order"
     effects: list = [Commit(stored(new), first=True)]
     effects += [WriteCO(core, value) for core, value in baseline if w.resident_of(core) != value]
-    acknowledged = _to_acknowledge(cfg, w)
     effects += [
         Announce("started", f"session {e.session_id}, {order}"),
-        *([Announce("starts", said)] if said else []),
-        *([Announce("acknowledged", acknowledged)] if acknowledged else []),
+        Announce("starts", said),
+        *([Announce("acknowledged", " ".join(notes))] if notes else []),
         *(Announce("warning", warning) for warning in w.preflight_warnings),
         Schedule(token, 0.0),
     ]
     return Transition(new, tuple(effects))
 
 
-def _starts(cfg: MachineConfig, w: World, hinted: bool) -> tuple[tuple[tuple[int, int], ...], str | None]:
+def _starts(cfg: MachineConfig, w: World, hinted: bool) -> tuple[tuple[tuple[int, int], ...], str]:
     if cfg.starts:
-        return cfg.starts, _starts_from("the configuration", cfg.starts)
+        return cfg.starts, "from the configuration's values"
     if not hinted:
-        return (), None
+        return (), FROM_ZERO
     source = next((st for st in w.completed if st.power == w.power and not _setup_changes(st.setup, w.setup)), None)
     if source is None:
-        why = w.completed_unread or "no completed session has this setup, power state and Curve Shaper"
-        return (), f"every core from 0; {why}"
+        return (), FROM_ZERO if w.completed_unread is None else f"{FROM_ZERO}; {w.completed_unread}"
     hints = tuple((r.core, r.value) for r in source.cores if r.core in cfg.selected and cfg.max_offset <= r.value <= -1)
     if not hints:
-        return (), f"every core from 0; session {source.session_id}'s values are 0 or outside {cfg.max_offset}..-1"
-    return hints, _starts_from(f"session {source.session_id}'s values", hints)
+        return (), FROM_ZERO
+    return hints, f"from session {source.session_id}'s values"
 
 
-def _starts_from(source: str, starts: tuple[tuple[int, int], ...]) -> str:
-    return f"from {source}, {', '.join(f'core {core} at {value}' for core, value in starts)}; any other core from 0"
+def _start_notes(cfg: MachineConfig, w: World) -> tuple[str, ...]:
+    reads = dict(w.bios_co)
+    tuned = [reads[core] for core in cfg.selected if reads[core] != 0]
+    held = tuple(sorted((core, value) for core, value in reads.items() if core not in cfg.selected and value))
+    bands = shaper_off_zero(dict(w.setup).get(SHAPER))
+    changed = () if w.newest is None else _since(w.newest, w, cfg.selected)
+    notes = []
+    if tuned:
+        notes.append(
+            f"CO already set on {tuned_cores(len(tuned), len(cfg.selected))} ({value_span(tuned)}); "
+            "the tuner replaces it until the next reboot."
+        )
+    if bands:
+        notes.append(f"Curve Shaper is not 0 ({bands}); the values found hold only with it.")
+    if held:
+        notes.append(held_line(held))
+    if changed:
+        notes.append(f"Changed since session {w.newest.session_id}: {', '.join(changed)}.")
+    if w.newest_unread is not None:
+        notes.append(f"Session {w.newest_unread} could not be read, so changes since it are unknown.")
+    return tuple(notes)
 
 
-def _start_problem(cfg, e: Start, w: World) -> str | None:
+def _since(newest: Stored, w: World, cores: tuple[int, ...]) -> tuple[str, ...]:
+    base, reads = dict(newest.base_co), dict(w.bios_co)
+    moved = tuple((core, base.get(core), reads[core]) for core in sorted(cores) if base.get(core) != reads[core])
+    return (
+        *fact_moves(_verdict_part(newest.setup), _verdict_part(w.setup)),
+        *power_moves(newest.power, w.power),
+        *((f"CO on {co_moves(moved)}",) if moved else ()),
+    )
+
+
+def _start_problem(cfg, w: World) -> str | None:
     if w.preflight_refusal is not None:
         return w.preflight_refusal
     if w.held_session is not None:
         held, status = w.held_session
-        return f"session {held} is {status}: resume it or abort it before starting another"
+        return f"Session {held} is {status}: Resume or Abort it first."
     if cfg.mode is not Mode.CO:
         return f"the {cfg.mode.value} mode is not built yet; only per-core CO runs"
     problem = config_problem(cfg, w.co_range)
@@ -327,33 +369,7 @@ def _start_problem(cfg, e: Start, w: World) -> str | None:
     unreadable = sorted(core for core in cfg.selected if bios.get(core) is None)
     if unreadable:
         return f"the CO of cores {unreadable} could not be read at Start"
-    named = _to_acknowledge(cfg, w)
-    if named and not e.acknowledged:
-        return f"{named}: acknowledge to start"
     return None
-
-
-def _to_acknowledge(cfg: MachineConfig, w: World) -> str:
-    bios = dict(w.bios_co)
-    already = sorted(core for core in cfg.selected if bios[core] != 0)
-    changed = [] if w.newest_base is None else co_changed_since(w.newest_base[1], bios, cfg.selected)
-    named = []
-    if already:
-        named.append(f"cores {already} read a CO other than 0 at Start, set by the BIOS or written since boot")
-    if changed:
-        named.append(f"the CO differs from when session {w.newest_base[0]} started: {', '.join(changed)}")
-    if w.newest_unread is not None:
-        named.append(f"{w.newest_unread}, so whether the CO moved since it started cannot be judged")
-    return "; ".join(named)
-
-
-def co_changed_since(base_co, reads: dict[int, int | None], cores) -> list[str]:
-    base = dict(base_co)
-    return [
-        f"C{core} {'unread' if base.get(core) is None else base[core]} to {reads[core]}"
-        for core in sorted(cores)
-        if reads[core] is not None and base.get(core) != reads[core]
-    ]
 
 
 def _resume(s: SessionState, e: Resume, w: World) -> Transition:
@@ -536,7 +552,7 @@ def _restart_on_setup(s: SessionState, e: RestartOnSetup, w: World) -> Transitio
         SessionState(next_token=s.next_token), Start(s.config, e.child_id, s.seed, e.acknowledged), world, hinted=False
     )
     if started.refused is not None:
-        return Transition(s, refused=started.refused)
+        return Transition(s, refused=started.refused, asks=started.asks)
     rest = tuple(effect for effect in started.effects if not isinstance(effect, Commit))
     restarted = Announce(
         "restarted",

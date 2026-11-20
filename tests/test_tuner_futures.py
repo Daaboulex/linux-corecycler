@@ -121,6 +121,7 @@ FAULTS = (
     "linger_raise",
     "bios_co",
     "sleep",
+    "shaper",
 )
 BETWEEN_RUNS = ("ccd_map_unknown", "co_range_unknown", "tjmax_read")
 FOREIGN_FAULTS = ProgramFaults(
@@ -412,7 +413,7 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault == "dbfail" and not (s.lifecycle is Lifecycle.RUNNING or ended(fake)):
             continue
-        if fault in ("setup", "kernel") and not ended(fake):
+        if fault in ("setup", "kernel", "shaper") and not ended(fake):
             continue
         if fault in BETWEEN_RUNS and not ended(fake):
             continue
@@ -501,6 +502,10 @@ def act(fake: Fake, move: str) -> None:
             fake.reboot()
             now = dict(fake.setup)
             fake.setup = tuple(sorted({**now, "bios": "B" if now["bios"] == "A" else "A"}.items()))
+        case "shaper":
+            now = dict(fake.setup)
+            shaper = SHAPER_SET if now["curve_shaper"] == SHAPER_ZERO else SHAPER_ZERO
+            fake.setup = tuple(sorted({**now, "curve_shaper": shaper}.items()))
         case "kernel":
             fake.reboot()
             now = dict(fake.setup)
@@ -1052,12 +1057,14 @@ def tiny(cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored
         **cfg,
     )
     fake.completed = completed
-    fake.setup = (("bios", "A"), ("kernel", "K1"))
+    fake.setup = (("bios", "A"), ("curve_shaper", SHAPER_ZERO), ("kernel", "K1"))
     start(fake, session_id=1 + len(completed))
     return fake
 
 
 BALANCED = (("platform profile", "balanced"),)
+SHAPER_ZERO = "Min 0/0/0, Low 0/0/0"
+SHAPER_SET = "Min 0/0/0, Low -3/-2/-1"
 
 ONE_OF_EACH = {
     fault: 1
@@ -1082,6 +1089,7 @@ ONE_OF_EACH = {
         "linger_raise",
         "bios_co",
         "sleep",
+        "shaper",
         *BETWEEN_RUNS,
     )
 }
@@ -1364,6 +1372,8 @@ def test_every_future_of_a_session_that_cools_between_cores_comes_to_rest():
         (2, [-1, -1], {"crash": 3, "total": 3}, {}),
         (3, [-3, 0, -2], {"pause": 1, "bios_co": 1, "press": 1, "total": 3}, {"selected": (0, 1)}),
         (2, [-3, -2], {"sleep": 1, "total": 1}, {}),
+        (1, [-3], {"shaper": 1, "press": 1, "total": 2}, {}),
+        (3, [-3, 0, -2], {"bios_co": 1, "press": 1, "total": 2}, {"selected": (0, 1)}),
         (1, [-3], {"pause": 1, "mce_logged": 1, "kernel": 1, "total": 3}, {}),
         (2, [-3, -2], {"thermal": 1, "stays_hot": 1, "lie": 1, "total": 3}, {"cool_min_s": 1.0, "cool_cap_s": 3.0}),
         (1, [-6], {"crash": 3, "co_range_unknown": 1, "reengage": 1, "total": 5}, {"starts": ((0, -5),)}),

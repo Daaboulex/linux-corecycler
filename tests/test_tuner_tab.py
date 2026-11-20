@@ -34,7 +34,7 @@ from corecycler.gui.widgets import spoken
 from corecycler.history.db import HistoryDB
 from corecycler.monitor.frequency import PowerState
 from corecycler.smu.writer_lock import co_writer
-from corecycler.tuner.live import Identity, Store, config_from_json
+from corecycler.tuner.live import config_from_json
 from corecycler.tuner.machine.session import config_problem
 from corecycler.tuner.machine.types import MachineConfig, Mode
 from corecycler.tuner.orders import Method
@@ -73,8 +73,8 @@ def topology(cores: int = 4) -> CPUTopology:
     return topo
 
 
-def tab(db, co_range=CO_RANGE, reads=None) -> tt.TunerTab:
-    return tt.TunerTab(db, topology(), co_range, lambda core: (reads or {}).get(core, 0))
+def tab(db, co_range=CO_RANGE) -> tt.TunerTab:
+    return tt.TunerTab(db, topology(), co_range)
 
 
 @pytest.mark.req("TM.A4.orders")
@@ -83,7 +83,7 @@ def test_the_ccd_order_is_greyed_with_its_reason_when_every_core_sits_on_one_ccd
     topo = topology()
     for core, info in topo.cores.items():
         topo.cores[core] = replace(info, ccd=ccd_of(core))
-    t = tt.TunerTab(db, topo, CO_RANGE, lambda core: 0)
+    t = tt.TunerTab(db, topo, CO_RANGE)
     items = [t._order.model().item(index) for index in range(t._order.count())]
     alternate = items[t._order.findData(tt.Method.ALTERNATE.value)]
     assert alternate.isEnabled() is not greyed
@@ -235,7 +235,7 @@ def test_without_a_session_nothing_but_start_is_offered(db, home):
 
 
 def test_without_a_writable_co_or_a_database_start_is_off(home):
-    t = tt.TunerTab(None, topology(), None, None)
+    t = tt.TunerTab(None, topology(), None)
     assert not t._buttons["Start"].isEnabled()
     assert t._view is None
 
@@ -518,7 +518,7 @@ def test_a_missing_tool_that_is_not_supplied_launches_nothing(db, home, launched
 @pytest.mark.parametrize(("button", "action"), [("Resume", "resume"), ("Validate", "validate")])
 def test_a_session_action_names_the_session_in_view(db, home, launched, tmp_path, button, action):
     saved = save_machine_session(db, tmp_path, "paused" if action == "resume" else "completed")
-    t = tab(db, reads={0: -20})
+    t = tab(db)
     t._buttons[button].click()
     assert launched[0][0][4:7] == [f"--{action}", "--session", str(saved.session_id)]
     assert "--acknowledge" not in launched[0][0]
@@ -532,7 +532,7 @@ def test_abort_is_offered_for_a_held_session_without_a_driver_and_launches_one(
     db, home, launched, tmp_path, status, offered
 ):
     saved = save_machine_session(db, tmp_path, status)
-    t = tab(db, reads={0: -20})
+    t = tab(db)
     assert t._buttons["Abort"].isEnabled() is offered
     tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
     t._buttons["Abort"].click()
@@ -541,86 +541,60 @@ def test_abort_is_offered_for_a_held_session_without_a_driver_and_launches_one(
     )
 
 
-@pytest.mark.req("L01.15.list", "Q7", "UI1.bios")
-def test_start_over_set_values_asks_first_and_names_them(db, home, launched):
-    t = tab(db, reads={1: -20, 3: -10, 2: None})
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Cancel
-    t._buttons["Start"].click()
-    assert launched == []
-    assert "C1 -20, C3 -10." in tt.QMessageBox.question.call_args.args[2]
-    t._core_boxes[1].setChecked(False)
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
-    t._buttons["Start"].click()
-    assert "C3 -10." in tt.QMessageBox.question.call_args.args[2]
-    assert launched[0][0][-3:] == ["--acknowledge", "--db", str(db.path)]
+ASKED_LOG = (
+    "10:00:00 ask: Starts every core from 0.\n"
+    "10:00:00 ask: CO already set on the 4 tuned cores (-10 to -20); the tuner replaces it until the next reboot.\n"
+    "10:00:00 refused: Run again with --acknowledge to start.\n"
+)
+
+
+def asked(t, home, start: bool) -> None:
+    (home / "tuner" / "driver.log").write_text(ASKED_LOG)
+    box = tt.QMessageBox.return_value
+    box.clickedButton.return_value = box.addButton.return_value if start else None
+    t._child.code = tt.EXIT_ASKS
+    t.refresh()
+
+
+@pytest.mark.req("L01.15.list", "L01.15.driver", "Q7", "UI1.bios")
+@pytest.mark.parametrize("button", ["Start", "Restart"])
+def test_a_launch_the_driver_asks_about_shows_its_lines_and_runs_again_only_after_start(
+    db, home, launched, tmp_path, button
+):
+    if button == "Restart":
+        saved = save_machine_session(db, tmp_path, "paused")
+        db.insert_tuner_event(saved.session_id, "setup_changed: BIOS A to B.", this_boot(), "paused")
+    t = tab(db)
+    t._buttons[button].click()
+    first = launched[0][0]
+    assert "--acknowledge" not in first
+    asked(t, home, start=False)
+    assert tt.QMessageBox.call_args.args[1:3] == (
+        "Start tuning?",
+        "Starts every core from 0.\n"
+        "CO already set on the 4 tuned cores (-10 to -20); the tuner replaces it until the next reboot.",
+    )
+    box = tt.QMessageBox.return_value
+    assert box.addButton.call_args_list[0].args[0] == "Start"
+    assert box.addButton.call_args_list[1].args[0] is tt.QMessageBox.StandardButton.Cancel
+    box.exec.assert_called_once_with()
+    assert len(launched) == 1
+    t._buttons[button].click()
+    assert launched[1][0] == first
+    asked(t, home, start=True)
+    db_at = first.index("--db")
+    assert launched[2][0] == [*first[:db_at], "--acknowledge", *first[db_at:]]
 
 
 @pytest.mark.req("L01.15.zero")
-def test_start_over_zero_values_asks_nothing(db, home, launched):
+def test_a_launch_the_driver_does_not_ask_about_shows_no_dialog(db, home, launched):
     t = tab(db)
     t._buttons["Start"].click()
-    tt.QMessageBox.question.assert_not_called()
-    assert "--acknowledge" not in launched[0][0]
-
-
-@pytest.mark.req("C14", "L01.15.changed")
-def test_start_names_a_core_whose_co_differs_from_the_newest_session_s_base_even_at_0(db, home, launched, tmp_path):
-    saved = save_machine_session(db, tmp_path, "completed")
-    Store(db, tmp_path / "state", Identity("bios-1", "cpu-1", None)).save(
-        replace(saved, base_co=((0, -10), (1, -4), (2, 0), (3, 0))), this_boot()
-    )
-    t = tab(db, reads={1: None})
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
-    t._buttons["Start"].click()
-    assert tt.QMessageBox.question.call_args.args[1:3] == (
-        "Curve Optimizer values at Start",
-        f"The CO differs from when session {saved.session_id} started: C0 -10 to 0.\n\nStart anyway?",
-    )
-    assert "--acknowledge" in launched[0][0]
-
-
-@pytest.mark.req("C14")
-def test_start_over_a_newest_session_that_cannot_be_read_asks_first_and_names_it(db, home, launched, tmp_path):
-    saved = save_machine_session(db, tmp_path, "aborted")
-    db._execute_raw(
-        "UPDATE tuner_sessions SET machine_json = json_remove(machine_json, '$.base_co') WHERE id = ?",
-        (saved.session_id,),
-    )
-    t = tab(db)
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Cancel
-    t._buttons["Start"].click()
-    assert launched == []
-    assert tt.QMessageBox.question.call_args.args[1:3] == (
-        "Curve Optimizer values at Start",
-        f"The newest session {saved.session_id} could not be read: KeyError('base_co'), so whether the CO moved since "
-        "it started cannot be judged.\n\nStart anyway?",
-    )
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
-    t._buttons["Start"].click()
-    assert "--acknowledge" in launched[0][0]
-
-
-def test_restart_asks_about_the_session_s_own_cores(db, home, launched, tmp_path):
-    saved = save_machine_session(db, tmp_path, "paused")
-    db.insert_tuner_event(saved.session_id, "setup_changed: bios was A, is now B", this_boot(), "paused")
-    core = saved.cores[0].core
-    t = tab(db, reads={core: -5})
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Cancel
-    t._buttons["Restart"].click()
-    assert launched == []
-    tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
-    t._buttons["Restart"].click()
-    assert f"C{core} -5." in tt.QMessageBox.question.call_args.args[2]
-    assert launched[0][0][4:8] == ["--restart", "--session", str(saved.session_id), "--acknowledge"]
-
-
-def test_restart_without_a_co_reader_leaves_the_question_to_the_driver(db, home, launched, tmp_path):
-    saved = save_machine_session(db, tmp_path, "paused")
-    db.insert_tuner_event(saved.session_id, "setup_changed: bios was A, is now B", this_boot(), "paused")
-    t = tt.TunerTab(db, topology(), None, None)
-    t._buttons["Restart"].click()
-    tt.QMessageBox.question.assert_not_called()
-    assert launched[0][0][4:] == ["--restart", "--session", str(saved.session_id), "--db", str(db.path)]
+    (home / "tuner" / "driver.log").write_text("10:00:00 started: session 1\n")
+    t._child.code = 0
+    t.refresh()
+    tt.QMessageBox.assert_not_called()
+    assert len(launched) == 1
 
 
 @pytest.mark.req("INT.4")
@@ -772,7 +746,7 @@ def test_the_real_driver_starts_from_the_tab_and_its_refusal_comes_back(db, tmp_
     data = tmp_path / "home" / ".local" / "share" / "corecycler"
     monkeypatch.setattr(tt, "data_dir", lambda: data)
     on_disk = HistoryDB(tmp_path / "h.db")
-    t = tt.TunerTab(on_disk, topology(), CO_RANGE, None)
+    t = tt.TunerTab(on_disk, topology(), CO_RANGE)
     t._launch(["--abort", "--session", "1"])
     deadline = time.monotonic() + 60
     while t._child is not None and time.monotonic() < deadline:

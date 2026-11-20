@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from corecycler.cli import EXIT_LOCKED, EXIT_MEANINGS, EXIT_REFUSED
+from corecycler.cli import EXIT_ASKS, EXIT_LOCKED, EXIT_MEANINGS, EXIT_REFUSED
 from corecycler.config import tools
 from corecycler.config.paths import atomic_write, child_environment, data_dir, hand_back
 from corecycler.engine import detector as kernel
@@ -57,7 +57,6 @@ from corecycler.monitor.power_profile import power_profile
 from corecycler.smu.writer_lock import running_driver
 from corecycler.tuner.live import ONE_CORE_STAGES, config_to_json, read_stored
 from corecycler.tuner.live_hw import sched_ext_note
-from corecycler.tuner.machine.session import co_changed_since
 from corecycler.tuner.machine.types import (
     HELD_STATUSES,
     KNOB_FLOOR,
@@ -72,8 +71,6 @@ from corecycler.tuner.orders import Method, default_method, order_problem
 from corecycler.tuner.stages import REST_MARGIN_C, WARM_HOLD
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from corecycler.engine.topology import CPUTopology
     from corecycler.history.db import HistoryDB
 
@@ -205,6 +202,7 @@ STAGE_DEFAULT = next(f.default for f in fields(MachineConfig) if f.name == "stag
 STAGE_ORDER = tuple(load for load, _ in STAGE_DEFAULT)
 CEILING = 1_000_000_000
 DATABASE_FAILED = "database_failed: "
+ASKED = " ask: "
 BOX_WIDTH = 110
 CORES_PER_ROW = 4  # equivalent-mutant: five boxes a row are no wider than the setting rows, six are
 GRID_STATE = {
@@ -327,14 +325,13 @@ class TunerTab(QWidget):
         db: HistoryDB | None,
         topology: CPUTopology | None,
         co_range: tuple[int, int] | None,
-        read_co: Callable[[int], int | None] | None,
     ) -> None:
         super().__init__()
         self._db = db
         self._topology = topology
         self._co_range = co_range
-        self._read_co = read_co
         self._child: subprocess.Popen | None = None
+        self._launched: list[str] = []  # equivalent-mutant: _reap reads it only after _launch set it
         self._running = False
         self._test_running = False
         self._view: SessionView | None = None
@@ -669,52 +666,22 @@ class TunerTab(QWidget):
         state = data_dir() / "tuner"
         state.mkdir(parents=True, exist_ok=True)
         path = state / "start-config.json"
-        config = self.config()
-        over = self._over_set_values(config.selected)
-        if over is None:
-            return
-        atomic_write(path, json.dumps(config_to_json(config)))
-        self._launch(["--start", "--config", str(path), *over])
+        atomic_write(path, json.dumps(config_to_json(self.config())))
+        self._launch(["--start", "--config", str(path)])
 
-    def _over_set_values(self, cores: tuple[int, ...]) -> list[str] | None:
-        if self._read_co is None:
-            return []
-        values = {core: self._read_co(core) for core in cores}
-        already = ", ".join(f"C{core} {value}" for core, value in sorted(values.items()) if value not in (0, None))
-        newest = self._view
-        changed = (
-            [] if newest is None or newest.stored is None else co_changed_since(newest.stored.base_co, values, cores)
-        )
-        unread = None if newest is None else newest.problem
-        if not already and not changed and unread is None:
-            return []
-        said = []
-        if already:
-            said.append(
-                f"These cores already run a Curve Optimizer value, set by the BIOS or written since boot: {already}."
-                "\n\nThe tuner searches each core from 0, or from where the newest completed session with this setup"
-                " and power state ended, and replaces these values while it runs. A reboot brings the BIOS values back."
-            )
-        if changed:
-            said.append(f"The CO differs from when session {newest.session_id} started: {', '.join(changed)}.")
-        if unread is not None:
-            said.append(f"The newest {unread}, so whether the CO moved since it started cannot be judged.")
-        answer = QMessageBox.question(
-            self,
-            "Curve Optimizer values at Start",
-            "\n\n".join([*said, "Start anyway?"]),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        return ["--acknowledge"] if answer == QMessageBox.StandardButton.Yes else None
+    def _ask(self, lines: list[str], args: list[str]) -> None:
+        box = QMessageBox(QMessageBox.Icon.Question, "Start tuning?", "\n".join(lines), parent=self)
+        start = box.addButton("Start", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is start:
+            self._launch([*args, "--acknowledge"])
 
     def _on_session(self, action: str) -> None:
         view = self._view
         if view is None or not self._tools_ready() or not self._scheduler_allows():
             return
         extra: list[str] | None = []
-        if action == "restart":
-            extra = self._over_set_values(view.stored.config.selected)
         if action == "resume" and view.status == "quarantined":
             extra = self._reengage(view.session_id)
         if extra is None:
@@ -789,6 +756,7 @@ class TunerTab(QWidget):
                 env=environment,
                 start_new_session=True,
             )
+        self._launched = args
         hand_back(output)
         self._note(f"started the driver: {' '.join(args)}")
         self._enable_controls()
@@ -809,6 +777,8 @@ class TunerTab(QWidget):
         failure = next((line.partition(DATABASE_FAILED)[2] for line in reversed(lines) if DATABASE_FAILED in line), "")
         if failure:
             QMessageBox.critical(self, "The history database failed", failure)
+        if code == EXIT_ASKS:
+            self._ask([line.partition(ASKED)[2] for line in lines if ASKED in line], self._launched)
 
     def _driver_output(self) -> list[str]:
         try:

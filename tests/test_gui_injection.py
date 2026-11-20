@@ -49,7 +49,7 @@ def _tuner_tab():
         _qapp()
         from corecycler.gui.tuner_tab import TunerTab
 
-        _CACHE["tuner"] = TunerTab(None, _topo(), (-50, 10), None)
+        _CACHE["tuner"] = TunerTab(None, _topo(), (-50, 10))
     return _CACHE["tuner"]
 
 
