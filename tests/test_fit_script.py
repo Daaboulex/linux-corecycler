@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import importlib
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -175,3 +177,122 @@ def test_a_real_step_runs_its_workers_low_and_first_to_kill_and_returns_pytest_s
     assert fit.run(["-q", "-p", "no:cacheprovider", "test_adj.py"], 120, tmp_path, most=1)[0] is True
     passed, output = fit.run(["-q", "-p", "no:cacheprovider", "test_red.py"], 120, tmp_path, most=1)
     assert (passed, "assert 1 == 2" in output) == (False, True)
+
+
+def test_the_cpu_time_of_a_process_is_read_after_its_name_whatever_the_name_holds():
+    stat = b"42 (a) b (c) S 1 42 42 0 -1 4194560 100 0 0 0 250 50 30 20 20 0 1 0 100 0 0"
+    assert fit.cpu_seconds(stat) == 350 / fit.TICKS
+
+
+def stepped(monkeypatch, tmp_path, source, timeout, env=None):
+    monkeypatch.setattr(fit, "learned_peak_mb", 64)
+    (tmp_path / "test_x.py").write_text(source)
+    started = time.monotonic()
+    passed, output = fit.run(["-q", "-p", "no:cacheprovider", "test_x.py"], timeout, tmp_path, env, most=1)
+    return passed, output, time.monotonic() - started
+
+
+WAITS = (
+    "import threading\n\n\ndef side(event):\n    event.wait()\n\n\ndef test_wait():\n"
+    "    event = threading.Event()\n    threading.Thread(target=side, args=(event,), daemon=True).start()\n"
+    "    event.wait()\n"
+)
+SPINS = "def test_spin():\n    while True:\n        pass\n"
+
+
+def test_a_step_whose_processes_stop_using_cpu_is_stopped_as_stuck_and_shows_where_it_waited(monkeypatch, tmp_path):
+    monkeypatch.setattr(fit, "IDLE_S", 2.0)
+    passed, output, took = stepped(monkeypatch, tmp_path, WAITS, 120)
+    assert passed is False
+    assert output.endswith(f"\n{fit.STUCK}: its processes used under 1% of one CPU for 2 s")
+    assert ", line 11 in test_wait" in output
+    assert ", line 5 in side" in output
+    assert took < 60
+
+
+def test_only_the_cpu_time_a_process_gains_counts_as_work():
+    assert fit.gained({1: 2.0, 2: 5.0}, {1: 3.5, 3: 1.0}) == 2.5
+    assert fit.gained({1: 5.0}, {1: 4.0}) == 0.0
+
+
+def clocked(monkeypatch, tmp_path, times, readings, timeout):
+    monkeypatch.setattr(fit, "IDLE_S", 10.0)
+    monkeypatch.setattr(fit, "IDLE_SHARE", 0.1)
+    monkeypatch.setattr(fit, "_memory", lambda: ROOMY)
+    clock = iter(times)
+    monkeypatch.setattr(fit, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda seconds: None))
+    read = []
+    monkeypatch.setattr(fit, "_cpu", lambda pids: read.append(pids) or readings[len(read) - 1])
+    with tempfile.TemporaryFile("w+") as sink:
+        kind = fit._step([sys.executable, "-c", "import time; time.sleep(60)"], tmp_path, None, timeout, sink)[0]
+    return kind, len(read)
+
+
+def test_a_quiet_spell_starts_when_a_share_of_work_was_last_reached_and_ends_on_the_second(monkeypatch, tmp_path):
+    times = [0.0, 12.0, 17.0, 22.0, 27.0]
+    readings = [{1: 1.0}, {1: 1.0, 2: 0.5}, {1: 1.0}, {1: 1.0}]
+    assert clocked(monkeypatch, tmp_path, times, readings, 1000) == ("stuck", 3)
+
+
+def test_a_step_is_late_only_once_past_its_time_not_on_it(monkeypatch, tmp_path):
+    times = [0.0, 30.0, 31.0]
+    readings = [{1: 1.0}, {1: 2.0}]
+    assert clocked(monkeypatch, tmp_path, times, readings, 30) == ("late", 2)
+
+
+def test_a_step_that_keeps_using_cpu_is_not_stuck_however_long_it_takes(monkeypatch, tmp_path):
+    monkeypatch.setattr(fit, "IDLE_S", 1.0)
+    busy = (
+        "import time\n\n\ndef test_busy():\n    end = time.process_time() + 4\n"
+        "    while time.process_time() < end:\n        pass\n"
+    )
+    passed, output, _ = stepped(monkeypatch, tmp_path, busy, 120)
+    assert passed is True, output
+
+
+def test_a_step_past_its_time_shows_where_each_process_was(monkeypatch, tmp_path):
+    spinning = tmp_path / "spinning"
+    monkeypatch.setattr(fit, "IDLE_S", 7200.0)
+    real = time.monotonic
+    monkeypatch.setattr(fit.time, "monotonic", lambda: real() + (3600 if spinning.exists() else 0))
+    spins = (
+        f"from pathlib import Path\n\n\ndef test_spin():\n    Path({str(spinning)!r}).touch()\n"
+        "    while True:\n        pass\n"
+    )
+    passed, output, _ = stepped(monkeypatch, tmp_path, spins, 60)
+    assert passed is False
+    assert ", line 7 in test_spin" in output
+    assert output.endswith("\nthe test selection did not finish within 60 s")
+
+
+def test_a_step_keeps_the_python_path_it_was_given_behind_the_folder_of_its_plugin(monkeypatch, tmp_path):
+    given = os.pathsep.join(filter(None, ("/given", os.environ.get("PYTHONPATH"))))
+    reads = (
+        "import os\n\n\ndef test_path():\n"
+        f"    assert os.environ['PYTHONPATH'].split(os.pathsep)[:2] == [{str(Path(fit.__file__).parent)!r}, '/given']\n"
+    )
+    passed, output, _ = stepped(monkeypatch, tmp_path, reads, 120, {**os.environ, "PYTHONPATH": given})
+    assert passed is True, output
+
+
+def test_a_stopped_pytest_writes_where_it_was_and_ends_on_the_signal_it_was_stopped_with(tmp_path):
+    spinning = tmp_path / "spinning"
+    (tmp_path / "test_x.py").write_text(
+        f"from pathlib import Path\n\n\ndef test_spin():\n    Path({str(spinning)!r}).touch()\n"
+        "    while True:\n        pass\n"
+    )
+    cmd = [sys.executable, "-m", "pytest", "-p", fit.WATCH, "-q", "-p", "no:cacheprovider", "test_x.py"]
+    with tempfile.TemporaryFile("w+") as sink:
+        child = subprocess.Popen(cmd, cwd=tmp_path, env=fit._watched(None), stdout=sink, stderr=subprocess.STDOUT)
+        try:
+            while not spinning.exists() and child.poll() is None:
+                time.sleep(0.05)
+            child.send_signal(signal.SIGTERM)
+            child.wait(60)
+        finally:
+            child.kill()
+            child.wait()
+        sink.seek(0)
+        written = sink.read()
+    assert child.returncode == -signal.SIGTERM
+    assert ", line 7 in test_spin" in written
