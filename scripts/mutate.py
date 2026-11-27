@@ -12,6 +12,11 @@ With --staged or --commit it mutates only the lines that diff adds under src/
 and scripts/, in a throwaway copy of exactly that content (the index, or the commit), and runs the
 test files the same change touches unless --tests names others.
 
+Each mutant runs the tests coverage saw execute its lines, the short ones first, and stops at the
+first that fails. A line that also ran under no test's name, in a process a test started or at
+collection, runs the whole selection after them before it counts as survived; a line that ran only
+at import or under no name runs the whole selection alone.
+
     python3 scripts/mutate.py --src src/corecycler/smu/commands.py \\
         --tests tests/test_smu_commands.py --max 60
     python3 scripts/mutate.py --staged
@@ -595,11 +600,12 @@ def _tiers(mutant: Mutant, cover: Cover, cpu: CpuTimes, tests: list[str], root: 
     first, last = mutant.span
     contexts = frozenset().union(*(lines.get(number, frozenset()) for number in range(first, last + 1)))
     importers = lines[min(lines)] if lines else frozenset()
-    if mutant.at_import or not contexts or "" in contexts or contexts <= importers:
+    if mutant.at_import or contexts <= importers:
         return [tests]
-    short = sorted(test for test in contexts if cpu.get(test, 0.0) <= SHORT_S)
-    long = sorted(contexts.difference(short))
-    return [tier for tier in (short, long) if tier]
+    named = contexts.difference({""})
+    short = sorted(test for test in named if cpu.get(test, 0.0) <= SHORT_S)
+    long = sorted(named.difference(short))
+    return [tier for tier in (short, long, tests if "" in contexts else []) if tier]
 
 
 CPU_FACTOR = 5

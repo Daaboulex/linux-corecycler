@@ -408,9 +408,22 @@ def test_a_mutant_runs_only_the_tests_that_executed_its_statement_short_ones_fir
     everything = ["tests/test_a.py", "tests/test_b.py"]
     assert mutate._tiers(mutant, covered, durations, everything, tmp_path) == [[one, two], [slow]]
     assert mutate._tiers(mutant, covered, {}, everything, tmp_path) == [[one, slow, two]]
+    assert mutate._tiers(mutant, {}, durations, everything, tmp_path) == [everything]
+
+
+def test_a_mutant_also_run_outside_any_test_runs_the_tests_that_name_it_first_and_the_whole_selection_last(
+    tmp_path,
+):
+    mutant = mutate.Mutant(tmp_path / "src" / "m.py", 3, "swap comparison", "Lt -> LtE", "", (2, 5))
+    one, slow = "tests/test_a.py::test_one", "tests/test_b.py::test_slow"
+    durations = {one: 0.1, slow: mutate.SHORT_S + 0.1}
+    everything = ["tests/test_a.py", "tests/test_b.py"]
+    unnamed = {"src/m.py": {1: frozenset({""}), 3: frozenset({"", one, slow})}}
+    assert mutate._tiers(mutant, unnamed, durations, everything, tmp_path) == [[one], [slow], everything]
+    only_unnamed = {"src/m.py": {1: frozenset({one}), 3: frozenset({""})}}
+    assert mutate._tiers(mutant, only_unnamed, durations, everything, tmp_path) == [everything]
     at_import = {"src/m.py": {3: frozenset({"", one})}}
     assert mutate._tiers(mutant, at_import, durations, everything, tmp_path) == [everything]
-    assert mutate._tiers(mutant, {}, durations, everything, tmp_path) == [everything]
 
 
 def test_a_mutant_in_code_that_runs_at_import_runs_the_whole_selection(tmp_path):
@@ -439,6 +452,9 @@ def test_a_mutant_in_code_that_runs_at_import_runs_the_whole_selection(tmp_path)
     assert mutate._tiers(compare, called_at_import, {}, everything, tmp_path) == [everything]
     called_by_two = {"src/m.py": {1: frozenset({one}), compare.lineno: frozenset({one, two})}}
     assert mutate._tiers(compare, called_by_two, {}, everything, tmp_path) == [[one, two]]
+    default = next(mutant for mutant in built if mutant.description == "11 -> 12")
+    default_called_by_two = {"src/m.py": {1: frozenset({one}), default.lineno: frozenset({one, two})}}
+    assert mutate._tiers(default, default_called_by_two, {}, everything, tmp_path) == [everything]
 
 
 def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_survivor_runs_both(monkeypatch, tmp_path):
