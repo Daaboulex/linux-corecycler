@@ -5,10 +5,12 @@ Before a step it takes the cores and the memory free above a floor of a tenth of
 divided by the largest worker seen so far. While the step runs it reads free memory twice a second;
 when free memory falls under the floor it stops the step, waits for room and runs the step again,
 smaller. The memory is the host's or the tightest memory.max or memory.high of the cgroup fit runs
-in and every cgroup above it, and free memory is the least that the host or any such limit leaves,
-a cgroup's use counted without its inactive page cache, which the kernel takes back before it
-kills. fit reads this itself rather than through the app's memory budget, so it never loads the
-source it may be running mutants of.
+in and every cgroup above it up to the cgroup2 mount its mountinfo names, and free memory is the
+least that the host or any such limit leaves, a cgroup's use counted without its page cache, which
+the kernel takes back before it kills. A cgroup2 mount another mount hides is not one fit can
+reach: inside a cell /sys is empty, and the host's memory is all fit can read. fit reads this
+itself rather than through the app's memory budget, so it never loads the source it may be running
+mutants of.
 A step stopped that way gives no verdict. Every worker runs at a low priority, so other work keeps
 the CPU, and is marked first to kill.
 
@@ -61,7 +63,6 @@ RECORD = "FIT_CPU_RECORD"
 BUDGET = "FIT_CPU_BUDGET"
 OVER = "went over its CPU budget"
 STUCK = "the test selection was stuck"
-CGROUPS = Path("/sys/fs/cgroup")
 LIMITS = ("memory.max", "memory.high")
 MIB = 1024 * 1024
 
@@ -95,24 +96,40 @@ def _limit(path: Path) -> str:
 
 def _room_mb(above: Path, limit: int) -> tuple[int, int]:
     stat = dict(line.split() for line in (above / "memory.stat").read_text().splitlines())
-    used = int((above / "memory.current").read_text()) - int(stat["inactive_file"])
+    used = int((above / "memory.current").read_text()) - int(stat["inactive_file"]) - int(stat["active_file"])
     return limit // MIB, max(0, (limit - used) // MIB)
 
 
-def _caps_mb(cgroups: Path, own: str) -> list[tuple[int, int]]:
-    node = cgroups / own.strip("/")
+def _mount(proc: Path) -> Path | None:
+    for line in (proc / "self" / "mountinfo").read_text().splitlines():
+        fields, _, kind = line.partition(" - ")
+        device, point = fields.split()[2], Path(fields.split()[4])
+        if (
+            kind.split()[0] == "cgroup2"
+            and point.is_dir()
+            and point.stat().st_dev == os.makedev(*map(int, device.split(":")))
+        ):
+            return point
+    return None
+
+
+def _caps_mb(mount: Path, own: str) -> list[tuple[int, int]]:
+    node = mount / own.strip("/")
+    if not node.is_dir():
+        raise FileNotFoundError(f"fit's cgroup {own} is not under the cgroup2 mount {mount}")
     return [
         _room_mb(above, int(text))
-        for above in (node, *node.parents)[: len(Path(own).parts)]
+        for above in (node, *node.parents)[: len(node.relative_to(mount).parts) + 1]
         for name in LIMITS
         if (text := _limit(above / name)) != "max"
     ]
 
 
-def _memory(proc: Path = Path("/proc"), cgroups: Path = CGROUPS) -> dict[str, int]:
+def _memory(proc: Path = Path("/proc")) -> dict[str, int]:
     info = meminfo((proc / "meminfo").read_text())
+    mount = _mount(proc)
     entries = (line.split(":", 2) for line in (proc / "self" / "cgroup").read_text().splitlines())
-    caps = [cap for number, _, own in entries if number == "0" for cap in _caps_mb(cgroups, own)]
+    caps = [] if mount is None else [cap for number, _, own in entries if number == "0" for cap in _caps_mb(mount, own)]
     return {
         **info,
         "MemTotal": min([info["MemTotal"], *(total for total, _ in caps)]),
