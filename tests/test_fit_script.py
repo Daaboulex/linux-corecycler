@@ -37,6 +37,91 @@ def test_the_meminfo_text_reads_in_mib():
     assert fit.meminfo(text) == {"MemTotal": 31785, "MemAvailable": 14147, "HugePages_Total": 0}
 
 
+GIB = 1024**3
+HOST = "MemTotal:       67108864 kB\nMemAvailable:   58720256 kB\n"
+
+
+def machine(tmp_path, own, nodes):
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "meminfo").write_text(HOST)
+    (proc / "self" / "cgroup").write_text(own)
+    cgroups = tmp_path / "cgroup"
+    for node, files in nodes.items():
+        (cgroups / node).mkdir(parents=True, exist_ok=True)
+        for name, value in files.items():
+            (cgroups / node / name).write_text(f"{value}\n")
+    return proc, cgroups
+
+
+def charged(limit_name, limit, current, inactive):
+    stat = f"anon 1\ninactive_file {inactive}\nactive_file 7"
+    return {limit_name: limit, "memory.current": current, "memory.stat": stat}
+
+
+@pytest.mark.parametrize(
+    ("nodes", "expected"),
+    [
+        ({"app.slice/run.service": charged("memory.max", 16 * GIB, 10 * GIB, 2 * GIB)}, (16384, 8192)),
+        (
+            {
+                "app.slice": charged("memory.high", 12 * GIB, 11 * GIB, 0),
+                "app.slice/run.service": charged("memory.max", 16 * GIB, 3 * GIB, 0),
+            },
+            (12288, 1024),
+        ),
+        (
+            {
+                "app.slice": charged("memory.max", 12 * GIB, 11 * GIB, 0),
+                "app.slice/run.service": charged("memory.high", 8 * GIB, 3 * GIB, 0),
+            },
+            (8192, 1024),
+        ),
+        (
+            {
+                "app.slice": charged("memory.max", 12 * GIB, 4 * GIB, 0),
+                "app.slice/run.service": charged("memory.high", 8 * GIB, 3 * GIB, 0),
+            },
+            (8192, 5120),
+        ),
+        ({"app.slice/run.service": charged("memory.high", 8 * GIB, 9 * GIB, 0)}, (8192, 0)),
+        ({"app.slice/run.service": charged("memory.max", 100 * GIB, GIB, 0)}, (65536, 57344)),
+    ],
+)
+def test_the_free_memory_is_what_the_tightest_cgroup_limit_above_fit_leaves(tmp_path, nodes, expected):
+    proc, cgroups = machine(tmp_path, "0::/app.slice/run.service\n", nodes)
+    memory = fit._memory(proc, cgroups)
+    assert (memory["MemTotal"], memory["MemAvailable"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("own", "nodes"),
+    [
+        ("0::/app.slice/run.service\n", {}),
+        ("0::/app.slice/run.service\n", {"app.slice/run.service": {"memory.max": "max", "memory.high": "max"}}),
+        ("0::/app.slice/run.service\n", {"other.slice": charged("memory.max", GIB, GIB, 0)}),
+        ("0::/\n", {"other.slice": charged("memory.max", GIB, GIB, 0)}),
+        ("1:memory:/app.slice/run.service\n", {"app.slice/run.service": charged("memory.max", 8 * GIB, GIB, 0)}),
+    ],
+)
+def test_without_a_cgroup_limit_above_fit_the_free_memory_is_the_host_s(tmp_path, own, nodes):
+    proc, cgroups = machine(tmp_path, own, nodes)
+    assert fit._memory(proc, cgroups) == {"MemTotal": 65536, "MemAvailable": 57344}
+
+
+def test_a_cgroup_path_holding_a_colon_is_read_whole(tmp_path):
+    unit = "app.slice/dbus-:1.2-org.example.Daemon@0.service"
+    proc, cgroups = machine(tmp_path, f"0::/{unit}\n", {unit: charged("memory.max", 8 * GIB, GIB, 0)})
+    memory = fit._memory(proc, cgroups)
+    assert (memory["MemTotal"], memory["MemAvailable"]) == (8192, 7168)
+
+
+def test_a_garbled_cgroup_limit_is_an_error_not_a_missing_limit(tmp_path):
+    proc, cgroups = machine(tmp_path, "0::/run.service\n", {"run.service": charged("memory.max", "lots", GIB, 0)})
+    with pytest.raises(ValueError, match="lots"):
+        fit._memory(proc, cgroups)
+
+
 HOLDS_MEMORY_UNDER_A_CUT_NAME = """
 import sys, time
 with open("/proc/self/comm", "wb") as comm:

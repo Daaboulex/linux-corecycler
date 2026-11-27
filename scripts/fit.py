@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Run pytest on as many workers as the cores and the free memory allow, decided again at every step.
 
-Before a step it takes the cores and the memory free above the desktop's floor, divided by the
-largest worker seen so far. While the step runs it reads free memory twice a second; when free
-memory falls under the floor it stops the step, waits for room and runs the step again, smaller.
+Before a step it takes the cores and the memory free above a floor of a tenth of the memory,
+divided by the largest worker seen so far. While the step runs it reads free memory twice a second;
+when free memory falls under the floor it stops the step, waits for room and runs the step again,
+smaller. The memory is the host's or the tightest memory.max or memory.high of the cgroup fit runs
+in and every cgroup above it, and free memory is the least that the host or any such limit leaves,
+a cgroup's use counted without its inactive page cache, which the kernel takes back before it
+kills. fit reads this itself rather than through the app's memory budget, so it never loads the
+source it may be running mutants of.
 A step stopped that way gives no verdict. Every worker runs at a low priority, so other work keeps
 the CPU, and is marked first to kill.
 
@@ -56,6 +61,9 @@ RECORD = "FIT_CPU_RECORD"
 BUDGET = "FIT_CPU_BUDGET"
 OVER = "went over its CPU budget"
 STUCK = "the test selection was stuck"
+CGROUPS = Path("/sys/fs/cgroup")
+LIMITS = ("memory.max", "memory.high")
+MIB = 1024 * 1024
 
 learned_peak_mb: int | None = None
 
@@ -78,8 +86,38 @@ def workers(info: dict[str, int], cores: int, peak_mb: int, most: int | None = N
     return count if most is None else min(count, most)
 
 
-def _memory() -> dict[str, int]:
-    return meminfo(Path("/proc/meminfo").read_text())
+def _limit(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return "max"
+
+
+def _room_mb(above: Path, limit: int) -> tuple[int, int]:
+    stat = dict(line.split() for line in (above / "memory.stat").read_text().splitlines())
+    used = int((above / "memory.current").read_text()) - int(stat["inactive_file"])
+    return limit // MIB, max(0, (limit - used) // MIB)
+
+
+def _caps_mb(cgroups: Path, own: str) -> list[tuple[int, int]]:
+    node = cgroups / own.strip("/")
+    return [
+        _room_mb(above, int(text))
+        for above in (node, *node.parents)[: len(Path(own).parts)]
+        for name in LIMITS
+        if (text := _limit(above / name)) != "max"
+    ]
+
+
+def _memory(proc: Path = Path("/proc"), cgroups: Path = CGROUPS) -> dict[str, int]:
+    info = meminfo((proc / "meminfo").read_text())
+    entries = (line.split(":", 2) for line in (proc / "self" / "cgroup").read_text().splitlines())
+    caps = [cap for number, _, own in entries if number == "0" for cap in _caps_mb(cgroups, own)]
+    return {
+        **info,
+        "MemTotal": min([info["MemTotal"], *(total for total, _ in caps)]),
+        "MemAvailable": min([info["MemAvailable"], *(room for _, room in caps)]),
+    }
 
 
 def _tree(pid: int) -> list[int]:
