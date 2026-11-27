@@ -97,6 +97,9 @@
 
                 postInstall = ''
                   install -Dm644 assets/icon.svg $out/share/icons/hicolor/scalable/apps/corecycler.svg
+                  for size in 16 22; do
+                    install -Dm644 assets/icon-small.svg $out/share/icons/hicolor/''${size}x''${size}/apps/corecycler.svg
+                  done
                   install -Dm644 assets/corecycler.desktop $out/share/applications/corecycler.desktop
                   install -d $out/share/corecycler/assets
                   install -Dm644 assets/*.svg $out/share/corecycler/assets/

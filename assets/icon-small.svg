@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+<defs>
+<linearGradient id="cc-blue" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#3daee9"/>
+<stop offset="1" stop-color="#2980b9"/>
+</linearGradient>
+<linearGradient id="cc-paper" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#fcfcfc"/>
+<stop offset="1" stop-color="#dfe3e6"/>
+</linearGradient>
+<linearGradient id="cc-charcoal" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#4d5359"/>
+<stop offset="1" stop-color="#31363b"/>
+</linearGradient>
+</defs>
+<g transform="translate(0 1)" opacity="0.1">
+<path d="M 36.89 17.15 A 14.6 14.6 0 1 1 21.97 9.54" fill="none" stroke="#000000" stroke-width="7"/>
+<polygon points="29.89,8.43 20.15,2.33 22.21,16.98" fill="#000000" stroke="#000000" stroke-width="0.6" stroke-linejoin="round"/>
+</g>
+<circle cx="24.0" cy="24.0" r="11" fill="url(#cc-charcoal)"/>
+<path d="M 36.89 17.15 A 14.6 14.6 0 1 1 21.97 9.54" fill="none" stroke="url(#cc-blue)" stroke-width="7"/>
+<polygon points="29.89,8.43 20.15,2.33 22.21,16.98" fill="url(#cc-blue)" stroke="url(#cc-blue)" stroke-width="0.6" stroke-linejoin="round"/>
+<rect x="18.5" y="18.5" width="11" height="11" rx="2" fill="url(#cc-paper)"/>
+<rect x="21.0" y="21.0" width="6" height="6" rx="1" fill="url(#cc-blue)"/>
+</svg>

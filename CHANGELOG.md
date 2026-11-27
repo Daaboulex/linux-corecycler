@@ -9,6 +9,13 @@ following [Keep a Changelog](https://keepachangelog.com/) and
 Current version: 0.0.1. A per-core CPU stability tester and AMD PBO Curve
 Optimizer tuner for Linux, packaged as a NixOS module with an overlay.
 
+### Changed (2026-11-27 app icon)
+
+- The app icon is redrawn in KDE's Breeze style: a bicycle wheel whose tyre
+  is the cycle arrow, round a chip whose 16 pins are its spokes. The 16 and
+  22 px sizes install their own simpler drawing, so the icon stays sharp in
+  a panel or a title bar.
+
 ### Fixed (2026-10-27 per-core temperatures on a Vermeer whose only CCD is CCD 1)
 
 - hwmon names each CCD's temperature by its physical CCD (k10temp and

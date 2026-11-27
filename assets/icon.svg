@@ -1,53 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <!-- Gear with cycling arrows — slate/green, clean symmetry -->
-
-  <!-- 8 gear teeth: identical rects rotated around center for perfect symmetry -->
-  <g fill="#64748b">
-    <rect x="57" y="4" width="14" height="16" rx="2.5"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(45 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(90 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(135 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(180 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(225 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(270 64 64)"/>
-    <rect x="57" y="4" width="14" height="16" rx="2.5" transform="rotate(315 64 64)"/>
-  </g>
-
-  <!-- Gear body -->
-  <circle cx="64" cy="64" r="46" fill="#1e293b" stroke="#64748b" stroke-width="2.5"/>
-
-  <!-- Inner circle -->
-  <circle cx="64" cy="64" r="35" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-
-  <!-- Cycling arc arrows at r=30 (clockwise flow) -->
-  <!-- Arc 1: right side, from 25deg to 155deg -->
-  <path d="M 76.7 36.8 A 30 30 0 0 1 76.7 91.2"
-    fill="none" stroke="#22c55e" stroke-width="3" stroke-linecap="round"/>
-  <polygon points="71.2,93.7 78.4,94.8 75.0,87.6" fill="#22c55e"/>
-
-  <!-- Arc 2: left side, from 205deg to 335deg (perfect mirror) -->
-  <path d="M 51.3 91.2 A 30 30 0 0 1 51.3 36.8"
-    fill="none" stroke="#22c55e" stroke-width="3" stroke-linecap="round"/>
-  <polygon points="56.8,34.3 49.6,33.2 53.0,40.4" fill="#22c55e"/>
-
-  <!-- Core 0 (top) — active, bright green -->
-  <circle cx="64" cy="44" r="6.5" fill="#22c55e" opacity="0.9"/>
-  <text x="64" y="47" font-family="monospace" font-size="8" fill="#fff" text-anchor="middle" font-weight="bold">0</text>
-
-  <!-- Core 1 (right) — next, outlined green -->
-  <circle cx="84" cy="64" r="6.5" fill="#0f172a" stroke="#22c55e" stroke-width="1.5"/>
-  <text x="84" y="67" font-family="monospace" font-size="8" fill="#22c55e" text-anchor="middle">1</text>
-
-  <!-- Core 2 (bottom) — queued, dim -->
-  <circle cx="64" cy="84" r="6.5" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="64" y="87" font-family="monospace" font-size="8" fill="#64748b" text-anchor="middle">2</text>
-
-  <!-- Core 3 (left) — queued, dim -->
-  <circle cx="44" cy="64" r="6.5" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="44" y="67" font-family="monospace" font-size="8" fill="#64748b" text-anchor="middle">3</text>
-
-  <!-- Center hub -->
-  <circle cx="64" cy="64" r="11" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
-  <text x="64" y="59" font-family="monospace" font-size="6" fill="#64748b" text-anchor="middle" dominant-baseline="central">CO</text>
-  <text x="64" y="69" font-family="monospace" font-size="9" fill="#22c55e" text-anchor="middle" dominant-baseline="central" font-weight="bold">-35</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+<defs>
+<linearGradient id="cc-blue" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#3daee9"/>
+<stop offset="1" stop-color="#2980b9"/>
+</linearGradient>
+<linearGradient id="cc-paper" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#fcfcfc"/>
+<stop offset="1" stop-color="#dfe3e6"/>
+</linearGradient>
+<linearGradient id="cc-charcoal" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#4d5359"/>
+<stop offset="1" stop-color="#31363b"/>
+</linearGradient>
+<linearGradient id="cc-steel" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="44">
+<stop offset="0" stop-color="#c8ced3"/>
+<stop offset="1" stop-color="#95a5a6"/>
+</linearGradient>
+<linearGradient id="cc-fade" gradientUnits="userSpaceOnUse" x1="24.0" y1="24.0" x2="33.0" y2="33.0">
+<stop offset="0" stop-color="#000000" stop-opacity="0.25"/>
+<stop offset="1" stop-color="#000000" stop-opacity="0"/>
+</linearGradient>
+</defs>
+<g transform="translate(0 1)" opacity="0.1">
+<path d="M 37.60 16.77 A 15.4 15.4 0 1 1 21.86 8.75" fill="none" stroke="#000000" stroke-width="5.0"/>
+<polygon points="28.00,7.89 20.38,4.01 21.75,13.71" fill="#000000" stroke="#000000" stroke-width="0.6" stroke-linejoin="round"/>
+<circle cx="24.0" cy="24.0" r="12.4" fill="none" stroke="#000000" stroke-width="1.4"/>
+</g>
+<circle cx="24.0" cy="24.0" r="13" fill="url(#cc-charcoal)"/>
+<line x1="21.30" y1="18.00" x2="17.44" y2="14.19" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="17.44" cy="14.19" r="0.75" fill="url(#cc-paper)"/>
+<line x1="23.10" y1="18.00" x2="21.70" y2="12.43" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="21.70" cy="12.43" r="0.75" fill="url(#cc-paper)"/>
+<line x1="24.90" y1="18.00" x2="26.30" y2="12.43" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="26.30" cy="12.43" r="0.75" fill="url(#cc-paper)"/>
+<line x1="26.70" y1="18.00" x2="30.56" y2="14.19" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="30.56" cy="14.19" r="0.75" fill="url(#cc-paper)"/>
+<line x1="30.00" y1="21.30" x2="33.81" y2="17.44" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="33.81" cy="17.44" r="0.75" fill="url(#cc-paper)"/>
+<line x1="30.00" y1="23.10" x2="35.57" y2="21.70" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="35.57" cy="21.70" r="0.75" fill="url(#cc-paper)"/>
+<line x1="30.00" y1="24.90" x2="35.57" y2="26.30" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="35.57" cy="26.30" r="0.75" fill="url(#cc-paper)"/>
+<line x1="30.00" y1="26.70" x2="33.81" y2="30.56" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="33.81" cy="30.56" r="0.75" fill="url(#cc-paper)"/>
+<line x1="26.70" y1="30.00" x2="30.56" y2="33.81" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="30.56" cy="33.81" r="0.75" fill="url(#cc-paper)"/>
+<line x1="24.90" y1="30.00" x2="26.30" y2="35.57" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="26.30" cy="35.57" r="0.75" fill="url(#cc-paper)"/>
+<line x1="23.10" y1="30.00" x2="21.70" y2="35.57" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="21.70" cy="35.57" r="0.75" fill="url(#cc-paper)"/>
+<line x1="21.30" y1="30.00" x2="17.44" y2="33.81" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="17.44" cy="33.81" r="0.75" fill="url(#cc-paper)"/>
+<line x1="18.00" y1="26.70" x2="14.19" y2="30.56" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="14.19" cy="30.56" r="0.75" fill="url(#cc-paper)"/>
+<line x1="18.00" y1="24.90" x2="12.43" y2="26.30" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="12.43" cy="26.30" r="0.75" fill="url(#cc-paper)"/>
+<line x1="18.00" y1="23.10" x2="12.43" y2="21.70" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="12.43" cy="21.70" r="0.75" fill="url(#cc-paper)"/>
+<line x1="18.00" y1="21.30" x2="14.19" y2="17.44" stroke="url(#cc-steel)" stroke-width="0.75"/>
+<circle cx="14.19" cy="17.44" r="0.75" fill="url(#cc-paper)"/>
+<path d="M 28.5 19.5 L 32.7 23.7 L 32.7 32.7 L 23.7 32.7 L 19.5 28.5 L 28.5 28.5 Z" fill="url(#cc-fade)"/>
+<circle cx="24.0" cy="24.0" r="12.4" fill="none" stroke="url(#cc-steel)" stroke-width="1.4"/>
+<path d="M 37.60 16.77 A 15.4 15.4 0 0 1 38.60 19.11" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.04"/>
+<path d="M 38.55 18.96 A 15.4 15.4 0 0 1 39.18 21.43" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.11"/>
+<path d="M 39.16 21.27 A 15.4 15.4 0 0 1 39.40 23.80" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.19"/>
+<path d="M 39.40 23.64 A 15.4 15.4 0 0 1 39.24 26.18" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.28"/>
+<path d="M 39.27 26.02 A 15.4 15.4 0 0 1 38.72 28.51" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.38"/>
+<path d="M 38.77 28.36 A 15.4 15.4 0 0 1 37.85 30.73" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.49"/>
+<path d="M 37.92 30.59 A 15.4 15.4 0 0 1 36.64 32.79" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.61"/>
+<path d="M 36.73 32.66 A 15.4 15.4 0 0 1 35.13 34.64" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.73"/>
+<path d="M 35.24 34.52 A 15.4 15.4 0 0 1 33.35 36.23" fill="none" stroke="url(#cc-blue)" stroke-width="5.0" opacity="0.86"/>
+<path d="M 33.48 36.14 A 15.4 15.4 0 1 1 21.86 8.75" fill="none" stroke="url(#cc-blue)" stroke-width="5.0"/>
+<polygon points="28.00,7.89 20.38,4.01 21.75,13.71" fill="url(#cc-blue)" stroke="url(#cc-blue)" stroke-width="0.6" stroke-linejoin="round"/>
+<line x1="31.31" y1="35.70" x2="33.01" y2="38.42" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="28.95" y1="36.88" x2="30.09" y2="39.87" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="26.40" y1="37.59" x2="26.95" y2="40.74" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="23.76" y1="37.80" x2="23.70" y2="41.00" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="21.13" y1="37.50" x2="20.47" y2="40.63" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="18.61" y1="36.70" x2="17.36" y2="39.65" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="16.28" y1="35.44" x2="14.49" y2="38.09" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="14.24" y1="33.76" x2="11.98" y2="36.02" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="12.56" y1="31.72" x2="9.91" y2="33.51" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="11.30" y1="29.39" x2="8.35" y2="30.64" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="10.50" y1="26.87" x2="7.37" y2="27.53" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="10.20" y1="24.24" x2="7.00" y2="24.30" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="10.41" y1="21.60" x2="7.26" y2="21.05" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="11.12" y1="19.05" x2="8.13" y2="17.91" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="12.30" y1="16.69" x2="9.58" y2="14.99" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="13.91" y1="14.59" x2="11.57" y2="12.41" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="15.89" y1="12.84" x2="14.01" y2="10.25" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="18.17" y1="11.49" x2="16.82" y2="8.59" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<line x1="20.66" y1="10.61" x2="19.89" y2="7.50" stroke="#ffffff" stroke-opacity="0.3" stroke-width="0.9" stroke-linecap="round"/>
+<rect x="19.5" y="20.1" width="9.0" height="9.0" rx="1.3" fill="#000000" opacity="0.12"/>
+<rect x="20.85" y="18.00" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="20.85" y="28.10" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="18.00" y="20.85" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="28.10" y="20.85" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="22.65" y="18.00" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="22.65" y="28.10" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="18.00" y="22.65" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="28.10" y="22.65" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="24.45" y="18.00" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="24.45" y="28.10" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="18.00" y="24.45" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="28.10" y="24.45" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="26.25" y="18.00" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="26.25" y="28.10" width="0.9" height="1.9" fill="url(#cc-steel)"/>
+<rect x="18.00" y="26.25" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="28.10" y="26.25" width="1.9" height="0.9" fill="url(#cc-steel)"/>
+<rect x="19.5" y="19.5" width="9.0" height="9.0" rx="1.3" fill="url(#cc-paper)"/>
+<rect x="21.75" y="21.75" width="4.5" height="4.5" rx="0.8" fill="url(#cc-blue)"/>
 </svg>
