@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
+import json
 import os
 import re
 import subprocess
@@ -17,6 +19,12 @@ _spec = importlib.util.spec_from_file_location("mutate", SCRIPT)
 mutate = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = mutate
 _spec.loader.exec_module(mutate)
+
+
+@pytest.fixture(autouse=True)
+def _runs_start_without_the_runner_s_folders(monkeypatch):
+    for name in (mutate.fit.STACKS, mutate.fit.BUDGET, mutate.fit.RECORD):
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_a_passing_selection_is_not_reported_as_failed_in_this_project_s_own_environment():
@@ -268,7 +276,7 @@ def test_src_without_max_runs_every_mutant_of_the_named_file_and_restores_it(mon
     ran = []
     monkeypatch.setattr(mutate, "REPO", tmp_path)
     monkeypatch.setattr(mutate, "_baseline", lambda *args: ({}, {}))
-    monkeypatch.setattr(mutate, "_failure", lambda tests, timeout, root: ran.append(tests) or "killed")
+    monkeypatch.setattr(mutate, "_failure", lambda tests, timeout, root, env, writable: ran.append(tests) or "killed")
     monkeypatch.setattr(sys, "argv", ["mutate.py", "--src", str(tmp_path / "m.py"), "--tests", "tests/test_m.py"])
     assert mutate.main() == 0
     assert len(ran) == mutate._count(source) > 1
@@ -396,7 +404,7 @@ def test_a_mutant_runs_only_the_tests_that_executed_its_statement_short_ones_fir
     mutant = mutate.Mutant(tmp_path / "src" / "m.py", 3, "swap comparison", "Lt -> LtE", "", (2, 5))
     one, two, slow = "tests/test_a.py::test_one", "tests/test_b.py::test_two", "tests/test_b.py::test_slow"
     covered = {"src/m.py": {2: frozenset({one, slow}), 4: frozenset({two}), 9: frozenset({"tests/test_c.py::x"})}}
-    durations = {one: 0.1, slow: mutate.SHORT_S + 0.1}
+    durations = {one: 0.1, two: mutate.SHORT_S, slow: mutate.SHORT_S + 0.1}
     everything = ["tests/test_a.py", "tests/test_b.py"]
     assert mutate._tiers(mutant, covered, durations, everything, tmp_path) == [[one, two], [slow]]
     assert mutate._tiers(mutant, covered, {}, everything, tmp_path) == [[one, slow, two]]
@@ -442,7 +450,7 @@ def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_surviv
     for killing, verdict, runs in ((short, 0, [[short]]), (None, 1, [[short], [long]])):
         ran = []
 
-        def failure(tests, timeout, root, killing=killing, ran=ran):
+        def failure(tests, timeout, root, env, writable, killing=killing, ran=ran):
             ran.append(tests)
             return "killed" if killing in tests else None
 
@@ -452,21 +460,19 @@ def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_surviv
     assert source.read_text() == "def flag():\n    return 1 < 2\n"
 
 
-def test_a_tier_waits_a_multiple_of_its_tests_serial_baseline_seconds_at_least_the_floor_at_most_the_timeout():
-    quick, first, second = "tests/test_a.py::test_quick", "tests/test_a.py::test_first", "tests/test_b.py::test_second"
-    durations = {quick: 0.1, first: 20.0, second: 30.0}
-    assert mutate._limit([quick], durations, 600) == mutate.LIMIT_FLOOR_S < 600
-    assert mutate.LIMIT_FACTOR * 50.0 <= mutate._limit([first, second], durations, 600) < 600
-    assert mutate._limit([first, second], durations, 100) == 100
+def test_each_test_may_use_five_times_its_baseline_cpu_time_and_ten_seconds_more(monkeypatch, tmp_path):
+    seen = {}
+
+    def run(targets, tests, timeout, root, cap, baseline, env, writable):
+        seen.update(json.loads(Path(env[mutate.fit.BUDGET]).read_text()))
+        return 7
+
+    monkeypatch.setattr(mutate, "_run", run)
+    assert mutate._mutate([], [], 10, tmp_path, 0, ({}, {"t.py::a": 2.0, "t.py::b": 0.0})) == 7
+    assert seen == {"t.py::a": 20.0, "t.py::b": 10.0}
 
 
-def test_a_tier_holding_a_test_the_baseline_did_not_time_waits_the_whole_timeout():
-    known = "tests/test_a.py::test_known"
-    for tier in ([known, "tests/test_a.py::test_new"], ["tests/test_a.py"], []):
-        assert mutate._limit(tier, {known: 0.1}, 600) == 600
-
-
-def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_whole_timeout(
+def test_a_mutant_that_spins_its_test_is_killed_at_its_cpu_budget_not_at_the_whole_timeout(
     monkeypatch, tmp_path, capsys
 ):
     (tmp_path / "src").mkdir()
@@ -475,12 +481,12 @@ def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_
     source.write_text("def wait(ready):\n    while not ready():\n        pass\n    return True\n")
     (tmp_path / "tests" / "test_m.py").write_text(
         'import sys\nfrom pathlib import Path\n\nsys.path.insert(0, str(Path(__file__).parent.parent / "src"))\n'
-        "from m import wait\n\n\ndef test_wait():\n    asked = []\n    assert wait(lambda: asked.append(1) is None)\n"
-        "    assert asked\n"
+        "from m import wait\n\n\ndef test_wait():\n    asked = [False]\n"
+        "    assert wait(lambda: asked.__setitem__(0, True) is None)\n    assert asked[0]\n"
     )
     test = "tests/test_m.py::test_wait"
     baseline = ({"src/m.py": {1: frozenset({""}), 2: frozenset({test})}}, {test: 0.01})
-    monkeypatch.setattr(mutate, "LIMIT_FLOOR_S", 10)
+    monkeypatch.setattr(mutate, "CPU_FLOOR_S", 1.0)
     timeout = 60
     started = time.monotonic()
     assert mutate._mutate([(source, [mutate.Hunk(2, 1, ())])], [test], timeout, tmp_path, 0, baseline) == 0
@@ -488,7 +494,7 @@ def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_
     out = capsys.readouterr().out
     assert "mutants 2  killed 2  survived 0" in out
     assert sorted(out.splitlines()[1]) == [".", "T"]
-    assert "  TIMED OUT src/m.py:2  drop not (limit 10 s)" in out and out.count("TIMED OUT") == 1
+    assert f"  HUNG src/m.py:2  drop not: {test} {mutate.fit.OVER}: " in out and out.count("  HUNG ") == 1
 
 
 def test_a_handful_of_named_tests_runs_on_one_worker_and_anything_larger_as_the_machine_allows(monkeypatch):
@@ -516,7 +522,8 @@ def test_the_baseline_maps_each_line_to_the_tests_that_executed_it(tmp_path):
     )
     (tmp_path / "tests" / "test_three.py").write_text(
         head
-        + "import time\n\nfrom pkg.mod import one\n\n\ndef test_three():\n    time.sleep(0.3)\n    assert one() == 1\n"
+        + "import time\n\nfrom pkg.mod import one\n\n\ndef test_three():\n    end = time.process_time() + 0.3\n"
+        + "    while time.process_time() < end:\n        pass\n    assert one() == 1\n"
     )
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / "tool.py").write_text("def four():\n    return 4\n")
@@ -529,9 +536,9 @@ def test_the_baseline_maps_each_line_to_the_tests_that_executed_it(tmp_path):
         "tests/test_tool.py::test_tool",
         "tests/test_two.py::test_two",
     ]
-    cover, durations = mutate._baseline(named, 120, tmp_path)
-    assert set(durations) == set(named)
-    assert durations["tests/test_three.py::test_three"] >= 0.3 > durations["tests/test_one.py::test_one"]
+    cover, cpu = mutate._baseline(named, 120, tmp_path)
+    assert set(cpu) == set(named)
+    assert cpu["tests/test_three.py::test_three"] > 0.2 > cpu["tests/test_one.py::test_one"]
     lines = cover["src/pkg/mod.py"]
     assert lines[2] == frozenset({"tests/test_one.py::test_one", "tests/test_three.py::test_three"})
     assert lines[6] == frozenset({"tests/test_two.py::test_two"})
@@ -1058,7 +1065,7 @@ def test_the_report_counts_each_operator_s_mutants_survivors_and_seconds_and_src
     for path in (staged, whole):
         path.write_text("def f(a, b):\n    return a and b\n")
 
-    def failure(tests, timeout, root):
+    def failure(tests, timeout, root, env, writable):
         written = staged.read_text() + whole.read_text()
         return None if "return b" in written or "len(" in written else "killed"
 
@@ -1078,3 +1085,53 @@ def test_the_report_counts_each_operator_s_mutants_survivors_and_seconds_and_src
     ):
         assert re.search(rf"^  {operator} +made +{made}  survived +{survived} +{seconds}\.0 s$", out, re.M)
     assert "  SURVIVED src/staged.py:2  revert hunk" in out
+
+
+class Flushed(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.marks: list[str] = []
+
+    def flush(self) -> None:
+        self.marks.append(self.getvalue()[-1:])
+        super().flush()
+
+
+def test_each_mutant_s_mark_reaches_the_reader_as_its_mutant_ends(monkeypatch, tmp_path):
+    (tmp_path / "src").mkdir()
+    source = tmp_path / "src" / "m.py"
+    source.write_text("def f(a, b):\n    return a and b\n")
+    verdicts = iter([None, "killed", f"t.py::a {mutate.fit.OVER}: 9.0 s of CPU, 1.0 s allowed", None])
+    monkeypatch.setattr(mutate, "_failure", lambda tests, timeout, root, env, writable: next(verdicts))
+    written = Flushed()
+    monkeypatch.setattr(sys, "stdout", written)
+    assert mutate._mutate([(source, None)], ["tests/test_m.py"], 10, tmp_path, 0, ({}, {})) == 1
+    assert [mark for mark in written.marks if mark in ".ST"] == ["S", ".", "T", "S"]
+
+
+@pytest.mark.parametrize(
+    ("output", "said"),
+    [
+        ("partial\nthe test selection did not finish within 60 s", "the test selection did not finish within 60 s"),
+        (
+            "x\nt.py::a went over its CPU budget: 9.0 s of CPU, 1.0 s allowed\n",
+            "t.py::a went over its CPU budget: 9.0 s of CPU, 1.0 s allowed",
+        ),
+        ("E   assert 'x' in '\\nthe test selection did not finish within 60 s'", ""),
+        (">       assert output.endswith('the test selection was stuck: 2 s')", ""),
+        ("    t.py::a went over its CPU budget: quoted in a diff", ""),
+        (
+            "FAILED t.py::x - assert '\\na went over its CPU budget: 1.5 s of CPU, 1.0 s allowed\\n'",
+            "",
+        ),
+        ("said = '\\na went over its CPU budget: 2.0 s of CPU, 1.0 s allowed\\n'", ""),
+        ("___ test_x[the test selection did not finish within 60 s] ___", ""),
+        (
+            "the test selection was stuck: its processes used under 1% of one CPU for 60 s",
+            "the test selection was stuck: its processes used under 1% of one CPU for 60 s",
+        ),
+        ("1 failed", ""),
+    ],
+)
+def test_a_hung_line_is_one_fit_wrote_and_never_a_test_quoting_one(output, said):
+    assert mutate.reported_hang(output) == said

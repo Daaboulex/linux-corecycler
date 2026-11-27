@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,13 +19,17 @@ _spec = importlib.util.spec_from_file_location("fit", SCRIPT)
 fit = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = fit
 _spec.loader.exec_module(fit)
+_watch_spec = importlib.util.spec_from_file_location("fit_watch", SCRIPT.parent / "fit_watch.py")
+fit_watch = importlib.util.module_from_spec(_watch_spec)
+_watch_spec.loader.exec_module(fit_watch)
 
 ROOMY = {"MemTotal": 32000, "MemAvailable": 30000}
 
 
 @pytest.fixture(autouse=True)
-def _runs_start_without_the_runner_s_stack_folder(monkeypatch):
-    monkeypatch.delenv(fit.STACKS, raising=False)
+def _runs_start_without_the_runner_s_folders(monkeypatch):
+    for name in (fit.STACKS, fit.BUDGET, fit.RECORD):
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_the_meminfo_text_reads_in_mib():
@@ -87,14 +93,33 @@ def test_a_step_stopped_for_memory_gives_no_verdict_and_runs_again_sized_to_the_
     assert [spread(cmd) for cmd in calls] == [6, 2]
 
 
-@pytest.mark.parametrize(("lowest", "runs", "verdict"), [(5000, 2, True), (20000, 1, False)])
+SHORT_LINE = 2 * fit.floor_mb(ROOMY)
+
+
+@pytest.mark.parametrize(
+    ("code", "text", "lowest", "runs", "verdict"),
+    [
+        (1, "[gw2] node down: Not properly terminated", SHORT_LINE - 1, 2, True),
+        (1, "replacing crashed worker gw2", SHORT_LINE - 1, 2, True),
+        (1, "[gw2] node down: Not properly terminated", SHORT_LINE, 1, False),
+        (1, "1 failed", SHORT_LINE - 1, 1, False),
+        (0, "[gw2] node down: Not properly terminated\n1 passed", SHORT_LINE - 1, 1, True),
+    ],
+)
 def test_a_crashed_worker_counts_as_a_memory_stop_only_when_memory_ran_short(
-    monkeypatch, tmp_path, lowest, runs, verdict
+    monkeypatch, tmp_path, code, text, lowest, runs, verdict
 ):
-    crashed = ("done", 1, 3000, lowest, "[gw2] node down: Not properly terminated")
+    crashed = ("done", code, 3000, lowest, text)
     calls = scripted(monkeypatch, [crashed, ("done", 0, 3000, 20000, "1 passed")])
     assert fit.run(["t.py"], 60, tmp_path)[0] is verdict
     assert len(calls) == runs
+
+
+def test_a_worker_ended_over_its_cpu_budget_is_a_verdict_even_when_memory_ran_short(monkeypatch, tmp_path):
+    over = f"[gw2] node down: Not properly terminated\nt.py::x {fit.OVER}: 12.0 s of CPU, 11.0 s allowed"
+    calls = scripted(monkeypatch, [("done", 1, 3000, 5000, over), ("done", 0, 3000, 20000, "1 passed")])
+    assert fit.run(["t.py"], 60, tmp_path)[0] is False
+    assert len(calls) == 1
 
 
 def test_a_worker_that_takes_half_the_room_by_itself_fails_the_step_without_a_rerun(monkeypatch, tmp_path):
@@ -304,3 +329,119 @@ def test_a_stopped_pytest_writes_where_it_was_and_ends_on_the_signal_it_was_stop
         written = sink.read()
     assert child.returncode == -signal.SIGTERM
     assert " in test_spin\n" in written
+
+
+def budgeted(tmp_path, seconds):
+    budget = tmp_path / "budget.json"
+    budget.write_text(json.dumps(seconds))
+    return {**os.environ, fit.BUDGET: str(budget)}
+
+
+def test_a_test_over_its_cpu_budget_ends_its_run_as_failed_and_shows_where_it_spun(tmp_path):
+    (tmp_path / "test_x.py").write_text(SPINS)
+    env = fit._watched(budgeted(tmp_path, {"test_x.py::test_spin": 0.5}))
+    cmd = [sys.executable, "-m", "pytest", "-p", fit.WATCH, "-q", "-p", "no:cacheprovider", "test_x.py"]
+    ran = subprocess.run(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    output = ran.stdout.decode()
+    assert ran.returncode == pytest.ExitCode.TESTS_FAILED, output
+    assert f"test_x.py::test_spin {fit.OVER}: " in output
+    assert " in test_spin\n" in output
+
+
+def watched(monkeypatch, budgets):
+    reading = [0.0]
+    monkeypatch.setattr(fit, "tree_cpu", lambda pid: reading[0])
+    return fit_watch.Watch(budgets, 2), reading
+
+
+def test_the_budget_watch_holds_no_test_before_one_begins_after_it_ends_or_for_one_without_a_budget(monkeypatch):
+    watch, reading = watched(monkeypatch, {"a": 1.0})
+    reading[0] = 50.0
+    assert watch.over() is None
+    start = watch.begin("b")
+    reading[0] = 60.0
+    assert watch.over() is None
+    watch.end("b", start)
+    start = watch.begin("a")
+    watch.end("a", start)
+    reading[0] = 70.0
+    assert watch.over() is None
+    assert watch.used == {"b": 10.0, "a": 0.0}
+
+
+def test_a_test_is_over_its_budget_only_past_the_cpu_it_used_since_it_began_not_on_it(monkeypatch):
+    watch, reading = watched(monkeypatch, {"a": 1.0})
+    reading[0] = 2.0
+    watch.begin("a")
+    reading[0] = 3.0
+    assert watch.over() is None
+    reading[0] = 3.5
+    assert watch.over() == f"\na {fit.OVER}: 1.5 s of CPU, 1.0 s allowed\n"
+
+
+def test_the_cpu_a_test_spends_in_a_process_it_started_counts_against_its_budget(monkeypatch, tmp_path):
+    env = budgeted(tmp_path, {"test_x.py::test_child": 0.5})
+    child = (
+        "import subprocess\nimport sys\n\n\ndef test_child():\n"
+        "    spins = 'import time\\nend = time.process_time() + 20\\nwhile time.process_time() < end: pass'\n"
+        "    subprocess.run([sys.executable, '-c', spins])\n"
+    )
+    passed, output, took = stepped(monkeypatch, tmp_path, child, 120, env)
+    assert passed is False
+    assert f"test_x.py::test_child {fit.OVER}: " in output
+    assert took < 60
+
+
+def test_a_test_the_budget_does_not_name_runs_unbounded_and_one_within_its_budget_passes(monkeypatch, tmp_path):
+    busy = (
+        "import time\n\n\ndef burn():\n    end = time.process_time() + 1.5\n"
+        "    while time.process_time() < end:\n        pass\n\n\n"
+        "def test_named():\n    burn()\n\n\ndef test_unnamed():\n    burn()\n"
+    )
+    env = budgeted(tmp_path, {"test_x.py::test_named": 3.0})
+    passed, output, _ = stepped(monkeypatch, tmp_path, busy, 120, env)
+    assert passed is True, output
+
+
+def test_each_test_s_cpu_time_with_its_children_s_is_recorded_when_asked(monkeypatch, tmp_path):
+    folder = tmp_path / "record"
+    folder.mkdir()
+    tests = (
+        "import subprocess\nimport sys\n\n\ndef test_child():\n"
+        "    subprocess.run([sys.executable, '-c', 'import time\\nend = time.process_time() + 0.5\\n"
+        "while time.process_time() < end:\\n    pass'])\n\n\ndef test_idle():\n    pass\n"
+    )
+    passed, output, _ = stepped(monkeypatch, tmp_path, tests, 120, {**os.environ, fit.RECORD: str(folder)})
+    assert passed is True, output
+    used = {}
+    for part in folder.glob("*.json"):
+        used.update(json.loads(part.read_text()))
+    assert used["test_x.py::test_child"] > 0.4 > used["test_x.py::test_idle"]
+
+
+def test_a_step_that_ends_by_itself_adds_each_stack_file_with_something_in_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(fit, "_memory", lambda: ROOMY)
+    writes = (
+        "import os\nfrom pathlib import Path\nprint('head', flush=True)\n"
+        f"stacks = os.environ[{fit.STACKS!r}]\nPath(stacks, '7.txt').write_text('tail')\n"
+        "Path(stacks, '8.txt').touch()\n"
+    )
+    with tempfile.TemporaryFile("w+") as sink:
+        assert fit._step([sys.executable, "-c", writes], tmp_path, None, 60, sink)[0:2] == ("done", 0)
+        sink.seek(0)
+        assert sink.read() == "head\n\ntail"
+
+
+def test_a_test_over_its_budget_reports_the_reason_then_every_thread_s_stack(monkeypatch):
+    reads, writes = os.pipe()
+    try:
+        said = "\na went over its CPU budget: 2.0 s of CPU, 1.0 s allowed\n"
+        side = threading.Thread(target=fit_watch.Watch({}, writes).report, args=(said,))
+        side.start()
+        side.join()
+        os.close(writes)
+        said = b"".join(iter(lambda: os.read(reads, 65536), b"")).decode()
+    finally:
+        os.close(reads)
+    assert said.startswith("\na went over its CPU budget: 2.0 s of CPU, 1.0 s allowed\n")
+    assert " in test_a_test_over_its_budget_reports_the_reason_then_every_thread_s_stack\n" in said

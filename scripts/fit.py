@@ -11,8 +11,9 @@ A step whose processes together take longer than a minute to use 1% of a minute 
 something that never comes, and is stopped as stuck: load from other work slows a process but never
 takes it that low. Only CPU time a process gains counts, so a process that ends or leaves the tree
 never reads as a step at rest. Every step loads the fit_watch plugin, with which every pytest
-process writes every thread's stack to a file of its own when it is stopped, and fit adds each
-file whole to the output, so a step stopped as stuck or past its time shows where each process was.
+process writes every thread's stack to a file of its own when it is stopped or goes over its
+CPU budget, and fit adds each such file whole to the output, so a step stopped as stuck or past
+its time shows where each process was.
 
 A step started outside a cell runs in one (scripts/cell.py): its own PID namespace, the root
 read-only and only its folder and the ones it is given writable, nothing reached through the
@@ -51,6 +52,9 @@ IDLE_SHARE = 0.01
 TICKS = os.sysconf("SC_CLK_TCK")
 WATCH = "fit_watch"
 STACKS = "FIT_STACKS"
+RECORD = "FIT_CPU_RECORD"
+BUDGET = "FIT_CPU_BUDGET"
+OVER = "went over its CPU budget"
 STUCK = "the test selection was stuck"
 
 learned_peak_mb: int | None = None
@@ -101,6 +105,10 @@ def _cpu(pids: list[int]) -> dict[int, float]:
         with contextlib.suppress(OSError):
             found[pid] = cpu_seconds(Path(f"/proc/{pid}/stat").read_bytes())
     return found
+
+
+def tree_cpu(pid: int) -> float:
+    return sum(_cpu(_tree(pid)).values())
 
 
 def gained(seen: dict[int, float], now: dict[int, float]) -> float:
@@ -189,9 +197,12 @@ def _step(
         kind, peak, lowest = _watch(child, started, timeout, limit_mb)
         if kind != "done":
             _stop(child, celled)
-            for written in sorted(Path(stacks).iterdir()):
-                sink.write(f"\n{written.read_text()}")
-            return kind, None, peak, lowest
+        for written in sorted(Path(stacks).iterdir()):
+            text = written.read_text()
+            if text:
+                sink.write(f"\n{text}")
+    if kind != "done":
+        return kind, None, peak, lowest
     info = _memory()
     return "done", child.returncode, peak, info["MemAvailable"] if lowest is None else lowest
 
@@ -280,7 +291,7 @@ def run(
         if kind == "stuck":
             return False, output + f"\n{STUCK}: its processes used under {IDLE_SHARE:.0%} of one CPU for {IDLE_S:.0f} s"
         short = kind == "short" or (
-            code != 0 and any(mark in output for mark in CRASHED) and lowest < 2 * floor_mb(info)
+            code != 0 and any(mark in output for mark in CRASHED) and lowest < 2 * floor_mb(info) and OVER not in output
         )
         if not short:
             return code == 0, output

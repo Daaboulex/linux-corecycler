@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-import math
+import json
 import os
 import re
 import subprocess
@@ -518,42 +518,57 @@ def _outcome(
     return fit.run(args, timeout, root, env, most=1 if serial else None, writable=writable)
 
 
-def _failure(tests: list[str], timeout: int, root: Path = REPO) -> str | None:
-    passed, output = _outcome(tests, timeout, root)
+def _failure(
+    tests: list[str], timeout: int, root: Path = REPO, env: dict | None = None, writable: tuple[Path, ...] = ()
+) -> str | None:
+    passed, output = _outcome(tests, timeout, root, None, env, writable)
     return None if passed else output
 
 
 LATE = "the test selection did not finish within"
+HUNG = (LATE, fit.STUCK, fit.OVER)
+SAID = re.compile(
+    "^(?:"
+    + "|".join(
+        (
+            rf"{re.escape(LATE)} \d+ s",
+            rf"{re.escape(fit.STUCK)}: .+",
+            rf"\S+ {re.escape(fit.OVER)}: [\d.]+ s of CPU, [\d.]+ s allowed",
+        )
+    )
+    + ")$"
+)
+
+
+def reported_hang(output: str) -> str:
+    """The line fit or its plugin wrote when a step hung; a test's own output quoting one is not one."""
+    return next((line for line in output.splitlines() if SAID.match(line)), "")
+
+
 Cover = dict[str, dict[int, frozenset[str]]]
-Durations = dict[str, float]
-DURATION = re.compile(r"^\s*([\d.]+)s (?:setup|call|teardown) +(.+?)\s*$", re.MULTILINE)
+CpuTimes = dict[str, float]
 
 
-def _durations(output: str) -> Durations:
-    found: Durations = {}
-    for seconds, test in DURATION.findall(output):
-        found[test] = found.get(test, 0.0) + float(seconds)
+def _cpu_times(folder: Path) -> CpuTimes:
+    found: CpuTimes = {}
+    for part in sorted(folder.glob("*.json")):
+        found.update(json.loads(part.read_text()))
     return found
 
 
-def _baseline(tests: list[str], timeout: int, root: Path) -> tuple[Cover, Durations] | None:
+def _baseline(tests: list[str], timeout: int, root: Path) -> tuple[Cover, CpuTimes] | None:
     with tempfile.TemporaryDirectory(prefix="mutate-cover-") as scratch:
         data_file = Path(scratch) / "coverage"
-        env = {**os.environ, "COVERAGE_FILE": str(data_file), "COVERAGE_CORE": "ctrace"}
-        extra = [
-            "--cov=src",
-            "--cov=scripts",
-            "--cov-context=test",
-            "--cov-report=",
-            "--durations=0",
-            "--durations-min=0",
-        ]
+        record = Path(scratch) / "cpu"
+        record.mkdir()
+        env = {**os.environ, "COVERAGE_FILE": str(data_file), "COVERAGE_CORE": "ctrace", fit.RECORD: str(record)}
+        extra = ["--cov=src", "--cov=scripts", "--cov-context=test", "--cov-report="]
         passed, output = _outcome(tests, timeout, root, extra, env, (Path(scratch),))
         if not passed:
             print(output)
             print("BASELINE FAILED: the test selection is already red or did not finish within --timeout")
             return None
-        return _contexts(data_file, root), _durations(output)
+        return _contexts(data_file, root), _cpu_times(record)
 
 
 def _contexts(data_file: Path, root: Path) -> Cover:
@@ -575,29 +590,20 @@ def _contexts(data_file: Path, root: Path) -> Cover:
 SHORT_S = 2.0
 
 
-def _tiers(mutant: Mutant, cover: Cover, durations: Durations, tests: list[str], root: Path) -> list[list[str]]:
+def _tiers(mutant: Mutant, cover: Cover, cpu: CpuTimes, tests: list[str], root: Path) -> list[list[str]]:
     lines = cover.get(str(mutant.path.relative_to(root)), {})
     first, last = mutant.span
     contexts = frozenset().union(*(lines.get(number, frozenset()) for number in range(first, last + 1)))
     importers = lines[min(lines)] if lines else frozenset()
     if mutant.at_import or not contexts or "" in contexts or contexts <= importers:
         return [tests]
-    short = sorted(test for test in contexts if durations.get(test, 0.0) <= SHORT_S)
+    short = sorted(test for test in contexts if cpu.get(test, 0.0) <= SHORT_S)
     long = sorted(contexts.difference(short))
     return [tier for tier in (short, long) if tier]
 
 
-LIMIT_FLOOR_S = 30  # equivalent-mutant: a start-up allowance chosen from measured runs that every test reads by name
-LIMIT_FACTOR = 5  # equivalent-mutant: a margin chosen from measured runs that every test reads by name
-
-
-def _limit(tier: list[str], durations: Durations, timeout: int) -> int:
-    """Seconds a tier may run before its mutant counts as hung, and so killed: a multiple of its tests'
-    baseline seconds summed as one worker would run them, at least a floor for pytest's own start, never
-    over --timeout. A tier holding a test the baseline did not time keeps --timeout."""
-    if not tier or any(test not in durations for test in tier):
-        return timeout
-    return min(timeout, max(LIMIT_FLOOR_S, math.ceil(LIMIT_FACTOR * sum(durations[test] for test in tier))))
+CPU_FACTOR = 5
+CPU_FLOOR_S = 10.0
 
 
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -689,9 +695,28 @@ def _mutate(
     timeout: int,
     root: Path,
     cap: int,
-    baseline: tuple[Cover, Durations],
+    baseline: tuple[Cover, CpuTimes],
 ) -> int:
-    killed, survived, timed_out = 0, [], []
+    """Each test may use CPU_FACTOR times the CPU time it used in the baseline, plus CPU_FLOOR_S for a
+    process's first imports, before its mutant counts as hung, and so killed."""
+    with tempfile.TemporaryDirectory(prefix="mutate-budget-") as scratch:
+        budget = Path(scratch) / "budget.json"
+        budget.write_text(json.dumps({test: CPU_FACTOR * used + CPU_FLOOR_S for test, used in baseline[1].items()}))
+        env = {**os.environ, fit.BUDGET: str(budget)}
+        return _run(targets, tests, timeout, root, cap, baseline, env, (Path(scratch),))
+
+
+def _run(
+    targets: list[tuple[Path, list[Hunk] | None]],
+    tests: list[str],
+    timeout: int,
+    root: Path,
+    cap: int,
+    baseline: tuple[Cover, CpuTimes],
+    env: dict,
+    writable: tuple[Path, ...],
+) -> int:
+    killed, survived, hung = 0, [], []
     made: Counter[str] = Counter()
     spent: defaultdict[str, float] = defaultdict(float)
     for path, changes in targets:
@@ -708,21 +733,17 @@ def _mutate(
                 started = monotonic()
                 tiers = _tiers(mutant, *baseline, tests, root)
                 failed = next(
-                    (
-                        (output, limit)
-                        for tier in tiers
-                        if (output := _failure(tier, limit := _limit(tier, baseline[1], timeout), root)) is not None
-                    ),
+                    (output for tier in tiers if (output := _failure(tier, timeout, root, env, writable)) is not None),
                     None,
                 )
                 made[mutant.operator] += 1
                 spent[mutant.operator] += monotonic() - started
                 if failed is not None:
                     killed += 1
-                    late = LATE in failed[0]
-                    if late:
-                        timed_out.append((mutant, failed[1]))
-                    print("T" if late else ".", end="", flush=True)
+                    why = reported_hang(failed)
+                    if why:
+                        hung.append((mutant, why))
+                    print("T" if why else ".", end="", flush=True)
                 else:
                     survived.append(mutant)
                     print("S", end="", flush=True)
@@ -738,8 +759,8 @@ def _mutate(
         print(f"  {operator:<17} made {made[operator]:4d}  survived {lost[operator]:3d}  {spent[operator]:7.1f} s")
     for mutant in survived:
         print(f"  SURVIVED {mutant.path.relative_to(root)}:{mutant.lineno}  {mutant.description}")
-    for mutant, limit in timed_out:
-        print(f"  TIMED OUT {mutant.path.relative_to(root)}:{mutant.lineno}  {mutant.description} (limit {limit} s)")
+    for mutant, why in hung:
+        print(f"  HUNG {mutant.path.relative_to(root)}:{mutant.lineno}  {mutant.description}: {why}")
     return 1 if survived else 0
 
 

@@ -327,9 +327,9 @@ def test_a_stopped_step_keeps_its_own_output_and_adds_each_stack_file_after_it(m
 
 
 def test_each_process_of_a_step_writes_its_stack_to_a_file_of_its_own_only_it_can_read(tmp_path):
-    env = {**os.environ, "PYTHONPATH": str(SCRIPTS), fit.STACKS: str(tmp_path)}
+    env = fit._watched({**os.environ, fit.STACKS: str(tmp_path)})
     shows = (
-        "import os, stat, fit_watch\nfit_watch.pytest_configure()\n"
+        "import os, stat, types, fit_watch\nfit_watch.pytest_configure(types.SimpleNamespace(stash={}))\n"
         "print([(name, oct(stat.S_IMODE(os.stat(os.path.join(os.environ['FIT_STACKS'], name)).st_mode)))"
         " for name in os.listdir(os.environ['FIT_STACKS'])] == [(f'{os.getpid()}.txt', '0o600')])\n"
     )
@@ -354,3 +354,23 @@ def test_under_dev_only_a_node_counts_and_a_regular_file_never_does(tmp_path):
     node(tmp_path, "i2c-0", 0o660)
     assert [path.name for path in cell.privileged(tmp_path, nodes=True)] == ["i2c-0"]
     assert sorted(path.name for path in cell.privileged(tmp_path)) == ["i2c-0", "sem.mp-x"]
+
+
+class Polled:
+    def __init__(self, polls):
+        self.pid, self.returncode, self.polls = 0, 0, iter(polls)
+
+    def poll(self):
+        return next(self.polls)
+
+
+@pytest.mark.parametrize(("polls", "readings", "lowest"), [([0], [30000], 30000), ([None, 0], [12000, 30000], 12000)])
+def test_a_step_gives_the_lowest_free_memory_it_read_or_else_the_free_memory_at_its_end(
+    monkeypatch, tmp_path, polls, readings, lowest
+):
+    infos = iter({"MemTotal": 32000, "MemAvailable": value} for value in readings)
+    monkeypatch.setattr(fit, "_memory", lambda: next(infos))
+    monkeypatch.setattr(fit.subprocess, "Popen", lambda line, **kw: Polled(polls))
+    monkeypatch.setattr(fit, "_tree", lambda pid: [pid])
+    with tempfile.TemporaryFile("w+") as sink:
+        assert fit._step(["true"], tmp_path, dict(os.environ), 60, sink) == ("done", 0, 0, lowest)
