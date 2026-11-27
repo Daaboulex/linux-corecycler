@@ -11,7 +11,7 @@ nix develop                  # ruff, nixfmt, pre-commit hooks
 ruff check src/              # the Python lint gate
 
 # The suite runs in the package build's own environment (the dev shell has no Python):
-nix develop '.#packages.x86_64-linux.default' --command python -m pytest -m 'not slow'
+nix develop '.#packages.x86_64-linux.default' --command python scripts/fit.py -- -m 'not slow'
 ```
 
 ### Other Distros
@@ -20,12 +20,13 @@ nix develop '.#packages.x86_64-linux.default' --command python -m pytest -m 'not
 git clone https://github.com/Daaboulex/linux-corecycler.git
 cd linux-corecycler
 python3 -m venv .venv && source .venv/bin/activate   # PEP 668: system pip is managed
-pip install -e ".[dev]" pytest-cov
-pytest tests/ -v
+pip install -e ".[dev]" pytest-cov pytest-xdist
+python scripts/fit.py -- tests/ -v
 ```
 
 `pip install -e ".[dev]"` installs PySide6, pytest, ruff and hypothesis. The `dev` extra
-lacks pytest-cov, which the coverage gate below needs, so it is installed by name.
+lacks pytest-cov and pytest-xdist, which the gate below needs, so they are installed by name.
+bubblewrap comes from the distribution's packages.
 
 ## Testing
 
@@ -35,23 +36,21 @@ Prefix each with `nix develop '.#packages.x86_64-linux.default' --command` on Ni
 
 ```bash
 # Everything the gate runs
-python -m pytest -m "not slow" --cov=corecycler --cov-report=term --cov-fail-under=100
+python scripts/fit.py -- -m "not slow" --cov=corecycler --cov-report=term --cov-fail-under=100
 
 # Specific module
-python -m pytest tests/test_smu_commands.py -v
+python scripts/fit.py -- tests/test_smu_commands.py -v
 
 # What is missing coverage
-python -m pytest -m "not slow" --cov=corecycler --cov-report=term-missing
-
-# Ring B live contract tests: real binaries and hardware, never in the sandbox.
-# Without the variable an absent resource skips; with it, it fails loudly.
-CORECYCLER_HW_CONTRACTS=1 python -m pytest -m contract
-
-# The privileged tier on top: MSR (CAP_SYS_RAWIO), dmidecode (root) and the SMU
-# mailbox (corecycler group). Without these rights those checks skip by name
-# rather than failing; run this before trusting a hardware change.
-sudo -E env CORECYCLER_HW_CONTRACTS=1 CORECYCLER_HW_PRIVILEGED=1 python -m pytest -m contract
+python scripts/fit.py -- -m "not slow" --cov=corecycler --cov-report=term-missing
 ```
+
+The suite runs only inside a cell (`scripts/cell.py`): a bubblewrap sandbox with its own PID
+namespace, a read-only root, a fresh home, no `/sys`, a minimal `/dev`, no network and nothing
+the user reaches through a group, such as the SMU mailbox, the sysrq trigger or i2c. `fit.py`
+starts every step in one; `pytest` started any other way refuses to run and names what it can
+still reach. Contract tests (`-m contract`) are deselected in every cell, so a test that needs
+real hardware or the session's bus never runs among the others.
 
 **Line coverage may never drop below 100%** -- the package build enforces it, so a new
 branch without a test fails the build, not review.
@@ -83,7 +82,7 @@ checks its rules, among them:
 - A completed session's values pass together, and no core sits past its true edge
 - Every future comes to rest
 
-To run: `pytest tests/test_tuner_futures.py -m "not slow" -v`. Without the marker filter
+To run: `python scripts/fit.py -- tests/test_tuner_futures.py -m "not slow" -v`. Without the marker filter
 the deeper fault budget runs too, sized by `TUNER_FUTURES_FAULTS` and `TUNER_FUTURES_CAP`.
 `TUNER_FUZZ_EXAMPLES` sets how many random futures run. `TUNER_WALK_PROCESSES` sets how many
 processes one walk spreads over; walks share the cores in slots of that size, so a lower number

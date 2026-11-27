@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import os
 import signal
 import subprocess
@@ -12,10 +12,18 @@ from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
-fit = importlib.import_module("fit")
+SCRIPT = Path(__file__).parent.parent / "scripts" / "fit.py"
+_spec = importlib.util.spec_from_file_location("fit", SCRIPT)
+fit = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = fit
+_spec.loader.exec_module(fit)
 
 ROOMY = {"MemTotal": 32000, "MemAvailable": 30000}
+
+
+@pytest.fixture(autouse=True)
+def _runs_start_without_the_runner_s_stack_folder(monkeypatch):
+    monkeypatch.delenv(fit.STACKS, raising=False)
 
 
 def test_the_meminfo_text_reads_in_mib():
@@ -56,7 +64,7 @@ def test_the_worker_count_follows_the_cores_and_the_memory_above_the_floor(avail
 def scripted(monkeypatch, steps):
     calls = []
 
-    def step(cmd, cwd, env, timeout, sink, limit):
+    def step(cmd, cwd, env, timeout, sink, limit, writable):
         kind, code, peak, lowest, text = steps[len(calls)]
         calls.append(cmd)
         sink.write(text)
@@ -261,7 +269,7 @@ def test_a_step_past_its_time_shows_where_each_process_was(monkeypatch, tmp_path
     )
     passed, output, _ = stepped(monkeypatch, tmp_path, spins, 60)
     assert passed is False
-    assert ", line 7 in test_spin" in output
+    assert " in test_spin\n" in output
     assert output.endswith("\nthe test selection did not finish within 60 s")
 
 
@@ -295,4 +303,4 @@ def test_a_stopped_pytest_writes_where_it_was_and_ends_on_the_signal_it_was_stop
         sink.seek(0)
         written = sink.read()
     assert child.returncode == -signal.SIGTERM
-    assert ", line 7 in test_spin" in written
+    assert " in test_spin\n" in written

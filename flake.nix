@@ -70,6 +70,7 @@
 
                 # the slow end-to-end tests drive systemd-run scopes, which the build sandbox lacks
                 nativeCheckInputs = [
+                  pkgs.bubblewrap
                   pythonPkgs.pytest
                   pythonPkgs.hypothesis
                   pythonPkgs.pytest-cov
@@ -287,6 +288,28 @@
                   runHook preCheck
                   python scripts/fit.py -- -m "not slow" -p no:cacheprovider tests/test_tuner_futures.py \
                     --cov --cov-config=tests/walk-coverage.toml --cov-report=term-missing
+                  runHook postCheck
+                '';
+              });
+
+              a-cell-holds-every-step = b.default.overridePythonAttrs (_: {
+                pname = "corecycler-cell";
+                checkPhase = ''
+                  runHook preCheck
+                  export CELL_PROBE_TOKEN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+                  probe=tests/fixtures/cell_probe.py
+                  python scripts/fit.py -- -q -p no:cacheprovider -k "not spins" "$probe"
+                  python "$probe"
+                  if python scripts/fit.py --timeout 20 -- -q -p no:cacheprovider -k spins "$probe" > spun.log 2>&1; then
+                    echo "a step that spins past its time passed" >&2
+                    exit 1
+                  fi
+                  if ! grep -q " in test_spins_until_stopped" spun.log; then
+                    cat spun.log
+                    echo "a step stopped past its time wrote no stack" >&2
+                    exit 1
+                  fi
+                  python "$probe"
                   runHook postCheck
                 '';
               });

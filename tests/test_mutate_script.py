@@ -32,7 +32,7 @@ def test_a_failing_selection_is_reported_with_pytest_s_own_reason(tmp_path):
 def test_the_copy_lets_a_test_binary_run_and_a_red_baseline_prints_why(monkeypatch, capsys):
     runnable = []
 
-    def red(tests, timeout, root, extra=None, env=None):
+    def red(tests, timeout, root, extra=None, env=None, writable=()):
         probe = root / "probe"
         probe.write_text("#!/bin/sh\n")
         probe.chmod(0o755)
@@ -493,7 +493,9 @@ def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_
 
 def test_a_handful_of_named_tests_runs_on_one_worker_and_anything_larger_as_the_machine_allows(monkeypatch):
     asked = []
-    monkeypatch.setattr(mutate.fit, "run", lambda args, timeout, root, env, most: asked.append(most) or (True, ""))
+    monkeypatch.setattr(
+        mutate.fit, "run", lambda args, timeout, root, env, most, writable: asked.append(most) or (True, "")
+    )
     few = [f"tests/test_a.py::test_{n}" for n in range(mutate.SERIAL_UP_TO)]
     for tests in (few, [*few, "tests/test_a.py::test_more"], ["tests/test_a.py"]):
         mutate._outcome(tests, 10)

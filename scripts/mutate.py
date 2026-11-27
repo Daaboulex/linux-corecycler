@@ -506,11 +506,16 @@ SERIAL_UP_TO = 8
 
 
 def _outcome(
-    tests: list[str], timeout: int, root: Path = REPO, extra: list[str] | None = None, env: dict | None = None
+    tests: list[str],
+    timeout: int,
+    root: Path = REPO,
+    extra: list[str] | None = None,
+    env: dict | None = None,
+    writable: tuple[Path, ...] = (),
 ) -> tuple[bool, str]:
     serial = len(tests) <= SERIAL_UP_TO and all("::" in test for test in tests)
     args = ["-x", "-q", "--no-header", "-p", "no:cacheprovider", "-m", "not slow", *(extra or []), *tests]
-    return fit.run(args, timeout, root, env, most=1 if serial else None)
+    return fit.run(args, timeout, root, env, most=1 if serial else None, writable=writable)
 
 
 def _failure(tests: list[str], timeout: int, root: Path = REPO) -> str | None:
@@ -543,7 +548,7 @@ def _baseline(tests: list[str], timeout: int, root: Path) -> tuple[Cover, Durati
             "--durations=0",
             "--durations-min=0",
         ]
-        passed, output = _outcome(tests, timeout, root, extra, env)
+        passed, output = _outcome(tests, timeout, root, extra, env, (Path(scratch),))
         if not passed:
             print(output)
             print("BASELINE FAILED: the test selection is already red or did not finish within --timeout")

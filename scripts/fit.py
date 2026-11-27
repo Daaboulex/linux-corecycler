@@ -11,8 +11,14 @@ A step whose processes together take longer than a minute to use 1% of a minute 
 something that never comes, and is stopped as stuck: load from other work slows a process but never
 takes it that low. Only CPU time a process gains counts, so a process that ends or leaves the tree
 never reads as a step at rest. Every step loads the fit_watch plugin, with which every pytest
-process writes every thread's stack to the output when it is stopped, so a step stopped as stuck or
-past its time shows where each process was.
+process writes every thread's stack to a file of its own when it is stopped, and fit adds each
+file whole to the output, so a step stopped as stuck or past its time shows where each process was.
+
+A step started outside a cell runs in one (scripts/cell.py): its own PID namespace, the root
+read-only and only its folder and the ones it is given writable, nothing reached through the
+user's or groups' rights. fit then signals only processes inside the cell and ends the step by
+killing the cell, so the kernel ends every process the step started, in any session. A step
+started inside a cell, as fit's own tests start them, runs in that cell as it is.
 
     python3 scripts/fit.py -- -q -m "not slow" tests/test_cli.py
 """
@@ -29,6 +35,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import cell
+
 FLOOR_SHARE = 0.10
 FIRST_PEAK_MB = 1024
 READ_EVERY_S = 0.5
@@ -42,6 +50,7 @@ IDLE_S = 60.0
 IDLE_SHARE = 0.01
 TICKS = os.sysconf("SC_CLK_TCK")
 WATCH = "fit_watch"
+STACKS = "FIT_STACKS"
 STUCK = "the test selection was stuck"
 
 learned_peak_mb: int | None = None
@@ -98,9 +107,13 @@ def gained(seen: dict[int, float], now: dict[int, float]) -> float:
     return sum(max(0.0, used - seen.get(pid, 0.0)) for pid, used in now.items())
 
 
+def _status(pid: int) -> bytes:
+    return Path(f"/proc/{pid}/status").read_bytes()
+
+
 def _rss_mb(pid: int) -> int:
     try:
-        status = Path(f"/proc/{pid}/status").read_bytes()
+        status = _status(pid)
     except OSError:
         return 0
     return next((int(line.split()[1]) // 1024 for line in status.splitlines() if line.startswith(b"VmRSS:")), 0)
@@ -121,8 +134,28 @@ def _watched(env: dict | None) -> dict:
     return given
 
 
-def _stop(child: subprocess.Popen) -> None:
-    os.killpg(child.pid, signal.SIGTERM)
+def nested(status: bytes) -> bool:
+    line = next(line for line in status.splitlines() if line.startswith(b"NSpid:"))
+    levels = line.split()[1:]
+    return len(levels) > 1 and levels[-1] != b"1"
+
+
+def _inside(pids: list[int]) -> list[int]:
+    found = []
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            if nested(_status(pid)):
+                found.append(pid)
+    return found
+
+
+def _stop(child: subprocess.Popen, celled: bool) -> None:
+    if celled:
+        for pid in _inside(_tree(child.pid)):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+    else:
+        os.killpg(child.pid, signal.SIGTERM)
     try:
         child.wait(GRACE_S)
     except subprocess.TimeoutExpired:
@@ -131,12 +164,39 @@ def _stop(child: subprocess.Popen) -> None:
 
 
 def _step(
-    cmd: list[str], cwd: Path, env: dict | None, timeout: int, sink, limit_mb: int | None = None
+    cmd: list[str],
+    cwd: Path,
+    env: dict | None,
+    timeout: int,
+    sink,
+    limit_mb: int | None = None,
+    writable: tuple[Path, ...] = (),
 ) -> tuple[str, int | None, int, int]:
     started = time.monotonic()
-    child = subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=_yield
-    )
+    given = dict(os.environ if env is None else env)
+    celled = cell.INSIDE not in given
+    with tempfile.TemporaryDirectory(prefix="fit-stacks-") as stacks:
+        given[STACKS] = stacks
+        child = subprocess.Popen(
+            cell.command(cmd, given, [cwd, *writable, Path(stacks)]) if celled else cmd,
+            cwd=cwd,
+            env=given,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            preexec_fn=_yield,
+        )
+        kind, peak, lowest = _watch(child, started, timeout, limit_mb)
+        if kind != "done":
+            _stop(child, celled)
+            for written in sorted(Path(stacks).iterdir()):
+                sink.write(f"\n{written.read_text()}")
+            return kind, None, peak, lowest
+    info = _memory()
+    return "done", child.returncode, peak, info["MemAvailable"] if lowest is None else lowest
+
+
+def _watch(child: subprocess.Popen, started: float, timeout: int, limit_mb: int | None) -> tuple[str, int, int]:
     peak, lowest = 0, None
     quiet, work, seen = started, 0.0, {}
     while child.poll() is None:
@@ -145,11 +205,9 @@ def _step(
         pids = _tree(child.pid)
         peak = max(peak, *(_rss_mb(pid) for pid in pids))
         if limit_mb is not None and peak > limit_mb:
-            _stop(child)
-            return "outgrew", None, peak, lowest
+            return "outgrew", peak, lowest
         if info["MemAvailable"] < floor_mb(info):
-            _stop(child)
-            return "short", None, peak, lowest
+            return "short", peak, lowest
         now = time.monotonic()
         cpu = _cpu(pids)
         work += gained(seen, cpu)
@@ -157,14 +215,11 @@ def _step(
         if work >= IDLE_SHARE * IDLE_S:
             quiet, work = now, 0.0
         elif now - quiet >= IDLE_S:
-            _stop(child)
-            return "stuck", None, peak, lowest
+            return "stuck", peak, lowest
         if now - started > timeout:
-            _stop(child)
-            return "late", None, peak, lowest
+            return "late", peak, lowest
         time.sleep(READ_EVERY_S)
-    info = _memory()
-    return "done", child.returncode, peak, info["MemAvailable"] if lowest is None else lowest
+    return "done", peak, lowest
 
 
 def _room(peak_mb: int) -> dict[str, int]:
@@ -179,7 +234,14 @@ def _room(peak_mb: int) -> dict[str, int]:
         waited += READ_EVERY_S
 
 
-def run(args: list[str], timeout: int, cwd: Path, env: dict | None = None, most: int | None = None) -> tuple[bool, str]:
+def run(
+    args: list[str],
+    timeout: int,
+    cwd: Path,
+    env: dict | None = None,
+    most: int | None = None,
+    writable: tuple[Path, ...] = (),
+) -> tuple[bool, str]:
     global learned_peak_mb
     stops_at_one = 0
     while True:
@@ -195,7 +257,13 @@ def run(args: list[str], timeout: int, cwd: Path, env: dict | None = None, most:
         limit = None if learned_peak_mb is None else RUNAWAY_FACTOR * learned_peak_mb
         with tempfile.TemporaryFile("w+") as sink:
             kind, code, peak, lowest = _step(
-                [sys.executable, "-m", "pytest", "-p", WATCH, *spread, *args], cwd, _watched(env), timeout, sink, limit
+                [sys.executable, "-m", "pytest", "-p", WATCH, *spread, *args],
+                cwd,
+                _watched(env),
+                timeout,
+                sink,
+                limit,
+                writable,
             )
             sink.seek(0)
             output = sink.read()

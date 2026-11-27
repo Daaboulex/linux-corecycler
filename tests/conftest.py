@@ -19,6 +19,19 @@ from corecycler.engine.execution import Supervisor
 from corecycler.engine.topology import CPUTopology, PhysicalCore
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+_cell_spec = importlib.util.spec_from_file_location("cell", Path(__file__).parent.parent / "scripts" / "cell.py")
+cell = importlib.util.module_from_spec(_cell_spec)
+sys.modules[_cell_spec.name] = cell
+_cell_spec.loader.exec_module(cell)
+
+
+def pytest_collection_modifyitems(config, items):
+    probes = [item for item in items if item.get_closest_marker("contract") is not None]
+    if probes:
+        config.hook.pytest_deselected(items=probes)
+        items[:] = [item for item in items if item.get_closest_marker("contract") is None]
+
+
 QT_INSTALLED = importlib.util.find_spec("PySide6") is not None
 if QT_INSTALLED:
     importlib.import_module("PySide6")
@@ -599,6 +612,11 @@ def pytest_configure(config):
         "markers",
         "real_cpu_time: the payload's CPU time is read from the machine, not faked by payloads_load_every_lane_cpu",
     )
+    if hasattr(config, "workerinput"):
+        return
+    found = cell.problem()
+    if found is not None:
+        raise pytest.UsageError(f"the tests run only inside a cell, through scripts/fit.py: {found}")
 
 
 @pytest.fixture(autouse=True)
