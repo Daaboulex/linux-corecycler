@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ from corecycler.engine.backends.base import StressBackend, StressConfig, StressM
 from corecycler.engine.execution import Supervisor
 from corecycler.engine.topology import CPUTopology, PhysicalCore
 
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 QT_INSTALLED = importlib.util.find_spec("PySide6") is not None
 if QT_INSTALLED:
     importlib.import_module("PySide6")
