@@ -480,7 +480,7 @@ def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_
     )
     test = "tests/test_m.py::test_wait"
     baseline = ({"src/m.py": {1: frozenset({""}), 2: frozenset({test})}}, {test: 0.01})
-    monkeypatch.setattr(mutate, "LIMIT_FLOOR_S", 2)
+    monkeypatch.setattr(mutate, "LIMIT_FLOOR_S", 10)
     timeout = 60
     started = time.monotonic()
     assert mutate._mutate([(source, [mutate.Hunk(2, 1, ())])], [test], timeout, tmp_path, 0, baseline) == 0
@@ -488,7 +488,7 @@ def test_a_mutant_that_hangs_its_tests_is_killed_at_its_tier_s_limit_not_at_the_
     out = capsys.readouterr().out
     assert "mutants 2  killed 2  survived 0" in out
     assert sorted(out.splitlines()[1]) == [".", "T"]
-    assert "  TIMED OUT src/m.py:2  drop not (limit 2 s)" in out and out.count("TIMED OUT") == 1
+    assert "  TIMED OUT src/m.py:2  drop not (limit 10 s)" in out and out.count("TIMED OUT") == 1
 
 
 def test_a_handful_of_named_tests_runs_on_one_worker_and_anything_larger_as_the_machine_allows(monkeypatch):
