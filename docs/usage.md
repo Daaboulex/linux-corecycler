@@ -188,6 +188,26 @@ started, even when every core reads 0, and asks, naming it, when the newest sess
 cannot be read, as whether the CO moved since then cannot be judged. From the command
 line, `tune` and `restart` take `--acknowledge` for the same answer.
 
+### CPUs whose CO read answers garbage
+
+On Strix Halo the SMU takes a Curve Optimizer write and the value applies, but the CO
+read answers 525 on every core (issue #25), so every write fails its read-back. Trust
+mode, off unless `--trust-co-writes`, the `trust_co_writes` setting or
+`CORECYCLER_TRUST_CO_WRITES=1` turns it on, counts a write the SMU accepts as applied
+and never reads CO: a read reports the value this app last wrote to that core this boot,
+or 0. The values are kept in `~/.local/share/corecycler/co_shadow.json` with the boot id;
+a file from an earlier boot is ignored, as a reboot resets CO. What it costs:
+
+- Nothing verifies a value. If the firmware drops or changes one, nothing notices, and a
+  verdict may name an offset that never applied.
+- A CO the BIOS sets reads as 0, so Start never asks before starting over it, and a
+  revert to baseline writes 0, not the BIOS value.
+- The Strix Point CO read check at startup is skipped, as trust mode reads no CO.
+- Sleep resets CO unseen; `--co-reapply-minutes N` (the `co_reapply_minutes` setting)
+  sends the non-zero values again every N minutes while a tuning command runs.
+
+Use it only where the CO read is known to be broken. A write the SMU refuses still fails.
+
 ### Power state and clocks
 
 A session records the power state at Start: the platform profile, governor, EPP, boost

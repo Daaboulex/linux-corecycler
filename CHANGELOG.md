@@ -9,6 +9,17 @@ following [Keep a Changelog](https://keepachangelog.com/) and
 Current version: 0.0.1. A per-core CPU stability tester and AMD PBO Curve
 Optimizer tuner for Linux, packaged as a NixOS module with an overlay.
 
+### Added (2026-12-15 trust mode for a CO read that answers garbage, issue #25)
+
+- On Strix Halo the CO read answers 525 on every core while the CO write
+  applies, so every CO write failed its read-back. Trust mode, off unless
+  `--trust-co-writes`, the `trust_co_writes` setting or
+  `CORECYCLER_TRUST_CO_WRITES` turns it on, counts a write the SMU accepts as
+  applied and reports the values written this boot, kept with the boot id,
+  instead of reading CO; for the same reason it skips the Strix Point CO read
+  check. `--co-reapply-minutes` sends those values again on a timer, as sleep
+  resets CO unseen. Off, nothing changes.
+
 ### Fixed (2026-10-27 per-core temperatures on a Vermeer whose only CCD is CCD 1)
 
 - hwmon names each CCD's temperature by its physical CCD (k10temp and
