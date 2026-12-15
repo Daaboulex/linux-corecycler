@@ -11,12 +11,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from corecycler.config.settings import (
+    TRUST_CO_WRITES_ENV,
     AppSettings,
     TestProfile,
     load_profile,
     load_settings,
     save_profile,
     save_settings,
+    trust_co_writes_enabled,
 )
 from corecycler.engine.backends.base import FFTPreset, StressMode
 
@@ -359,3 +361,24 @@ class TestCorruptSettingsPreserved:
         assert loaded.work_dir == settings_mod.AppSettings().work_dir
         assert not bad.exists()
         assert (tmp_path / "settings.json.corrupt").read_text() == "{not valid json"
+
+
+@pytest.mark.parametrize(
+    ("setting", "env", "flag", "on"),
+    [
+        (False, None, None, False),
+        (True, None, None, True),
+        (True, None, False, False),
+        (False, None, True, True),
+        (False, "1", None, True),
+        (False, " Yes ", None, True),
+        (False, "0", None, False),
+        (False, "1", False, False),
+    ],
+)
+def test_the_flag_wins_then_the_setting_then_the_environment(monkeypatch, setting, env, flag, on):
+    if env is None:
+        monkeypatch.delenv(TRUST_CO_WRITES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(TRUST_CO_WRITES_ENV, env)
+    assert trust_co_writes_enabled(AppSettings(trust_co_writes=setting), flag) is on

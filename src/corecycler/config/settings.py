@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import UTC
 from typing import TYPE_CHECKING
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 
 CONFIG_DIR = user_home() / ".config" / "corecycler"
 DEFAULT_PROFILE = CONFIG_DIR / "default.json"
+TRUST_CO_WRITES_ENV = "CORECYCLER_TRUST_CO_WRITES"
 
 
 @dataclass(slots=True)
@@ -65,12 +67,22 @@ class AppSettings:
     record_telemetry: bool = True
     history_retention_days: int = 90
     notify_on_completion: bool = True
+    trust_co_writes: bool = False
+    co_reapply_minutes: int = 0
 
     @property
     def active_profile(self) -> TestProfile:
         if 0 <= self.active_profile_idx < len(self.profiles):
             return self.profiles[self.active_profile_idx]
         return self.profiles[0] if self.profiles else TestProfile()
+
+
+def trust_co_writes_enabled(settings: AppSettings, flag: bool | None = None) -> bool:
+    """A given flag wins, then the setting, then CORECYCLER_TRUST_CO_WRITES set to 1, true, yes or on."""
+    if flag is not None:
+        return flag
+    env = os.environ.get(TRUST_CO_WRITES_ENV, "").strip().lower()
+    return settings.trust_co_writes or env in {"1", "true", "yes", "on"}
 
 
 def load_settings() -> AppSettings:
