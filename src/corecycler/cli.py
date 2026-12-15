@@ -95,7 +95,11 @@ corecycler headless commands:
 
 tune and restart take --acknowledge to start over a CO the BIOS already sets.
 Every tuning command but resume --interrupted takes --db FILE and
---state-dir DIR; one runs at a time.
+--state-dir DIR; one runs at a time. They also take --trust-co-writes
+for a CPU whose CO read answers garbage: each CO value is taken as set
+once the SMU accepts its write, never read back, and --co-reapply-minutes
+N sends those values again every N minutes. The trust_co_writes setting
+or CORECYCLER_TRUST_CO_WRITES=1 turns trust on for every command.
 
 {textwrap.fill("Exit codes: " + ", ".join(f"{code} {meaning}" for code, meaning in EXIT_MEANINGS.items()) + ".", 72)}
 

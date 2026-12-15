@@ -31,7 +31,7 @@ from corecycler.cli import (
 )
 from corecycler.config import tools
 from corecycler.config.paths import data_dir, heartbeat_path, invoking_uid
-from corecycler.config.settings import load_settings
+from corecycler.config.settings import load_settings, trust_co_writes_enabled
 from corecycler.engine import detector as kernel
 from corecycler.engine.backends import get_backend, ycruncher
 from corecycler.engine.backends.base import OutcomeKind, StressConfig, StressMode
@@ -46,7 +46,7 @@ from corecycler.monitor.cpu_usage import CPUUsageReader
 from corecycler.monitor.frequency import Clocks, PowerState, fastest, read_power_state
 from corecycler.monitor.hwmon import SensorRead, Sensors
 from corecycler.smu.commands import detect_generation, get_commands, tjmax_c
-from corecycler.smu.driver import SHAPER_BAND_NAMES, RyzenSMU, core_map_blocked, physical_ccds
+from corecycler.smu.driver import SHAPER_BAND_NAMES, RyzenSMU, core_map_blocked, physical_ccds, reapplying
 from corecycler.smu.pmtable import (
     PMTableData,
     PMTableReader,
@@ -879,7 +879,11 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--acknowledge", action="store_true")
     parser.add_argument("--reengage", action="store_true")
+    parser.add_argument("--trust-co-writes", action="store_true", default=None)
+    parser.add_argument("--co-reapply-minutes", type=int)
     args = parser.parse_args(argv)
+    if args.co_reapply_minutes is not None and args.co_reapply_minutes < 0:
+        parser.error("--co-reapply-minutes takes a whole number of minutes, 0 or more")
     for named, flag in (
         ("resume", "resume"),
         ("validate", "validate"),
@@ -1101,11 +1105,11 @@ def notify_outcome(code: int) -> None:
         print(f"notification failed: {e}", file=sys.stderr)
 
 
-def build_smu(topology):
+def build_smu(topology, trust_writes: bool = False):
     commands = get_commands(detect_generation(topology.family, topology.model, topology.model_name))
     if commands is None or not commands.has_co or not RyzenSMU.is_available():
         return None
-    smu = RyzenSMU(commands)
+    smu = RyzenSMU(commands, trust_writes=trust_writes)
     smu.set_topology(topology)
     map_err = core_map_blocked(smu)
     if map_err is not None:
@@ -1119,8 +1123,11 @@ def _drive(args: argparse.Namespace) -> int:
     from corecycler.engine.topology import detect_topology
 
     tools.load_configured_paths()
+    settings = load_settings()
+    trust = trust_co_writes_enabled(settings, args.trust_co_writes)
+    reapply_minutes = settings.co_reapply_minutes if args.co_reapply_minutes is None else args.co_reapply_minutes
     topology = detect_topology()
-    smu = build_smu(topology)
+    smu = build_smu(topology, trust_writes=trust)
     if smu is None:
         print("live: the SMU or its core map is unavailable", file=sys.stderr)
         return EXIT_REFUSED
@@ -1130,9 +1137,11 @@ def _drive(args: argparse.Namespace) -> int:
     def say(line: str) -> None:
         print(f"{time.strftime('%H:%M:%S')} {line}", flush=True)
 
+    if trust:
+        say("trust CO writes: every CO value is assumed from the SMU accepting its write, not read back")
     try:
         identity = read_identity(db, smu, topology)
-        with kernel.fast_mce_poll(say) as check_interval_s:
+        with kernel.fast_mce_poll(say) as check_interval_s, reapplying(smu, reapply_minutes * 60 if trust else 0):
             rig = build_rig(args, topology, smu, lambda: get_backend("y-cruncher"), say, db, identity, check_interval_s)
             install_signals(rig)
             return run(args, rig, say)
