@@ -5668,10 +5668,13 @@ def driver_home(tmp_path, monkeypatch):
     import corecycler.config.paths as paths
     import corecycler.engine.backends
     import corecycler.engine.topology
+    from corecycler.config.settings import TRUST_CO_WRITES_ENV, AppSettings
 
     monkeypatch.setattr(paths, "user_home", lambda: tmp_path / "home")
+    monkeypatch.setattr(live_hw, "load_settings", AppSettings)
+    monkeypatch.delenv(TRUST_CO_WRITES_ENV, raising=False)
     monkeypatch.setattr(corecycler.engine.topology, "detect_topology", topology)
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: FakeSmu())
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, trust_writes=False: FakeSmu())
     monkeypatch.setattr(live_hw, "read_identity", lambda db, smu, topo: IDENTITY)
     monkeypatch.setattr(corecycler.engine.backends, "load_all", lambda: None)
     monkeypatch.setattr(live_hw, "install_signals", lambda r: None)
@@ -5685,11 +5688,11 @@ def driver_home(tmp_path, monkeypatch):
 @pytest.mark.req("L01.3", "TM.A1.co")
 def test_main_refuses_without_an_smu_and_runs_with_one(tmp_path, driver_home, monkeypatch, capsys):
     _, notified = driver_home
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: None)
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, trust_writes=False: None)
     argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--session", "1", "--resume"]
     assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     assert "unavailable" in capsys.readouterr().err
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: FakeSmu())
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, trust_writes=False: FakeSmu())
     assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     assert "refused: session 1 is not stored" in capsys.readouterr().out
     assert notified == [live_hw.EXIT_REFUSED, live_hw.EXIT_REFUSED]
@@ -5736,7 +5739,7 @@ def test_the_driver_refuses_to_drive_while_another_tool_holds_the_shared_lock_an
 ):
     _, notified = driver_home
     built, ran = [], []
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: built.append(topo) or FakeSmu())
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, trust_writes=False: built.append(topo) or FakeSmu())
     monkeypatch.setattr(live_hw, "run", lambda args, rig, say: ran.append(args) or live_hw.EXIT_COMPLETED)
     with held_by_another_tool(heavy_lock, f"{GPU_LINE}\n".encode()):
         assert live_hw.main(driver_argv(tmp_path, command)) == live_hw.EXIT_REFUSED
@@ -5815,6 +5818,47 @@ def test_the_driver_runs_its_session_inside_a_raised_machine_check_poll(tmp_path
     argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--session", "1", "--resume"]
     assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     assert events == ["raised", ("ran", 120), "restored"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "settings", "env", "trusted", "every_s"),
+    [
+        ([], {}, None, False, 0),
+        ([], {"co_reapply_minutes": 5}, None, False, 0),
+        (["--trust-co-writes"], {"co_reapply_minutes": 5}, None, True, 300),
+        (["--trust-co-writes", "--co-reapply-minutes", "2"], {"co_reapply_minutes": 5}, None, True, 120),
+        ([], {"trust_co_writes": True}, None, True, 0),
+        ([], {}, "1", True, 0),
+    ],
+)
+def test_trust_co_writes_builds_a_trusting_driver_says_so_and_re_applies_on_its_interval(
+    tmp_path, driver_home, monkeypatch, capsys, extra, settings, env, trusted, every_s
+):
+    from corecycler.config.settings import TRUST_CO_WRITES_ENV, AppSettings
+
+    if env is not None:
+        monkeypatch.setenv(TRUST_CO_WRITES_ENV, env)
+    monkeypatch.setattr(live_hw, "load_settings", lambda: AppSettings(**settings))
+    built, timers = [], []
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, trust_writes=False: built.append(trust_writes) or FakeSmu())
+
+    @contextlib.contextmanager
+    def timer(smu, seconds):
+        timers.append(("on", seconds))
+        yield
+        timers.append("off")
+
+    monkeypatch.setattr(live_hw, "reapplying", timer)
+    monkeypatch.setattr(live_hw, "run", lambda args, rig, say: timers.append("ran") or live_hw.EXIT_COMPLETED)
+    assert live_hw.main([*driver_argv(tmp_path, DRIVEN["resume"]), *extra]) == live_hw.EXIT_COMPLETED
+    assert (built, timers) == ([trusted], [("on", every_s), "ran", "off"])
+    assert ("trust CO writes: every CO value is assumed" in capsys.readouterr().out) is trusted
+
+
+def test_a_negative_re_apply_interval_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit):
+        live_hw.parse(["--state-dir", "s", "--session", "1", "--resume", "--co-reapply-minutes", "-1"])
+    assert "--co-reapply-minutes takes a whole number of minutes, 0 or more" in capsys.readouterr().err
 
 
 def test_a_usage_error_is_a_refusal_and_help_is_not(driver_home, capsys):
@@ -5968,6 +6012,22 @@ class TestBuildSmu:
         topo.cores = {cid: PhysicalCore(core_id=cid, ccd=cid // 8, ccx=None, logical_cpus=(cid,)) for cid in range(16)}
         monkeypatch.setattr(live_hw.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
         assert live_hw.build_smu(topo) is not None
+
+    def test_a_trusting_driver_reports_the_values_it_wrote_without_a_co_read(self, tmp_path, monkeypatch):
+        from corecycler.engine.topology import CPUTopology, PhysicalCore
+
+        topo = CPUTopology(model_name="AMD RYZEN AI MAX+ 395", family=26, model=0x70)
+        topo.cores = {cid: PhysicalCore(core_id=cid, ccd=cid // 8, ccx=None, logical_cpus=(cid,)) for cid in range(16)}
+        monkeypatch.setattr(live_hw.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+        monkeypatch.setattr("corecycler.smu.driver.data_dir", lambda: tmp_path)
+        smu = live_hw.build_smu(topo, trust_writes=True)
+        sent = []
+        smu._send_command = lambda cmd, args=(): sent.append(cmd) or SimpleNamespace(success=True)
+        smu.check_writable = lambda: (True, "OK")
+        assert smu.set_co_offset(3, -7) is True
+        assert smu.get_co_offset(3) == -7
+        assert sent == [smu.commands.set_co_cmd]
+        assert (tmp_path / "co_shadow.json").exists()
 
 
 def test_the_live_module_exports_the_controls():

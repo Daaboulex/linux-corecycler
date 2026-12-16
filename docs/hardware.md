@@ -29,7 +29,7 @@ AMD-specific.
 | Zen 5 X3D (Granite Ridge) | 9800X3D, 9900X3D, 9950X3D | -50 to +10 | RSMU | PPT/TDC/EDC | Read/Write | V-Cache; same commands as Granite Ridge |
 | Zen 5 (Strix Point) | Ryzen AI 9 HX 370 | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Heterogeneous 4+8c, two CCX (set 0x4B/0x4C, get 0xAF); per-core index space publicly unresolved, all-core validated; the CO read of the lowest core at startup must answer in range or every CO write is refused (an HX 370 on BIOS FA608WV.309 answers 600, PR #21) |
 | Zen 5 (Krackan Point) | Ryzen AI 7 350, AI 5 330 | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Heterogeneous 4+4c / 1+3c (models 0x60/0x68); Strix commands and the same startup CO read check |
-| Zen 5 (Strix Halo) | Ryzen AI Max | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Classic 8-core CCDs, Strix commands; CO tuning unverified on this die |
+| Zen 5 (Strix Halo) | Ryzen AI Max | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Classic 8-core CCDs, Strix commands; CO tuning unverified on this die; the CO read answers 525 on every core (issue #25), so CO needs [trust mode](usage.md#cpus-whose-co-read-answers-garbage) |
 | Zen 5 (Shimada Peak) | TR 9980X, PRO 9995WX | -50 to +10 | RSMU | PPT/TDC/EDC | Read/Write | Model 0x08 (dump B00F81); different SMU addresses (`get_co=0xA3`) |
 
 On harvested or multi-CCD parts (5900X 6+6, 5600X 6-of-8, 9900X, ...) the SMU
@@ -73,7 +73,8 @@ Strix Point, Strix Halo) keep the legacy core-id addressing; Strix Point first r
 the CO of its lowest core, and a read the driver reports as failed (a transport error
 or a timeout) or an answer outside the CO range refuses every CO write (PR #21 by
 chevydan6: an HX 370 on BIOS FA608WV.309 answers 600). On the pinned `ryzen_smu` a
-read the firmware rejects comes back as 0 and passes.
+read the firmware rejects comes back as 0 and passes. Trust mode reads no CO and skips
+the check.
 
 All CO-capable generations support PBO scalar read/write (1.0x to 10.0x) and OC
 mode enable/disable through their own command dialect; on APUs the PPT/TDC/EDC
