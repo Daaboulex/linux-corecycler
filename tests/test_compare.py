@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -622,8 +624,12 @@ class TestRecords:
 
     @pytest.mark.req("M2.compare.records")
     def test_a_text_nested_deeper_than_the_reader_goes_is_refused(self):
-        with pytest.raises(compare.Unread) as refused:
-            compare.parse("[" * 200_000)
+        given = threading.stack_size(1 << 20)
+        try:
+            with ThreadPoolExecutor(1) as one_mib_of_stack, pytest.raises(compare.Unread) as refused:
+                one_mib_of_stack.submit(compare.parse, "[" * 200_000).result()
+        finally:
+            threading.stack_size(given)
         assert str(refused.value) == "nested too deep"
 
     @pytest.mark.req("M2.compare.records")
