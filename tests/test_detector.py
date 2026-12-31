@@ -252,6 +252,56 @@ class TestCheckMCE:
         assert det._seen == set()
 
 
+class TestGetDmesgRawTimestamp:
+    """Baseline parsing against real `dmesg --time-format=raw` output.
+
+    Real lines are bracketed and space-padded to a fixed width, so uptime
+    below 10000s always carries leading spaces inside the brackets.
+    """
+
+    def test_padded_bracket_timestamp(self):
+        out = "[    0.000000] Linux version ...\n[ 5932.617565] last line\n"
+        with patch("subprocess.run", return_value=_dmesg_result(out)):
+            assert _get_dmesg_raw_timestamp() == pytest.approx(5932.617565)
+
+    def test_unpadded_bracket_timestamp(self):
+        out = "[10000.123456] last line\n"
+        with patch("subprocess.run", return_value=_dmesg_result(out)):
+            assert _get_dmesg_raw_timestamp() == pytest.approx(10000.123456)
+
+    def test_continuation_line_scans_backwards(self):
+        out = "[ 5932.617565] first\ncontinuation without timestamp\n"
+        with patch("subprocess.run", return_value=_dmesg_result(out)):
+            assert _get_dmesg_raw_timestamp() == pytest.approx(5932.617565)
+
+    def test_unparsable_timestamp_lines_skipped(self):
+        out = "[ 5932.617565] first\n[...] not a timestamp\n"
+        with patch("subprocess.run", return_value=_dmesg_result(out)):
+            assert _get_dmesg_raw_timestamp() == pytest.approx(5932.617565)
+
+    def test_no_timestamped_lines_returns_zero(self):
+        with patch("subprocess.run", return_value=_dmesg_result("no timestamps here\n")):
+            assert _get_dmesg_raw_timestamp() == 0.0
+
+    def test_empty_output_returns_zero(self):
+        with patch("subprocess.run", return_value=_dmesg_result("")):
+            assert _get_dmesg_raw_timestamp() == 0.0
+
+    def test_reset_baselines_from_real_dmesg_format(self):
+        # Regression: reset() must adopt a non-zero baseline from real padded
+        # output, or check_mce() returns [] forever and no MCE is ever seen.
+        boot = "[ 5932.617565] boot done\n"
+        out = boot + "[ 5933.000001] " + ZEN_BLOCK_STATUS + "\n"
+        det = ErrorDetector()
+        with patch("subprocess.run", return_value=_dmesg_result(boot)):
+            det.reset()
+        with patch("subprocess.run", return_value=_dmesg_result(out)):
+            events = det.check_mce()
+        assert det._dmesg_baseline_ts == pytest.approx(5932.617565)
+        assert len(events) == 1
+        assert events[0].cpu == 9
+
+
 # ===========================================================================
 # harvest_kernel_mce — cross-boot journal forensics
 # ===========================================================================
