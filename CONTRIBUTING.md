@@ -35,10 +35,15 @@ Open an issue with the bug, request or task form.
 
 - Read the code the change touches first.
 - Run `nix flake check` before you commit. A red `main` is fixed before anything else.
+- Commit from the dev shell (`nix develop -c git commit`), so the hook tool keeps its state in
+  `.devshell/`.
 - The commit message says why the change was made. A decision that shapes the project also gets
   one short file in `docs/`.
 - A fix names the cause it removes. When a later fix names another cause for the same failure, the
   earlier fix comes out in that change unless it is proven on its own. Unmeasured is not proven.
+- A package is fully self-contained and packages all features of its program.
+- A package fixes all its warnings, at build and at run time; one only upstream can fix is traced
+  to the upstream fix and named in the design notes.
 - What differs from one delivery, machine or target to the next is declared once as data, or read
   from the machine where it can be. The code that uses it is written once for any value and names
   none.
@@ -49,12 +54,15 @@ Open an issue with the bug, request or task form.
   check catches. It never repeats what the code, a check's message or a command's usage says, and
   never copies state such as counts, versions or what runs where: that is read at its source. A
   wrong line is deleted or fixed when seen.
+- A limit goes into the docs only after it was tried on a real machine and failed, with what was
+  tried; a limit nobody tried is work, not documentation.
 - An open point is written as the question that is open, never as an errand: no line about a person
   asking, waiting on or confirming something with someone else.
 - Nothing that exists only on your own machine goes into the project, or into an issue, a pull
   request or a comment on one: no personal names, addresses, machines, hardware, paths, tools or
   habits.
 - Never hide an error. Read a result from the check's own exit code.
+- Scratch work goes in `.devshell/work/`, one folder per job, removed when the work lands.
 
 ## Improve these rules
 

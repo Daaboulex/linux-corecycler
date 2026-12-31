@@ -8,16 +8,10 @@ result-*
 
 CLAUDE.md
 GEMINI.md
-AI-progress.json
-AI-tasks.json
-.session-handoff*.md
 .claude/
 .gemini/
 .codex/
 .cursor/
-.superpowers/
-.ai-context/
-.planning/
 
 __pycache__/
 .pytest_cache/
@@ -43,3 +37,4 @@ venv/
 /scratch/
 tests/.e2e-bin-*/
 /.exec-scratch-*/
+CLAUDE.local.md
