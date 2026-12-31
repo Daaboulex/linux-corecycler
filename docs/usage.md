@@ -390,12 +390,15 @@ its range. They mean different things per program:
 - **mprime** -- the instruction set selects the torture-test instructions and the FFT
   size the range of FFTs. `SSE` with Small FFTs is the most sensitive, highest-boost
   combination.
+
 - **stress-ng** -- no choice, the program picks its instructions itself. It runs its matrix
   product and checks it by computing it twice. A run an older version recorded with `AVX` or
   `AVX2` ran the program's FFT test, which checks no result: its pass says only that nothing
   crashed.
+
 - **stressapptest** -- no choice either. A test started by hand takes the memory that is
   free when it starts, less a reserve of a tenth and at least 1 GB.
+
 - **y-cruncher** -- y-cruncher ships one binary per CPU family, and each binary uses one
   instruction set. The instruction set is a ceiling: the run uses the strongest binary
   your CPU can run that needs nothing beyond it, and the form names that binary before
