@@ -17,6 +17,7 @@ from corecycler.tuner.machine.resume import (
 from corecycler.tuner.machine.types import (
     ALLCORE,
     ENDURANCE_CYCLE,
+    HELD_STATUSES,
     KNOB_FLOOR,
     ONE_CORE_STAGES,
     ROUND_CYCLE,
@@ -37,6 +38,7 @@ from corecycler.tuner.machine.types import (
     CoreRecord,
     CrashEvidenceRead,
     DatabaseFailed,
+    EndUnjudged,
     Event,
     Evidence,
     Flow,
@@ -2759,11 +2761,17 @@ def _database_failed(s: SessionState, e: DatabaseFailed, w: World) -> Transition
     if at_rest:
         return Transition(s)
     effects = _stop_effects(s, to_stock, journal=False, shaper=_base(s.shaper))
-    effects.insert(effects.index(next(x for x in effects if isinstance(x, RevertAll))), WriteStockMarker())
+    unjudged = e.asked is not None and w.stored.status in HELD_STATUSES
+    revert = effects.index(next(x for x in effects if isinstance(x, RevertAll)))
+    effects.insert(revert, WriteStockMarker(keep=unjudged))
     failed = _clear_in_test(
         replace(s, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.DATABASE, e.error), streaks=Streaks())
     )
     effects.append(Announce("database_failed", f"{e.error}; every owned core is sent back to stock"))
+    if unjudged:
+        ended = replace(failed, lifecycle=Lifecycle.ABORTED, flow=None, pause=None)
+        kept = "aborted unread: what the last boot left is judged only when the session is resumed"
+        return Transition(ended, (*effects, EndUnjudged(s.session_id), Announce("aborted", kept)))
     return Transition(failed, tuple(effects))
 
 

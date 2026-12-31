@@ -51,6 +51,7 @@ from corecycler.tuner.machine.types import (
     CoreRecord,
     CrashEvidenceRead,
     DatabaseFailed,
+    EndUnjudged,
     Evidence,
     FailContext,
     Flow,
@@ -939,6 +940,11 @@ class Store:
         self.retracted.update(tightened)
         return row
 
+    def end_unjudged(self, session_id: int, boot: str, entries: tuple[Entry, ...]) -> None:
+        with self.db.transaction():
+            self.db.abort_held_session(session_id)
+            self.db.insert_co_entries(session_id, boot, entries)
+
     def supersede(
         self,
         parent: Stored,
@@ -1158,6 +1164,9 @@ class Store:
         self.marker_room.unlink(missing_ok=True)
         atomic_write(self.root / "stock-marker.json", json.dumps(marker))
 
+    def marked(self) -> bool:
+        return (self.root / "stock-marker.json").exists()
+
     def _marker(self) -> dict | None:
         """The stock marker, or None when there is none. A file that cannot be read, or in no shape a build of this
         tool writes by its JSON or its fields, is refused naming it, so nothing reads it as a marker."""
@@ -1302,6 +1311,7 @@ class LiveRig:
         default=None,
     )
     boot_recorded: bool = field(init=False, default=False)
+    marker_kept: bool = field(init=False, default=False)
     refused: str | None = field(init=False, default=None)
     asks: tuple[str, ...] = field(
         init=False,  # equivalent-mutant: init only lets a caller pass the asks, and no caller does
@@ -1566,6 +1576,14 @@ class LiveRig:
                         opens[0], lambda row: self.store.test_refused(row, f"not started: {unsettled.error}")
                     )
                 return unsettled
+            case EndUnjudged(session_id=session):
+                try:
+                    self.store.end_unjudged(session, self.boot, self.unstored.get(session, ()))
+                except HistoryError as exc:
+                    self._refuse(f"session {session} could not be marked aborted: {exc}")
+                    return DatabaseFailed(self.refused, unstored=True)
+                self.unstored.pop(session, None)
+                return None if self.marker_kept else self._landed(session)
             case Supersede(parent=parent, child=child, origin=origin):
                 try:
                     self.store.supersede(parent, child, origin, self.boot, self.unstored.get(parent.session_id, ()))
@@ -1599,7 +1617,8 @@ class LiveRig:
                     return DatabaseFailed(f"the survival mark could not be written: {exc}")
             case ReadCrashEvidence(asked=asked):
                 return self._crash_evidence(asked)
-            case WriteStockMarker():
+            case WriteStockMarker(keep=keep):
+                self.marker_kept = keep and self.store.marked()
                 self.failure_due = self.failure_due or self._failure_marked(acting.session_id)
                 self.stock_sent[acting.session_id] = (time.monotonic_ns(), (), False)
                 self._mark_stock(acting.session_id, "that the database fell behind")
@@ -1628,6 +1647,8 @@ class LiveRig:
     def _mark_stock(self, session: int, unknown_to_a_resume: str) -> None:
         """Write the stock marker: the moment this session's database failure sent its cores to stock, the cores read
         back there since, and whether a failure is due."""
+        if self.marker_kept:
+            return
         stocked, cores, _ = self.stock_sent[session]
         try:
             self.store.write_marker(self.boot, session, stocked, cores, not self.failure_due)
@@ -2054,8 +2075,8 @@ class LiveRig:
 
     def resume_for_abort(self, session_id: int, reengage: bool) -> bool:
         """Resume a stored session for an abort, which runs no test: only what reverting the CO needs is checked. A
-        running or paused session the reader refuses is ended aborted unread instead, and True says the abort went
-        that way, refused or not."""
+        running or paused session the reader refuses, or whose last boot cannot be read, is ended aborted unread
+        instead, and True says the abort went that way, refused or not."""
         reverting = replace(self.world(), preflight_refusal=self.hardware.revert_problem())
         world = self.world_for_resume(session_id, reverting)
         unread = world.stored_unread
@@ -2063,7 +2084,7 @@ class LiveRig:
             s.id == session_id and s.status in HELD_STATUSES for s in self.store.db.list_machine_sessions()
         ):
             self.post(Resume(session_id, reengage, None, abort=True), world)
-            return False
+            return self.state.lifecycle is Lifecycle.ABORTED
         self._abort_unread(session_id, unread, reverting.preflight_refusal)
         return True
 

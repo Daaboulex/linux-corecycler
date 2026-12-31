@@ -73,6 +73,8 @@ Optimizer tuner for Linux, packaged as a NixOS module with an overlay.
 - A test whose result the database could not store fails its core only when it failed. One
   that passed or never started did so before.
 - A session whose end could not be stored is not called completed.
+- A crash that an Abort could not read is judged by the next Resume. It was forgotten, and the
+  value that crashed was tested again.
 - After a full disk a Resume goes on once there is space again. It paused over the cores the
   tuner itself had sent to stock.
 - A Resume that cannot read its session or cannot store itself changes nothing and says so. It wrote 0 on every

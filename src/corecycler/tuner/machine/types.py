@@ -730,7 +730,18 @@ class ReadCrashEvidence:
 
 @dataclass(frozen=True, slots=True)
 class WriteStockMarker:
-    pass
+    """Say on disk that the stored session fell behind and its cores went to stock. With `keep` a marker that is
+    already there stays as it is: what it says of a lost test has not been judged yet."""
+
+    keep: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EndUnjudged:
+    """Store that a session is aborted and nothing else of it: what the last boot left could not be read, so its state
+    and its boot stay as they were stored and a later resume judges it."""
+
+    session_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -759,6 +770,7 @@ Effect = (
     | ForgetResident
     | ReadCrashEvidence
     | WriteStockMarker
+    | EndUnjudged
     | Announce
     | CloseDb
 )

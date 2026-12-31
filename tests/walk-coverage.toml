@@ -34,6 +34,7 @@ exclude_also = [
   '^    if isinstance\(taken_up, str\):',
   '(?<=return Transition\(s\)\n)    if s\.lifecycle is Lifecycle\.PAUSED:',
   '^    if s\.lifecycle is Lifecycle\.QUARANTINED:$',
+  '^    if \(spec\.stage, spec\.vector\) != \(s\.flow\.stage,',
 ]
 partial_also = []
 
@@ -64,4 +65,5 @@ partial_also = []
 '^    if isinstance\(taken_up, str\):' = "the read answers a resume that was not refused, and nothing comes between the two"
 '(?<=return Transition\(s\)\n)    if s\.lifecycle is Lifecycle\.PAUSED:' = "a refused write answers the CO write of the transition just taken, and a paused session writes no CO of its own"
 '^    if s\.lifecycle is Lifecycle\.QUARANTINED:$' = "the walk's world fails a store whole and never what follows it; the rig's tests fail the notes and the CO journal of a quarantine that was stored"
+'^    if \(spec\.stage, spec\.vector\) != \(s\.flow\.stage,' = "the walk's world stores a test's row and the state that runs it in one commit, as this build does; the rig's tests store the two apart, as an older build could leave them"
 [walk.one_way]

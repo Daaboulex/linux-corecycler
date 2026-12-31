@@ -95,24 +95,25 @@ runtime SMU writes (requires `ryzen_smu`), then proves the whole set under all-c
 loads. It runs as its own process, the tuner driver
 (`python -m corecycler.tuner.live_hw`): the Auto-Tuner tab and the `corecycler` tuning
 commands start it, and closing or crashing the GUI leaves a running session running.
-Every test, CO write, sample and event lands in the history database, about 14 MB for each
-hour of testing on 16 cores, nearly all of it samples. Those of a passed test are deleted
-30 days after it ended, the next time the tuner starts; its result stays. When the database
-fails, the session pauses with every core it owns back at stock, and a tuner run the tab
-started raises a dialog naming the failure. While the database cannot be opened, every
-tuning command is refused before it starts and changes nothing, Abort included: that is so
-while another program holds it for writing, while its file is read-only or damaged, and
-when a newer version wrote it. One that opens and then takes no write, as on a full disk,
-refuses every command but Abort the same way; each command asks with one small write. The
-tab reports a refusal as how the tuner ended and raises no dialog. An Abort is not asked:
-over a database that opened it sends every core that still holds the tuner's value to
-stock, stored or not. Where the database fails only after that question, a started command
-meets the failure described above, except a Resume, which is refused the same way, with or
-without `--reengage`. So is a Resume that cannot read its session, the CO journal or the
-stock marker, the file a failing database leaves beside it: a value a killed tuner left
-stays on its core until a Resume reads them, an Abort or a reboot. The tests use
-y-cruncher, and the memory stage stressapptest; the tab asks for either when it is not
-found.
+Every test, CO write, sample and event lands in the history database, about 14 MB for
+each hour of testing on 16 cores, nearly all of it samples. Those of a passed test are
+deleted 30 days after it ended, the next time the tuner starts; its result stays. When
+the database fails, the session pauses with every core it owns back at stock, and a
+tuner run the tab started raises a dialog naming the failure. While the database cannot
+be opened, every tuning command is refused before it starts and changes nothing, Abort
+included: that is so while another program holds it for writing, while its file is
+read-only or damaged, and when a newer version wrote it. One that opens and then takes
+no write, as on a full disk, refuses every command but Abort the same way; each command
+asks with one small write. The tab reports a refusal as how the tuner ended and raises
+no dialog. An Abort is not asked: over a database that opened it sends every core that
+still holds the tuner's value to stock, stored or not. Where it cannot read what the
+last boot left, the session keeps its record and the next Resume judges the crash. Where
+the database fails only after that question, a started command meets the failure
+described above, except a Resume, which is refused the same way, with or without
+`--reengage`. So is a Resume that cannot read its session, the CO journal or the stock
+marker, the file a failing database leaves beside it: a value a killed tuner left stays
+on its core until a Resume reads them, an Abort or a reboot. The tests use y-cruncher,
+and the memory stage stressapptest; the tab asks for either when it is not found.
 
 ### What a session does
 

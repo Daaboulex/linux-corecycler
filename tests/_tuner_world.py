@@ -34,6 +34,7 @@ from corecycler.tuner.machine.types import (
     ContinueOnSetup,
     CrashEvidenceRead,
     DatabaseFailed,
+    EndUnjudged,
     Evidence,
     FailContext,
     ForgetResident,
@@ -183,6 +184,7 @@ def kept_rows(rows: tuple[JournalRow, ...]) -> tuple[JournalRow, ...]:
 @dataclass
 class Faults:
     refuse_writes: int = 0
+    refuse_tables: int = 0
     fail_commits: int = 0
     slow_stops: int = 0
     fail_reads: int = 0
@@ -217,6 +219,7 @@ RESUME_READ_MOVES = (
     "logged",
     "logged_theirs",
     "booted_unstored",
+    "struck",
 )
 
 
@@ -284,6 +287,7 @@ class Fake:
     opened: int | None = None
     store_failed_last: bool = False
     marked_no_failure: bool = False
+    marker_kept: bool = False
     completed: tuple[Stored, ...] = ()
     crashed_bisect: bool = False
     owed: set[Stage | None] = field(default_factory=set)
@@ -433,6 +437,8 @@ class Fake:
             held_here = before.lifecycle is Lifecycle.PAUSED and before.pause.reason is not PauseReason.DATABASE
             read_back = isinstance(ev, CrashEvidenceRead) and not held_here
             stood = reconstruct(stored_before) if read_back else before
+            if isinstance(ev, CrashEvidenceRead) and ev.in_flight is not None and ev.in_flight[1] is not None:
+                self.suspected(*ev.in_flight, result.state)
             follow = self.run(before, result)
             if follow is not None:
                 self.outside |= {core for core, value in taken.items() if self.co[core] == value}
@@ -456,7 +462,9 @@ class Fake:
             self.check_validation(stood, ev, result.state)
             if follow is None:
                 self.check_settled(before, ev, result)
-            if isinstance(ev, CrashEvidenceRead) and ev.stale_db and ev.no_failure and not ev.evidence:
+            in_row = ev.in_flight[1] if isinstance(ev, CrashEvidenceRead) and ev.in_flight is not None else None
+            recorded = isinstance(ev, CrashEvidenceRead) and (ev.evidence or (in_row is not None and in_row.evidence))
+            if isinstance(ev, CrashEvidenceRead) and ev.stale_db and ev.no_failure and not recorded:
                 self.check_unmoved(stored_before, result.state, "a test that failed nothing, lost with the database,")
             if isinstance(ev, CrashEvidenceRead) and ev.dirty_end and stored_before is not None:
                 after = result.state
@@ -597,8 +605,8 @@ class Fake:
                 self.journaled(state.session_id, core, value, confirmed=True)
             case WriteShaper(bands=bands):
                 self.check_shaper_owner(state, bands, (state.shaper,))
-                if self.faults.refuse_writes > 0:
-                    self.faults.refuse_writes -= 1
+                if self.faults.refuse_tables > 0:
+                    self.faults.refuse_tables -= 1
                     self.shaper_outside = False
                     return ShaperRefused("injected refusal")
                 self.shaper_written, self.shaper_outside = bands, False
@@ -648,7 +656,10 @@ class Fake:
                         self.epoch += 1
                 self.landed(st.session_id)
                 self.failure_due = False
-                self.flight = None if opens is None else (opens[1], None)
+                if opens is not None:
+                    self.flight = (opens[1], None)
+                elif not any(r.in_test for r in st.cores):
+                    self.flight = None
                 if first:
                     self.journal = ()
                     self.booted = {core: value for core, value in st.base_co if value is not None}
@@ -669,6 +680,16 @@ class Fake:
                 self.opened = None if opens is None else opens[0]
                 if self.faults.dies_after_commit:
                     raise Died
+            case EndUnjudged(session_id=session):
+                if self.faults.fail_commits > 0:
+                    self.faults.fail_commits -= 1
+                    return DatabaseFailed("injected database failure", unstored=True)
+                if not self.marker_kept:
+                    self.landed(session)
+                for core, _ in state.baseline if self.marker_kept else ():
+                    if not self.written_by_another(state, core):
+                        self.journaled(session, core, 0, confirmed=True)
+                self.db = replace(self.db, status="aborted")
             case Supersede(parent=parent, child=child, origin=origin):
                 if self.faults.fail_commits > 0:
                     self.faults.fail_commits -= 1
@@ -776,7 +797,10 @@ class Fake:
                     theirs=not_ours,
                     booted=tuple(sorted(booted.items())),
                 )
-            case WriteStockMarker():
+            case WriteStockMarker(keep=keep):
+                self.marker_kept = keep and self.marker is not None
+                if self.marker_kept:
+                    return None
                 marked = self.marker is not None and self.marker[1] == state.session_id
                 self.failure_due = self.failure_due or (marked and not self.marked_no_failure)
                 self.marker = (self.boot, state.session_id)
@@ -1219,15 +1243,16 @@ class Fake:
                 raise Broken(f"the machine's transition read the report's program faults: {report.program_faults}")
         return WorkerReported(token, report)
 
-    def suspected(self, spec, report: Report) -> Report:
+    def suspected(self, spec, report: Report, state: SessionState | None = None) -> Report:
         """A suspect graded as the session must grade it: one that came with a machine check is the record's to
         judge; one at the session's baseline with the Curve Shaper at 0 marks its outcome software; one of an outcome
         so marked, or the first at its core and value, or at its vector for an all-core load or a Bisect slot, is no
         verdict; the second there fails it. The strikes and marks are the world's own, kept across the session's
-        lineage as far as its stored state kept them (SUSPECT.explorer)."""
+        lineage as far as its stored state kept them, with what a resume into `state` reads in the row of a test whose
+        state was lost (SUSPECT.explorer)."""
         if report.group is not Group.SUSPECT or report.evidence:
             return report
-        s, struck = self.state, self.struck
+        s, struck = self.state if state is None else state, self.struck
         whole = remembered(spec)
         at = spec.vector if whole else ((spec.core, spec.value),)
         base = s.baseline if whole else ((spec.core, dict(s.baseline)[spec.core]),)

@@ -2670,6 +2670,11 @@ statement = "A resume does nothing when what the last boot left cannot be read o
 proof = "built"
 
 [[requirement]]
+id = "L18.c.abort_unjudged"
+statement = "An abort of a running or paused session that cannot read what the last boot left sends every owned core to stock and stores the status aborted, with the writes of 0 it made, and nothing else of the session: its state, its boot and a stock marker that was already there stay as they were, so a later resume judges the crash or the lost test the abort could not, and it exits as an abort unread. Where that status cannot be stored either, the abort is refused, the session stays and so does the stock marker"
+proof = "built"
+
+[[requirement]]
 id = "L18.c.marker.session"
 statement = "A resume reads the stock marker of its own session alone for its lost verdict; what a marker of any session says was sent to stock in this boot counts among the tool's writes there (VERDICT.46); a crash of another session in the boot a marker names is judged by its own evidence and flow rule, the marker set aside and said (PLAN Next 84)"
 proof = "built"

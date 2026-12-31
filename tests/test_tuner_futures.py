@@ -95,6 +95,7 @@ FAULTS = (
     "close",
     "crash",
     "refuse",
+    "refuse_shaper",
     "dbfail",
     "read_fails",
     "hot",
@@ -369,7 +370,7 @@ def abort_held(fake: Fake) -> None:
         fake.lies = ()
         fake.abort_unread()
         return
-    if fake.post(PRESSES["resume_to_abort"](fake)) is None:
+    if fake.post(PRESSES["resume_to_abort"](fake)) is None and fake.state.lifecycle is not Lifecycle.ABORTED:
         fake.post(Abort())
 
 
@@ -479,6 +480,8 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
         if fault == "crash" and s.lifecycle is Lifecycle.IDLE:
             continue
         if fault in ("refuse", "hot") and s.lifecycle is not Lifecycle.RUNNING:
+            continue
+        if fault == "refuse_shaper" and not (ended(fake) and fake.db is not None and fake.db.shaper):
             continue
         if fault == "read_fails" and not (interrupted(fake) or resumable(fake)):
             continue
@@ -626,6 +629,8 @@ def act(fake: Fake, move: str) -> None:
             fake.crash()
         case "refuse":
             fake.faults.refuse_writes = 1
+        case "refuse_shaper":
+            fake.faults.refuse_tables = 1
         case "read_fails":
             fake.faults.fail_reads = 1
         case "dbfail":
@@ -1248,6 +1253,7 @@ ONE_OF_EACH = {
         "bios_co",
         "sleep",
         "shaper",
+        "refuse_shaper",
         "bios_co_tuned",
         "fact_unread",
         "both",
@@ -1626,12 +1632,63 @@ def test_every_future_of_a_session_that_cools_between_cores_comes_to_rest():
         (2, [-3, -2], {"dbfail": 1, "mce_late": 1, "false_fail": 1, "total": 3}, {}),
         (1, [-3], {"killed": 1, "read_fails": 1, "abort": 1, "crash": 1, "total": 3}, {}),
         (1, [-3], {"outside": 1, "killed": 1, "read_fails": 1, "total": 3}, {}),
+        (1, [-3], {"killed_stored": 1, "lie": 1, "total": 2}, {}),
+        (2, [-1, -1], {"false_fail": 1, "skipped": 1, "total": 2}, {}),
+        (3, [-1, -1, 0], {"false_fail": 1, "named_unowned": 1, "total": 2}, {"selected": (0, 1)}),
     ],
 )
 @pytest.mark.req("EXPLORER.inputs")
 def test_every_future_of_each_rare_scenario_comes_to_rest_and_breaks_no_rule(cores, edges, budget, cfg):
     survey = explore(tiny(cores, edges, 2, **cfg), budget, cap=3_000_000)
     assert set(survey.leaves) <= AT_REST
+
+
+def validated_with_a_core_at_stock() -> Fake:
+    fake = tiny(3, [-3, 0, -2], 2, endurance=True, endurance_window_s=2.0, selected=(0, 1))
+    run_to_rest(fake, 10_000)
+    return fake
+
+
+@pytest.mark.req("EXPLORER.inputs")
+@pytest.mark.parametrize(
+    ("made", "path"),
+    [
+        pytest.param(
+            lambda: tiny(1, [-3], 1),
+            ("fire", "pause", "killed_stored", "resume", "fire", "fire"),
+            id="a test fails after pause was pressed and the tuner is killed",
+        ),
+        pytest.param(
+            validated_with_a_core_at_stock,
+            ("validate", "fire", "deliver", "fire", "dbfail", "mce_other", "resume"),
+            id="a passed test's machine check on another core and a database failure",
+        ),
+        pytest.param(
+            lambda: tiny(1, [-3], 2),
+            ("fire", "dbfail", "suspect", "resume", "fire", "fire", "suspect"),
+            id="a suspect whose state the database lost and a second one",
+        ),
+        pytest.param(
+            lambda: tiny(1, [-3], 2),
+            ("fire", "crash", "read_fails", "abort", "resume", "fire", "deliver"),
+            id="a crash an abort could not read",
+        ),
+        pytest.param(
+            lambda: tiny(2, [-3, -2], 2),
+            (*("fire", "deliver") * 2, "fire", "dbfail", "mce_other", "mce_logged", "resume"),
+            id="a machine check in a lost test's row and in the kernel log",
+        ),
+        pytest.param(
+            lambda: tiny(2, [-3, -2], 2),
+            (*("fire", "deliver") * 2, "fire", "dbfail", "mce_other", "mce_logged", "crash", "resume"),
+            id="the same read after the machine crashed",
+        ),
+    ],
+)
+def test_a_path_no_walk_takes_or_one_once_broke_on_breaks_no_rule(made, path):
+    fake = made()
+    for move in path:
+        act(fake, move)
 
 
 @pytest.mark.req("SUSPECT.explorer", "EXPLORER.inputs")
@@ -2028,7 +2085,7 @@ def proving(fake: Fake) -> Fake:
     ("budget", "started"),
     [
         pytest.param({**ONE_OF_EACH, "total": 1}, True, id="every routine fault while it proves"),
-        pytest.param({"refuse": 1, "pause": 1, "crash": 1, "total": 2}, True, id="a refused Shaper write"),
+        pytest.param({"refuse_shaper": 1, "pause": 1, "crash": 1, "total": 2}, True, id="a refused Shaper write"),
         pytest.param({"shaper": 1, "pause": 1, "crash": 1, "total": 2}, True, id="another tool moves the Shaper"),
         pytest.param(
             {"validate": 1, "kernel": 1, "abort": 1, "shaper": 1, "total": 3}, True, id="its table validated again"
@@ -2057,6 +2114,7 @@ def test_every_future_of_a_both_session_comes_to_rest_and_breaks_no_rule(budget,
     survey = explore(fake, budget, cap=2_000_000)
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
+    assert (survey.taken.get("refuse_shaper", 0) > 0) is ("refuse_shaper" in budget)
 
 
 @pytest.mark.parametrize(

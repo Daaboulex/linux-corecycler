@@ -5523,7 +5523,7 @@ def test_a_session_that_cannot_be_read_back_is_not_resumed_and_an_abort_still_se
     hardware.co = dict(BIOS_SET)
     if abort:
         again.resume_for_abort(1, False)
-        assert (again.refused, again.state.pause.reason, hardware.co) == (None, PauseReason.DATABASE, AT_STOCK)
+        assert (again.refused, again.state.lifecycle, hardware.co) == (None, Lifecycle.ABORTED, AT_STOCK)
     else:
         again.resume(1)
         assert "is not resumed, nothing was changed" in again.refused
@@ -10023,7 +10023,7 @@ def test_a_marker_written_while_the_one_before_it_cannot_be_read_leaves_the_fail
     with monkeypatch.context() as failing:
         failing.setattr(type(path), "read_bytes", unreadable)
         second.resume_for_abort(1, False)
-    assert (second.state.pause.reason, "no_failure" in marker_file(r)) == (PauseReason.DATABASE, False)
+    assert (second.state.lifecycle, "no_failure" in marker_file(r)) == (Lifecycle.ABORTED, False)
     last = rig(tmp_path, hardware, db=r.store.db)
     last.resume(1)
     assert last.state.core(0).fb == -5
@@ -11001,6 +11001,143 @@ def held_by_another_writer(path):
     finally:
         other.execute("ROLLBACK")
         other.close()
+
+
+def crashed_in_a_search_test(tmp_path) -> tuple[FakeHardware, LiveRig]:
+    r = rig(tmp_path, FakeHardware())
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and any(r.hardware.co.values()))
+    r.worker.thread.join(5)
+    return FakeHardware(boot="boot-b"), r
+
+
+def stored_row(r: LiveRig) -> dict:
+    (row,) = rows(r, "SELECT status, machine_json, boot_id FROM tuner_sessions")
+    return row
+
+
+def aborted_unread(tmp_path, hardware, db, monkeypatch, reengage: bool = False) -> tuple[LiveRig, bool]:
+    aborting = rig(tmp_path, hardware, db=db)
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(aborting.store, "journal_rows", broken)
+        unread = aborting.resume_for_abort(1, reengage)
+    return aborting, unread
+
+
+@pytest.mark.req("L18.c.abort_unjudged")
+@pytest.mark.parametrize("same_boot", [False, True], ids=["the machine crashed", "the tuner was killed"])
+def test_what_an_abort_could_not_read_is_judged_by_the_next_resume(tmp_path, monkeypatch, same_boot):
+    hardware, r = crashed_in_a_search_test(tmp_path)
+    if same_boot:
+        hardware = r.hardware
+    before = stored_row(r)
+    aborting, unread = aborted_unread(tmp_path, hardware, r.store.db, monkeypatch)
+    assert (unread, aborting.refused, aborting.state.lifecycle) == (True, None, Lifecycle.ABORTED)
+    assert stored_row(r) == {**before, "status": "aborted"}
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert not (r.store.root / "stock-marker.json").exists()
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    crashed = again.state.core(0)
+    assert again.state.lifecycle is Lifecycle.RUNNING
+    assert (crashed.fb, crashed.crash_count) == ((None, 0) if same_boot else (-5, 1))
+
+
+@pytest.mark.req("L18.c.resume", "L18.c.abort_unjudged")
+@pytest.mark.parametrize("abort", [False, True], ids=["a resume", "an abort"])
+def test_a_machine_check_whose_core_s_value_cannot_be_read_is_judged_once_it_can_be(tmp_path, monkeypatch, abort):
+    hardware, r = crashed_in_a_search_test(tmp_path)
+    hardware.records = kernel.JournalHarvest((kernel.CoreMachineCheck(0, 5, False, "core 0 bank 5", 1.0),), (), None)
+    before = stored_row(r)
+    first = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(first.store, "observed", broken)
+        if abort:
+            assert first.resume_for_abort(1, False) is True
+        else:
+            first.resume(1)
+            assert "session 1 is not resumed, nothing was changed: the session could not be read back" in first.refused
+    assert stored_row(r) == ({**before, "status": "aborted"} if abort else before)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert (again.state.lifecycle, again.state.core(0).fb) == (Lifecycle.RUNNING, -5)
+
+
+@pytest.mark.req("L18.c.abort_unjudged")
+@pytest.mark.parametrize("boot", ["boot-a", "boot-b"], ids=["the same boot", "the next boot"])
+@pytest.mark.parametrize(("group", "failed_at"), [(Group.SILICON, -5), (Group.PASS, None)])
+def test_an_abort_that_could_not_read_leaves_what_the_marker_says_of_the_lost_test_to_the_next_resume(
+    tmp_path, monkeypatch, group, failed_at, boot
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=group))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, r)
+        r.run_until_rest(0.01)
+    marker = r.store.root / "stock-marker.json"
+    said = marker.read_bytes()
+    if boot != hardware.boot:
+        hardware = FakeHardware(boot=boot)
+    aborting, unread = aborted_unread(tmp_path, hardware, r.store.db, monkeypatch)
+    assert (unread, aborting.refused, stored_row(r)["status"]) == (True, None, "aborted")
+    assert marker.read_bytes() == said
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    assert last.state.lifecycle is Lifecycle.RUNNING
+    assert (last.state.core(0).fb, last.state.core(0).crash_count) == (failed_at, 0)
+    assert not marker.exists()
+
+
+@pytest.mark.req("L18.c.abort_unjudged")
+def test_an_abort_that_can_neither_read_nor_store_is_refused_and_leaves_the_session_and_the_marker(
+    tmp_path, monkeypatch
+):
+    hardware, r = crashed_in_a_search_test(tmp_path)
+    before = stored_row(r)
+    monkeypatch.setattr(r.store.db, "abort_held_session", database_full)
+    aborting, _ = aborted_unread(tmp_path, hardware, r.store.db, monkeypatch)
+    assert aborting.refused == "session 1 could not be marked aborted: database or disk is full"
+    assert stored_row(r) == before
+    assert (r.store.root / "stock-marker.json").exists()
+
+
+@pytest.mark.req("L18.c.abort_unjudged")
+def test_an_unreadable_abort_of_a_quarantined_session_ends_it_as_a_readable_one_does(tmp_path, monkeypatch):
+    hardware, r = quarantined_by_three_crashes(tmp_path)
+    aborting, unread = aborted_unread(tmp_path, hardware, r.store.db, monkeypatch, reengage=True)
+    assert (unread, aborting.refused) == (False, None)
+    aborting.post(Abort())
+    assert (aborting.refused, stored_row(r)["status"]) == (None, "aborted")
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_test_that_fails_after_pause_was_pressed_counts_though_the_tuner_was_killed_before_it_stored_that(
+    tmp_path, monkeypatch
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and any(hardware.co[core] < EDGES[core] for core in EDGES))
+    (tested,) = [record for record in r.state.cores if record.in_test]
+    r.post(PauseRequest())
+    save = r.store.save
+
+    def save_or_die(st, *args, **kwargs):
+        if not any(record.in_test for record in st.cores):
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    with monkeypatch.context() as dying:
+        dying.setattr(r.store, "save", save_or_die)
+        with pytest.raises(Killed):
+            stepped_until(r, r.at_rest)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.state.core(tested.core).fb == tested.value
+    again.run_until_rest(0.01)
+    assert (tested.core, tested.value) not in [(spec.core, spec.value) for spec in again.runner.seen]
 
 
 def killed_in_a_test_under_its_value(tmp_path, monkeypatch) -> tuple[FakeHardware, HistoryDB]:

@@ -408,7 +408,7 @@ def test_a_refused_shaper_write_pauses_as_an_smu_write_naming_the_shaper_with_ev
     fake = completed_parent()
     fake.co = dict.fromkeys(fake.co, 0)
     fake.resident = dict.fromkeys(fake.resident, 0)
-    fake.faults.refuse_writes = 1
+    fake.faults.refuse_tables = 1
     fake.post(StartBoth(1, 2, 7))
     pause = fake.state.pause
     assert (fake.state.lifecycle, pause.reason) == (Lifecycle.PAUSED, PauseReason.SMU_WRITE)
@@ -475,25 +475,13 @@ def test_the_fake_world_keeps_a_table_another_tool_wrote_through_a_pause_and_wri
     assert (fake.state.lifecycle, fake.shaper_now(), fake.shaper_outside) == (Lifecycle.ABORTED, SHAPER_ZERO, False)
 
 
-def refusing_the_next_shaper_write(fake: Fake) -> None:
-    apply = fake.apply
-
-    def refusing(state, effect):
-        if isinstance(effect, WriteShaper):
-            fake.faults.refuse_writes = 1
-            fake.apply = apply
-        return apply(state, effect)
-
-    fake.apply = refusing
-
-
 @pytest.mark.req("A2.both.left")
 def test_the_fake_world_sends_the_shaper_back_after_a_refused_continue_over_another_tool_s_table():
     fake = proving(completed_parent())
     paused(fake)
     fake.shaper_written, fake.shaper_outside = table(-3), True
     fake.post(Resume(2))
-    refusing_the_next_shaper_write(fake)
+    fake.faults.refuse_tables = 1
     fake.post(ContinueOnSetup(3))
     assert (fake.state.session_id, fake.state.pause.reason) == (3, PauseReason.SMU_WRITE)
     assert (fake.shaper_now(), fake.shaper_outside) == (SHAPER_ZERO, False)
