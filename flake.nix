@@ -304,9 +304,12 @@
               };
 
               walk-reaches-every-branch = b.default.overridePythonAttrs (_: {
+                # why: fit sizes the walk once, at its start, and beside the package's tests it finds too little memory
+                startsAfter = b.default;
+                # why: the walk takes more than fit's two hours on the slowest machine a hosted runner may be
                 checkPhase = ''
                   runHook preCheck
-                  python scripts/fit.py -- -m "not slow" tests/test_tuner_futures.py \
+                  python scripts/fit.py --timeout 10800 -- -m "not slow" tests/test_tuner_futures.py \
                     --cov --cov-config=tests/walk-coverage.toml --cov-report=term-missing
                   runHook postCheck
                 '';
