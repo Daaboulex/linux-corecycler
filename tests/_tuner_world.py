@@ -103,6 +103,11 @@ def held(state: SessionState | Stored) -> tuple[tuple[int, int], ...]:
     return tuple((r.core, r.value) for r in state.cores)
 
 
+def final_values(state: SessionState | Stored) -> dict[int, int]:
+    """What a finished session leaves on its cores: the values that passed, each milder by the safety margin."""
+    return {core: min(0, value + state.config.safety_margin) for core, value in held(state)}
+
+
 def at_baseline_between_slots(st: Stored | None, co: dict[int, int]) -> bool:
     flow = None if st is None else st.flow
     return (
@@ -145,6 +150,11 @@ def ground(setup: tuple[tuple[str, str], ...], unseen: frozenset[str]) -> tuple:
         parts = tuple(part for part in zip(words[::2], words[1::2], strict=False) if f"pbo {part[0]}" not in unseen)
         kept.append((name, parts if name == "pbo" else value))
     return tuple(kept)
+
+
+def whole_ground(s: SessionState) -> tuple:
+    """What an all-core proof stands on: the setup, and the Curve Shaper table the session wrote with its values."""
+    return ground(s.setup, UNSEEN), s.shaper
 
 
 @dataclass(frozen=True, slots=True)
@@ -1003,8 +1013,9 @@ class Fake:
                     raise Broken(
                         f"completed with core {r.core} at {r.value}, at or past its failed test at {max(failed)}"
                     )
-                if self.co.get(r.core) != r.value:
-                    raise Broken(f"completed but core {r.core} sits at {self.co.get(r.core)}, not {r.value}")
+                final = final_values(s)[r.core]
+                if self.co.get(r.core) != final:
+                    raise Broken(f"completed but core {r.core} sits at {self.co.get(r.core)}, not {final}")
 
     def check_theirs(self, ev, before: SessionState, result: Transition, world: World) -> None:
         """A record at a value the tuner did not write fails nothing, and neither does one at stock or at no known
@@ -1245,7 +1256,7 @@ class Fake:
             self.passes[found] = min(self.state.config.k(spec.klass), self.passes.get(found, 0) + 1)
         hot = spec.load is Load.HOT and spec.stage in (Stage.STEADY, Stage.TIGHTEN, Stage.ENDURANCE)
         if hot and not report.evidence:
-            self.hot = self.hot | {(ground(self.state.setup, UNSEEN), spec.vector)}
+            self.hot = self.hot | {(whole_ground(self.state), spec.vector)}
 
     def passed_at(self, spec) -> None:
         if spec.load not in ALLCORE_LOADS:
@@ -1258,7 +1269,7 @@ class Fake:
                 self.replayed_once.add(record)
 
     def ran_transient(self, spec, report: Report) -> None:
-        found = (ground(self.state.setup, UNSEEN), spec.vector)
+        found = (whole_ground(self.state), spec.vector)
         if report.group is Group.PASS and not report.evidence and not report.skipped:
             clean = self.transient_run.pop(found, 0.0) + report.seconds
             if clean >= self.state.config.transient_window_s:
@@ -1289,7 +1300,7 @@ class Fake:
                         f"completed with core {r.core} at {r.value}, behind no value passed {k} times in {klass}"
                     )
         finals = dict(held(s))
-        on = ground(s.setup, UNSEEN)
+        on = whole_ground(s)
         if not any(at == on and all(value <= finals[core] for core, value in vector) for at, vector in self.hot):
             raise Broken(f"completed with values {finals} behind no vector that passed a clean HOT test on its setup")
         if not any(at == on and all(value <= finals[core] for core, value in vector) for at, vector in self.windows):
@@ -1524,7 +1535,7 @@ def fresh(cores: int, edges: list[int], domains: int = 1, smt: bool = True, bios
     layout = Layout.make(cores, domains, smt)
     selected = cfg.pop("selected", tuple(range(cores)))
     method = cfg.pop("method", default_method(selected, dict(layout.domain_of)))
-    config = MachineConfig(Mode.CO, method, selected, **cfg)
+    config = MachineConfig(Mode.CO, method, selected, **{"safety_margin": 0, **cfg})
     return Fake(layout, dict(enumerate(edges)), {c: bios for c in range(cores)}, config=config)
 
 

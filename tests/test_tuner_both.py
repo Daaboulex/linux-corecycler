@@ -12,6 +12,7 @@ from corecycler.tuner import live, live_hw
 from corecycler.tuner.live import read_stored, stored_from_json, stored_to_json
 from corecycler.tuner.machine.session import BOTH_FROM_PARENT, BOTH_RESTART, QUARANTINE_STREAK, transition
 from corecycler.tuner.machine.types import (
+    ONE_CORE_STAGES,
     Abort,
     Close,
     Commit,
@@ -21,10 +22,12 @@ from corecycler.tuner.machine.types import (
     Group,
     Incident,
     Lifecycle,
+    Load,
     Mode,
     PauseReason,
     PauseRequest,
     Phase,
+    Report,
     RestartOnSetup,
     RevertAll,
     SessionState,
@@ -630,6 +633,53 @@ def test_a_completed_both_session_keeps_its_table_in_place_and_names_it():
     assert f"completed: final values {finals}; Curve Shaper {TABLE_WORDS}" in fake.log
 
 
+def ran_at_its_values(fake: Fake) -> list[tuple[Stage, str | None, bool]]:
+    """Every all-core test the session delivers until it rests, and whether its table and its values were on then."""
+    ran = []
+    while fake.progress():
+        if fake.worker is not None and fake.worker.spec.stage not in ONE_CORE_STAGES:
+            spec = fake.worker.spec
+            on = fake.shaper_now() == TABLE_WORDS and fake.co == dict(spec.vector) == values(fake)
+            ran.append((spec.stage, spec.load.value, on))
+    return ran
+
+
+@pytest.mark.req("A2.both.flow")
+def test_a_both_session_runs_the_hot_load_and_a_whole_transient_window_at_its_co_and_table_together():
+    fake = proving(a_split_that_holds())
+    ran = ran_at_its_values(fake)
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert ran[:2] == [(Stage.STEADY, "hot", True), (Stage.TRANSIENT, "burst", True)]
+    window = [load for stage, load, _ in ran if stage is Stage.TRANSIENT]
+    seconds = dict(fake.state.config.stage_seconds)
+    assert sum(seconds[load] for load in window) >= fake.state.config.transient_window_s
+    assert Stage.TIGHTEN not in {stage for stage, _, _ in ran}
+    assert all(on for _, _, on in ran)
+
+
+@pytest.mark.req("A2.both.flow")
+@pytest.mark.parametrize("load", ["hot", "transient"])
+def test_a_both_session_backs_a_core_off_that_fails_an_all_core_load_only_with_its_table(load):
+    fake = proving(a_split_that_holds())
+    before = values(fake)
+    setattr(fake, f"edges_{load}", {core: value + 1 for core, value in before.items()})
+    run_to_rest(fake, 4000)
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert values(fake) == {core: value + 1 for core, value in before.items()}
+    assert fake.shaper_now() == TABLE_WORDS
+
+
+@pytest.mark.req("A2.both.flow")
+def test_a_validation_of_a_co_session_runs_no_hot_and_no_transient_stage():
+    fake = completed_parent()
+    fake.post(ValidateProfile(1))
+    stages = set()
+    while fake.progress():
+        if fake.worker is not None:
+            stages.add(fake.worker.spec.stage)
+    assert (fake.state.lifecycle, stages) == (Lifecycle.COMPLETED, {Stage.LIVE1, Stage.MEMORY, Stage.SOAK})
+
+
 @pytest.mark.req("A2.both.result")
 def test_an_aborted_validation_of_a_completed_both_session_leaves_it_completed_with_its_table():
     fake = proving(completed_parent())
@@ -706,11 +756,59 @@ def test_a_failure_naming_one_core_moves_that_core_s_co_one_step_and_never_the_s
 
 
 @pytest.mark.req("A2.both.flow")
-def test_a_both_session_runs_validate_s_stages_live1_then_the_all_core_stages_past_tighten():
+def test_a_both_session_runs_every_stage_but_the_search_and_the_reclaim():
+    together = {Stage.LIVE1, Stage.STEADY, Stage.TRANSIENT, Stage.MEMORY, Stage.SOAK}
     fake = proving(completed_parent())
-    assert set(stages_started(fake)) == {Stage.LIVE1, Stage.MEMORY, Stage.SOAK}
+    assert set(stages_started(fake)) == together
     fake = proving(completed_parent(endurance=True, endurance_window_s=2.0))
-    assert set(stages_started(fake)) == {Stage.LIVE1, Stage.ENDURANCE, Stage.MEMORY, Stage.SOAK}
+    assert set(stages_started(fake)) == together | {Stage.ENDURANCE}
+
+
+def a_split_that_holds() -> Fake:
+    """A parent whose cores hold one count deeper alone than all together, so its CO and table pass as they are."""
+    fake = completed_parent()
+    fake.edges_hot = fake.edges_transient = fake.edges
+    fake.edges = {core: edge - 1 for core, edge in fake.edges.items()}
+    return fake
+
+
+def in_the_second_transient_load(fake: Fake) -> bool:
+    spec = None if fake.worker is None else fake.worker.spec
+    return spec is not None and spec.stage is Stage.TRANSIENT and fake.state.flow.allcore.t_idx == 1
+
+
+@pytest.mark.req("A2.both.flow", "ALLCORE.continue")
+def test_a_both_session_continued_onto_a_new_kernel_in_its_transient_window_starts_the_window_over():
+    fake = proving(a_split_that_holds())
+    until(fake, in_the_second_transient_load)
+    fake.reboot()
+    fake.setup = (*SETUP[:2], ("kernel", "K2"))
+    fake.post(Resume(2))
+    fake.post(ContinueOnSetup(3))
+    flow = fake.state.flow
+    assert (flow.stage, flow.allcore.t_idx, flow.allcore.t_clean, flow.allcore.tightened) == (
+        Stage.STEADY,
+        0,
+        0.0,
+        True,
+    )
+    assert flow.validating == tuple(values(fake).items())
+    seen = set(stages_started(fake))
+    assert (fake.state.lifecycle, Stage.TIGHTEN in seen) == (Lifecycle.COMPLETED, False)
+
+
+@pytest.mark.req("L30.e.stored", "A2.both.flow")
+@pytest.mark.parametrize("stage", [Stage.STEADY, Stage.TRANSIENT])
+def test_an_all_core_failure_at_a_both_session_s_values_stays_owed_in_the_stored_session(stage):
+    fake = proving(a_split_that_holds())
+    until(fake, lambda f: f.worker is not None and f.worker.spec.stage is stage)
+    fake.deliver(replace(fake.verdict_for(fake.worker.spec), group=Group.SILICON))
+    assert stage in fake.db.flow.unreplayed
+    stored = json.loads(json.dumps(stored_to_json(fake.db)))
+    assert stored_from_json(stored, continued=False).flow.unreplayed == fake.db.flow.unreplayed
+    stored["config"]["mode"] = "co"
+    with pytest.raises(ValueError, match=f"a validation replays only live1, memory, soak, not {stage}"):
+        stored_from_json(stored, continued=False)
 
 
 @pytest.mark.req("A2.both.session")
@@ -1452,3 +1550,23 @@ def test_a_crash_while_a_both_start_writes_the_curve_shaper_is_counted_unless_an
     again = rig(tmp_path, after, FakeRunner(after), db=db)
     again.resume(2)
     assert (again.state.incidents, again.state.resume_streak) == (counted, 0)
+
+
+@pytest.mark.req("BOTH.stock")
+def test_a_load_that_fails_with_every_co_at_0_and_the_table_on_names_the_table_beside_stock():
+    fake = fresh(2, [-1, -3], 2, max_offset=-5, k_1t=1, k_2t=1, wait_between_cores_s=0.0)
+    fake.edges_hot = fake.edges_transient = {0: 0, 1: -2}
+    fake.setup = SETUP
+    start(fake)
+    run_to_rest(fake, 4000)
+    fake.post(StartBoth(1, 2, 7))
+    judged = fake.verdict_for
+    fake.verdict_for = lambda spec: (
+        Report(Group.SILICON, spec.seconds) if spec.load is Load.IDLE and fake.max_point() else judged(spec)
+    )
+    run_to_rest(fake, 4000)
+    pause = fake.state.pause
+    assert (values(fake), pause.reason) == ({0: 0, 1: 0}, PauseReason.STOCK_UNSTABLE)
+    assert pause.detail == (
+        "the all-core load fails with every owned core at 0, with the Curve Shaper at " + table_words(fake.state.shaper)
+    )

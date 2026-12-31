@@ -143,6 +143,7 @@ class MachineConfig:
     method: Method
     selected: tuple[int, ...]
     max_offset: int = -50
+    safety_margin: int = 5
     coarse_step: int = 5
     fine_step: int = 1
     k_1t: int = 10
@@ -174,8 +175,13 @@ class MachineConfig:
     def k(self, klass: Klass) -> int:
         return self.k_1t if klass is Klass.T1 else self.k_2t
 
+    def kept(self, tested: int) -> int:
+        """What a finished session leaves on a core whose tests passed at `tested`: milder by the safety margin."""
+        return min(0, tested + self.safety_margin)
+
 
 KNOB_FLOOR: dict[str, float] = {
+    "safety_margin": 0,
     "coarse_step": 1,
     "fine_step": 1,
     "k_1t": 1,

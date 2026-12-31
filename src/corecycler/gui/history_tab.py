@@ -899,7 +899,7 @@ class HistoryTab(QWidget):
         for test in tests:
             if test["stage"] in ONE_CORE_STAGES:
                 per_core.setdefault(test["core"], []).append(test)
-        headers = ["Core", "Phase", "Value", "Failed at", "Tests", "Last result", "Peak MHz"]
+        headers = ["Core", "Phase", "Value", "Failed at", "Tests", "Last result", "Peak MHz", "Final value"]
         self._core_results_table.setColumnCount(len(headers))
         self._core_results_table.setHorizontalHeaderLabels(headers)
         self._core_results_table.setRowCount(len(saved.cores))
@@ -914,6 +914,7 @@ class HistoryTab(QWidget):
                 str(len(own)),
                 last,
                 f"{peaks[record.core]:.0f}" if record.core in peaks else "-",
+                str(cfg.kept(record.value)) if sess.status == "completed" else "-",
             )
             for column, text in enumerate(texts):
                 self._core_results_table.setItem(row, column, _item(text, Qt.AlignmentFlag.AlignCenter))
@@ -960,7 +961,7 @@ class HistoryTab(QWidget):
             self._detail_info.setText(unread)
             wear(self._detail_info, "color: $COLOR_FAIL; padding: 2px;")
             return
-        self.load_profile_requested.emit({record.core: record.value for record in saved.cores})
+        self.load_profile_requested.emit({record.core: saved.config.kept(record.value) for record in saved.cores})
         table = tuple(margins for _, margins in saved.shaper) or shaper_table(dict(saved.setup).get(SHAPER))
         if table:
             self.load_shaper_requested.emit(table)

@@ -93,6 +93,7 @@ from corecycler.tuner.wording import (
     READ_AT_LAST,
     co_moves,
     fact_moves,
+    final_line,
     held_line,
     not_left_line,
     power_moves,
@@ -345,6 +346,8 @@ def _database_paused(s: SessionState) -> bool:
 
 
 def _enter_pause(s: SessionState, reason: PauseReason, detail: str, cores: tuple[int, ...] = ()) -> Transition:
+    if reason is PauseReason.STOCK_UNSTABLE and s.shaper:
+        detail = f"{detail}, with the Curve Shaper at {table_words(s.shaper)}"
     s = _keep_pick(s)
     effects = _stop_effects(s, s.baseline, journal=True, shaper=_base(s.shaper))
     paused = _clear_in_test(
@@ -919,10 +922,10 @@ def _validate(s: SessionState, e: ValidateProfile, w: World) -> Transition:
 
 
 def _not_left(st: Stored, reads: tuple[tuple[int, int | None], ...]) -> tuple[tuple[int, int], ...]:
-    """The owned cores that read a value the completed session did not leave on them: neither its own value, its
+    """The owned cores that read a value the completed session did not leave on them: neither the one it kept, its
     baseline, the value the boot set as it recorded it, nor 0."""
     base, baseline = dict(st.base_co), dict(st.baseline)
-    left = {r.core: (r.value, baseline[r.core], base.get(r.core), 0) for r in st.cores}
+    left = {r.core: (st.config.kept(r.value), baseline[r.core], base.get(r.core), 0) for r in st.cores}
     return tuple((core, value) for core, value in reads if core in left and value not in left[core])
 
 
@@ -1535,13 +1538,14 @@ def _placed(
             why = "the CO journal cannot place its moment"
         else:
             why = None
-        if why is not None and rec.value != 0:
-            placed.append(replace(ev, charged=rec.value))
+        now = s.config.kept(rec.value) if s.flow.stage is Stage.FINALIZE else rec.value
+        if why is not None and now != 0:
+            placed.append(replace(ev, charged=now))
             substituted.append(placed[-1])
             notes.append(
                 Announce(
                     "record_unplaced",
-                    f"core {ev.core}'s machine check is charged to its current value {rec.value}: {why}",
+                    f"core {ev.core}'s machine check is charged to its current value {now}: {why}",
                 )
             )
         elif why is not None and not ev.charged:
@@ -1682,7 +1686,7 @@ def _abort(s: SessionState, w: World) -> Transition:
             zero = " and the Curve Shaper at 0" if s.shaper else ""
             kept = f"its values stay off the cores{zero}, since {', '.join(moved)}"
         else:
-            effects = _stop_effects(s, profile, journal=True, shaper=s.shaper, asked=True)
+            effects = _stop_effects(s, _kept(s), journal=True, shaper=s.shaper, asked=True)
             kept = ("its values and its Curve Shaper are" if s.shaper else "its values are") + " sent back"
         done = replace(s, lifecycle=Lifecycle.COMPLETED, flow=None, slot=None, pause=None, streaks=Streaks())
         effects += [_commit(done), Announce("completed", f"validation aborted; the session stays completed and {kept}")]
@@ -1881,6 +1885,9 @@ def _end_live1(s: SessionState, w: World) -> Transition:
         cursor = AllCore(floors=tuple((r.core, r.value) for r in s.cores))
     else:
         cursor = replace(cursor, t_idx=0, t_clean=0.0, pass_no=cursor.pass_no + 1)
+    if s.flow.validating is not None and s.config.mode is Mode.BOTH:
+        together = replace(s.flow, stage=Stage.STEADY, live1=None, allcore=replace(cursor, tightened=True))
+        return _allcore_next(replace(s, flow=together), w)
     if s.flow.validating is not None:
         return _next(replace(s, flow=_past_tighten(replace(s.flow, live1=None, allcore=cursor), s.config)), w, None)
     if fresh:
@@ -1897,6 +1904,9 @@ def _entry_margin(s: SessionState, cursor: AllCore) -> SessionState:
 
 def _reentered(s: SessionState, stages: frozenset[Stage]) -> SessionState:
     flow = s.flow
+    if flow.validating is not None and _standing(flow) in (Stage.STEADY, Stage.TRANSIENT):
+        again = replace(flow.allcore, t_idx=0, t_clean=0.0)
+        return replace(s, flow=replace(flow, stage=Stage.STEADY, bisect=None, allcore=again, one_off=None))
     if flow.validating is not None or _standing(flow) not in stages:
         return s
     cursor = replace(flow.allcore, t_idx=0, t_clean=0.0, rounds=0, tightened=False)
@@ -2263,13 +2273,12 @@ def _finalize(s: SessionState, w: World) -> Transition:
     if not flow.applied:
         token = s.next_token
         applied = replace(s, flow=replace(flow, applied=True), slot=Waiting(token, 0.0), next_token=token + 1)
-        effects: list = [WriteCO(r.core, r.value) for r in s.cores if w.gap_grew or w.resident_of(r.core) != r.value]
+        effects: list = [WriteCO(core, value) for core, value in _kept(s) if w.gap_grew or w.resident_of(core) != value]
         effects += [Schedule(token, 0.0)]
         return Transition(applied, tuple(effects))
     done = replace(s, lifecycle=Lifecycle.COMPLETED, flow=None, slot=None, incidents=())
-    values = ", ".join(f"{r.core}: {r.value}" for r in s.cores)
     table = f"; Curve Shaper {table_words(s.shaper)}" if s.shaper else ""
-    return Transition(done, (_commit(done), Announce("completed", f"final values {values}{table}")))
+    return Transition(done, (_commit(done), Announce("completed", f"{final_line(_kept(s), _held(s))}{table}")))
 
 
 SURVIVING = frozenset({Group.PASS, Group.SILICON, Group.THERMAL})
@@ -2569,6 +2578,10 @@ def _q6(s: SessionState, group: tuple[int, ...]) -> tuple[SessionState, str | No
 
 def _held(s: SessionState) -> tuple[tuple[int, int], ...]:
     return tuple((r.core, r.value) for r in s.cores)
+
+
+def _kept(s: SessionState) -> tuple[tuple[int, int], ...]:
+    return tuple((r.core, s.config.kept(r.value)) for r in s.cores)
 
 
 def _found(s: SessionState, core: int) -> SessionState:

@@ -52,6 +52,12 @@ def value_span(values: Iterable[int]) -> str:
     return str(high) if high == low else f"{high} to {low}"
 
 
+def final_line(kept: tuple[tuple[int, int], ...], tested: tuple[tuple[int, int], ...]) -> str:
+    """What a finished session leaves on its cores, and the values that passed where the safety margin moved them."""
+    final, passed = (", ".join(f"{core}: {value}" for core, value in each) for each in (kept, tested))
+    return f"final values {final}" + ("" if kept == tested else f"; passed at {passed}")
+
+
 def tuned_cores(tuned: int, selected: int) -> str:
     if tuned < selected:
         return f"{tuned} of the {selected} tuned cores"

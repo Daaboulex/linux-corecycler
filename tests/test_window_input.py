@@ -115,8 +115,8 @@ STOPS = {
     "Auto-Tuner": {
         "paused": ["Advanced settings", "Start", "Abort", "Resume", *LOG],
         None: [
-            *(*CORE_BOXES, "Core order Settings", "Deepest offset to try", "Temperature limit", "Memory test"),
-            *("Idle watch", "Endurance", "Advanced settings", "Start", *LOG),
+            *(*CORE_BOXES, "Core order Settings", "Deepest offset to try", "Safety margin", "Temperature limit"),
+            *("Memory test", "Idle watch", "Endurance", "Advanced settings", "Start", *LOG),
         ],
     },
     "History": {

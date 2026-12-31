@@ -73,6 +73,7 @@ from tests._tuner_world import (
     Report,
     Resume,
     Stored,
+    final_values,
     fresh,
     run_to_rest,
     start,
@@ -1184,7 +1185,7 @@ def settled(fake: Fake) -> bool:
         if fake.boot != fake.stored_boot or fake.marker == (fake.boot, fake.db.session_id):
             return fake.co == fake.bios
         table = not fake.db.shaper or fake.shaper_outside or fake.shaper_now() == table_words(fake.db.shaper)
-        held = table and all(fake.co.get(r.core) == r.value for r in fake.db.cores)
+        held = table and all(fake.co.get(core) == value for core, value in final_values(fake.db).items())
         return held or (fake.moved_from(fake.db) and fake.co == fake.bios)
     return fake.db.status == "quarantined" or all(
         core in left or value == fake.bios[core] for core, value in fake.co.items()
@@ -1207,7 +1208,7 @@ def tiny(
         transient_window_s=1.0,
         soak_seconds=1.0,
         memory_seconds=1.0,
-        **cfg,
+        **{"safety_margin": 1, **cfg},
     )
     fake.completed = completed
     fake.setup = (("bios", bios), ("curve_shaper", SHAPER_ZERO), ("kernel", "K1"), ("pbo", PBO_AT))
@@ -2248,6 +2249,7 @@ def worlds(draw):
         k_1t=draw(st.integers(1, 4)),
         method=method,
         wait_between_cores_s=draw(st.sampled_from([0.0, 15.0])),
+        safety_margin=draw(st.integers(0, 5)),
     )
     if order_problem(method, fake.config.selected, dict(fake.layout.domain_of)) is not None:
         fake = fresh(cores, edges, domains, smt, max_offset=max_offset, k_1t=2)

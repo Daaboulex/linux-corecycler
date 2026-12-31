@@ -37,7 +37,7 @@ from corecycler.gui.widgets import spoken
 from corecycler.history.db import HistoryDB
 from corecycler.monitor.frequency import PowerState
 from corecycler.smu.writer_lock import co_writer
-from corecycler.tuner.live import config_from_json, read_stored, split_of
+from corecycler.tuner.live import Identity, Store, config_from_json, read_stored, split_of
 from corecycler.tuner.machine.session import config_problem
 from corecycler.tuner.machine.types import MachineConfig, Mode
 from corecycler.tuner.orders import Method
@@ -315,6 +315,28 @@ def test_a_paused_session_shows_its_cores_and_offers_resume(db, home, tmp_path):
     assert not t._buttons["Continue"].isEnabled()
     assert t.waiting_session().session_id == saved.session_id
     assert "paused by the owner" in t._events.toPlainText()
+
+
+@pytest.mark.req("MARGIN.shown")
+@pytest.mark.parametrize(
+    ("status", "final", "on_the_core"), [("completed", ["-1", "0"], (-1, 0)), ("paused", ["", ""], (-3, -1))]
+)
+def test_the_tuned_cores_show_the_final_value_beside_the_tested_one_once_the_session_is_completed(
+    db, home, tmp_path, status, final, on_the_core
+):
+    t = tab(db)
+    infos = []
+    t.tuner_core_info.connect(lambda core, value, phase: infos.append((core, value)))
+    saved = save_machine_session(db, tmp_path, status)
+    infos.clear()
+    proven = tuple(replace(record, value=value) for record, value in zip(saved.cores, (-3, -1), strict=True))
+    saved = replace(saved, cores=proven, config=replace(saved.config, safety_margin=2))
+    Store(db, tmp_path / "state", Identity("bios-1", "cpu-1", None)).save(saved, this_boot())
+    t.refresh()
+    assert t._cores.horizontalHeaderItem(4).text() == "Final value"
+    assert [t._cores.item(row, 1).text() for row in (0, 1)] == ["-3", "-1"]
+    assert [t._cores.item(row, 4).text() for row in (0, 1)] == final
+    assert infos == list(enumerate(on_the_core))
 
 
 @pytest.mark.req("RUN.live")
@@ -855,6 +877,7 @@ SHOWN_FACTS = (
     (r"The session has ended and .+", "systemctl is-enabled and is-active, read when the session ended"),
     (r"Session \d+ settings|Settings", "the held session's record, else the form"),
     (r"Core|Tuner value|Phase|Failed at", "the session record's core, value, phase and fail bound"),
+    (r"Final value", "what a completed session left on the core: its value, milder by the session's safety margin"),
 )
 
 

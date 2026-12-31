@@ -1324,7 +1324,7 @@ def test_a_child_continued_from_memory_or_a_validation_keeps_its_stage(validatin
     parent = fake.state
     if validating:
         profile = tuple((r.core, r.value) for r in parent.cores)
-        parent = replace(parent, flow=replace(parent.flow, validating=profile))
+        parent = replace(parent, flow=replace(parent.flow, stage=Stage.ENDURANCE, validating=profile))
     result = transition(parent, ContinueOnSetup(2), fake.world())
     assert (result.state.flow.stage, result.state.cores) == (parent.flow.stage, parent.cores)
     said = [effect.text for effect in result.effects if type(effect).__name__ == "Announce"]
@@ -1842,13 +1842,14 @@ def completed_at(value: int, boot_set: int, baseline: int = 0):
     done = completed_with_a_held_core()
     cores = tuple(replace(r, value=value) for r in done.cores)
     rests_at = tuple((core, baseline) for core, _ in done.baseline)
-    return replace(done, cores=cores, baseline=rests_at, base_co=((0, boot_set), (1, boot_set), (2, -5)))
+    config = replace(done.config, safety_margin=1)
+    return replace(done, config=config, cores=cores, baseline=rests_at, base_co=((0, boot_set), (1, boot_set), (2, -5)))
 
 
 @pytest.mark.req("KC.7")
 def test_validate_asks_before_it_writes_over_a_co_its_session_did_not_leave_and_starts_once_acknowledged():
-    world = replace(HELD, bios_co=((0, -7), (1, -3), (2, -5)), stored=completed_at(-4, -2, baseline=-1))
-    question = "CO this session did not leave on core 0 (-7), core 1 (-3); Validate replaces it with its own values."
+    world = replace(HELD, bios_co=((0, -7), (1, -4), (2, -5)), stored=completed_at(-4, -2, baseline=-1))
+    question = "CO this session did not leave on core 0 (-7), core 1 (-4); Validate replaces it with its own values."
     assert refusal(SessionState(), ValidateProfile(1), world) == ASK_ON
     assert transition(SessionState(), ValidateProfile(1), world).asks == (question,)
     told = transition(SessionState(), ValidateProfile(1, acknowledged=True), world)
@@ -1868,7 +1869,9 @@ def test_validate_asks_before_a_pause_for_a_changed_setup_sends_a_co_its_session
 
 
 @pytest.mark.req("KC.7")
-@pytest.mark.parametrize("reads", [-4, 0, -2, -1], ids=["its own value", "0", "the value the boot set", "its baseline"])
+@pytest.mark.parametrize(
+    "reads", [-3, 0, -2, -1], ids=["its final value", "0", "the value the boot set", "its baseline"]
+)
 def test_validate_asks_nothing_over_a_value_its_session_left_on_a_core(reads):
     world = replace(HELD, bios_co=((0, reads), (1, 0), (2, -5)), stored=completed_at(-4, -2, baseline=-1))
     result = transition(SessionState(), ValidateProfile(1), world)

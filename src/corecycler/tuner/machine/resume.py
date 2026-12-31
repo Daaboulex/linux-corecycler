@@ -46,7 +46,7 @@ def resident(s: SessionState, core: int) -> int:
         cursor = flow.allcore
         trial = flow.stage is Stage.TIGHTEN and cursor is not None and core in round_members(s.cores, s.config, cursor)
         return rec.value - s.config.fine_step if trial else rec.value
-    return rec.value if flow.applied else s.baseline_of(core)
+    return s.config.kept(rec.value) if flow.applied else s.baseline_of(core)
 
 
 def at_death(s: SessionState, e: CrashEvidenceRead, core: int) -> int:

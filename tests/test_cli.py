@@ -327,6 +327,25 @@ class TestMargins:
             "  tests without a coverage record: 1",
         ]
 
+    @pytest.mark.req("MARGIN.said")
+    @pytest.mark.parametrize(("margin", "final"), [(4, ", final value -25"), (0, "")])
+    def test_names_the_final_value_beside_the_one_that_passed_once_the_session_is_completed(
+        self, db, tmp_path, capsys, margin, final
+    ):
+        from corecycler.tuner.live import Identity, Store
+
+        saved = save_machine_session(db, tmp_path, "completed")
+        convicted = replace(saved.cores[0], value=-29, fb=-32, crash_count=1)
+        config = replace(saved.config, max_offset=-40, safety_margin=margin)
+        setup = (("curve_shaper", ZERO_SHAPER),)
+        done = replace(saved, config=config, setup=setup, cores=(convicted, *saved.cores[1:]), flow=None)
+        Store(db, tmp_path / "state", Identity("bios-1", "cpu-1", None)).save(done, this_boot())
+        ran(db, saved.session_id, -33, "silicon", [[4800, 50, 3.0]], core=convicted.core)
+        assert cli.cmd_margins([str(saved.session_id)], db) == cli.EXIT_COMPLETED
+        assert capsys.readouterr().out.splitlines()[1] == (
+            f"  the session holds -29{final}, failure bound -32, crashes attributed 1"
+        )
+
     @pytest.mark.req("A2.margins")
     @pytest.mark.parametrize(
         ("shaper", "said"),

@@ -90,6 +90,12 @@ KNOB_TEXT: dict[str, dict[str, tuple[str, str, str]]] = {
             "The most negative Curve Optimizer value the search may reach. Each core settles at its own"
             " stable value on the way.",
         ),
+        "safety_margin": (
+            "Safety margin",
+            "counts",
+            "When a session completes, each core is set this many counts milder than the value that passed, since a"
+            " value can pass every test and still fail now and then. 0 sets the values that passed.",
+        ),
         "thermal_limit_c": (
             "Temperature limit",
             DEGREES,
@@ -580,7 +586,7 @@ class TunerTab(QWidget):
             wear(self._buttons[name], button_qss("BTN_GREEN", f'[{NEXT_STEP}="true"]'))
         wear(self._buttons["Abort"], button_qss("BTN_RED"))
         column.addLayout(buttons)
-        self._cores = data_table("Tuned cores", ["Core", "Tuner value", "Phase", "Failed at"])
+        self._cores = data_table("Tuned cores", ["Core", "Tuner value", "Phase", "Failed at", "Final value"])
         self._cores.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self._cores.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._cores.verticalHeader().hide()
@@ -714,17 +720,20 @@ class TunerTab(QWidget):
             del self._shown[core]
             self.tuner_core_gone.emit(core)
         testing = self._loaded_cores(view.test) if records and view.test is not None and self._running else ()
+        completed = view is not None and view.status == "completed"
         again, self._tell_again = self._tell_again, False
         for row, record in enumerate(records):
             fail = "" if record.fb is None else str(record.fb)
-            texts = (str(record.core), str(record.value), tuner_phase_label(record.phase), fail)
+            stands = view.stored.config.kept(record.value) if completed else record.value
+            final = str(stands) if completed else ""
+            texts = (str(record.core), str(record.value), tuner_phase_label(record.phase), fail, final)
             for column, text in enumerate(texts):
                 self._cores.setItem(row, column, QTableWidgetItem(text))
             state = "testing" if record.core in testing else GRID_STATE[record.phase]
-            shown = (state, record.value, record.phase.value)
+            shown = (state, stands, record.phase.value)
             if again or self._shown.get(record.core) != shown:
                 self._shown[record.core] = shown
-                self.tuner_core_info.emit(record.core, record.value, record.phase.value)
+                self.tuner_core_info.emit(record.core, stands, record.phase.value)
                 self.tuner_core_testing.emit(record.core, state)
 
     def _show_events(self, view: SessionView | None) -> None:

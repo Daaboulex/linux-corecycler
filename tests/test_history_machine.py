@@ -247,14 +247,35 @@ def test_the_detail_shows_the_setup_the_session_recorded_its_curve_shaper_includ
     assert f"-- Setup --\n  BIOS: A\n  Curve Shaper: {shaper}\n  future_key: kept\n" in text
 
 
-def test_a_completed_session_loads_its_values_into_the_curve_tuner(db, tmp_path):
-    saved = save_machine_session(db, tmp_path, "completed")
+def with_values(db, tmp_path, status: str):
+    saved = save_machine_session(db, tmp_path, status)
+    proven = tuple(replace(record, value=value) for record, value in zip(saved.cores, (-3, -1), strict=True))
+    saved = replace(saved, cores=proven, config=replace(saved.config, safety_margin=2))
+    Store(db, tmp_path / "state", Identity("bios-1", "cpu-1", None)).save(saved, this_boot())
+    return saved
+
+
+@pytest.mark.req("MARGIN.shown")
+@pytest.mark.parametrize(("status", "final"), [("completed", ["-1", "0"]), ("paused", ["-", "-"])])
+def test_the_detail_shows_the_final_value_beside_the_tested_one_once_the_session_is_completed(
+    db, tmp_path, status, final
+):
+    with_values(db, tmp_path, status)
+    table = tuner_view(db)._core_results_table
+    assert [table.horizontalHeaderItem(column).text() for column in (2, 7)] == ["Value", "Final value"]
+    assert [table.item(row, 2).text() for row in (0, 1)] == ["-3", "-1"]
+    assert [table.item(row, 7).text() for row in (0, 1)] == final
+
+
+@pytest.mark.req("MARGIN.shown")
+def test_a_completed_session_loads_its_final_values_into_the_curve_tuner(db, tmp_path):
+    with_values(db, tmp_path, "completed")
     tab = tuner_view(db)
     assert tab._load_co_btn.isEnabled()
     loaded = []
     tab.load_profile_requested.connect(loaded.append)
     tab._on_load_co_profile()
-    assert loaded == [{record.core: record.value for record in saved.cores}]
+    assert loaded == [{0: -1, 1: 0}]
 
 
 @pytest.mark.req("S1.load.shaper")

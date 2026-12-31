@@ -12,7 +12,10 @@ Optimizer tuner for Linux, packaged as a NixOS module with an overlay.
 ### Added (Both mode, a comparison of memory profiles, what is known per CPU)
 
 - Both mode in the Auto-Tuner splits a completed session into a CO per core and one
-  Curve Shaper value at Max, and proves both together.
+  Curve Shaper value at Max, and proves both together, also under the hot all-core load and
+  the changing loads.
+- A safety margin in the Auto-Tuner: a completed session sets each core 5 counts milder than
+  the value that passed. The setting takes any number of counts, 0 included.
 - `corecycler compare` puts the records of two memory profiles side by side.
 - `corecycler tune --simulate` walks a session through and writes nothing.
 - `corecycler resume SESSION_ID --take-back` writes the session's values again after

@@ -637,7 +637,14 @@ def _unreplayed_from_json(raw: dict, cfg: MachineConfig) -> tuple[Stage, ...]:
     owed = tuple(Stage.LIVE1 if stage is Stage.FINALIZE else stage for stage in stages)
     if owed and raw["validating"] is None:
         raise ValueError(f"the stored flow's unreplayed is {stored!r}, but the flow validates no values")
-    switches = ((Stage.ENDURANCE, cfg.endurance), (Stage.MEMORY, cfg.memory), (Stage.SOAK, cfg.soak))
+    both = cfg.mode is Mode.BOTH
+    switches = (
+        (Stage.STEADY, both),
+        (Stage.TRANSIENT, both),
+        (Stage.ENDURANCE, cfg.endurance),
+        (Stage.MEMORY, cfg.memory),
+        (Stage.SOAK, cfg.soak),
+    )
     replayed = (Stage.LIVE1, *(stage for stage, on in switches if on))
     unrun = next((stage for stage in owed if stage not in replayed), None)
     if unrun is not None:
@@ -787,7 +794,8 @@ def stored_to_json(st: Stored) -> dict:
 
 def stored_from_json(raw: dict, *, continued: bool) -> Stored:
     baseline = _pairs(raw["baseline"])
-    config = config_from_json(raw["config"])
+    # why: a session stored before the setting left the values that passed on the cores
+    config = config_from_json({"safety_margin": 0, **raw["config"]})
     failed, cleared, clearable, passes = _remembered_from_json(raw, baseline)
     strikes, software = _suspicion_from_json(raw, tuple(core for core, _ in baseline))
     cores = tuple(CoreRecord(**{**core, "phase": Phase(core["phase"])}) for core in raw["cores"])

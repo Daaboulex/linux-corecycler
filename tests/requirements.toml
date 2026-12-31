@@ -3308,7 +3308,7 @@ proof = "built"
 
 [[requirement]]
 id = "L24.d.reproof.allcore"
-statement = "A continue after PPT, TDC, EDC or the memory clocks moved runs the all-core stages again: a session in or past them, a Bisect of one and a LIVE1 pass that goes back to MEMORY or FINALIZE included, re-enters STEADY with the margin over its floors, MEMORY following in its turn; one before them goes on as it is; a validation goes on as a tuning pass, since a validation runs no STEADY, TRANSIENT or TIGHTEN"
+statement = "A continue after PPT, TDC, EDC or the memory clocks moved runs the all-core stages again: a session in or past them, a Bisect of one and a LIVE1 pass that goes back to MEMORY or FINALIZE included, re-enters STEADY with the margin over its floors, MEMORY following in its turn; one before them goes on as it is; a validation goes on as a tuning pass, since a validation of a CO session runs no STEADY, TRANSIENT or TIGHTEN and one of a Both session no TIGHTEN"
 proof = "built"
 
 [[requirement]]
@@ -3579,7 +3579,7 @@ proof = "built"
 
 [[requirement]]
 id = "L30.e.stored"
-statement = "The stored flow keeps the stages that still owe a passing replay; a flow stored before the record existed reads as owing none, its Bisect or solo test still holding an Abort aborted, and a stored value that is not a list, a JSON object included, or a list naming anything but stages refuses the session naming unreplayed. A stored finalize, which an earlier build wrote for a validation that died in FINALIZE, reads as LIVE1; a stage outside LIVE1 and the stages the session's configuration runs (ENDURANCE, MEMORY, SOAK where switched on), or any record on a flow that validates nothing, refuses the session naming unreplayed (D95 and D101, fail closed; PLAN Next 76)"
+statement = "The stored flow keeps the stages that still owe a passing replay; a flow stored before the record existed reads as owing none, its Bisect or solo test still holding an Abort aborted, and a stored value that is not a list, a JSON object included, or a list naming anything but stages refuses the session naming unreplayed. A stored finalize, which an earlier build wrote for a validation that died in FINALIZE, reads as LIVE1; a stage outside LIVE1 and the stages the session's validation runs (STEADY and TRANSIENT in Both, ENDURANCE, MEMORY, SOAK where switched on), or any record on a flow that validates nothing, refuses the session naming unreplayed (D95 and D101, fail closed; PLAN Next 76)"
 proof = "built"
 
 [[requirement]]
@@ -6227,7 +6227,7 @@ proof = "built"
 
 [[requirement]]
 id = "A2.both.flow"
-statement = "A Both session runs Validate's flow, LIVE1 with the Shaper applied, then the all-core stages past TIGHTEN, MEMORY, SOAK and FINALIZE, and a failure naming one core moves that core's CO one step (scratch/design/both-mode.md, rule 5)."
+statement = "A Both session proves its CO and its Shaper together: LIVE1 with the Shaper applied, then STEADY and a whole TRANSIENT window at those values, no TIGHTEN, then ENDURANCE if on, MEMORY, SOAK and FINALIZE, a validation of it the same; a kernel that moved in STEADY or TRANSIENT starts them over; and a failure naming one core moves that core's CO one step (scratch/design/both-mode.md, rule 5)."
 proof = "built"
 
 [[requirement]]
@@ -6483,4 +6483,44 @@ proof = "built"
 [[requirement]]
 id = "TEST.core"
 statement = "The test suite runs with a core size limit of 0 that every process it starts inherits, so a test that crashes a child on purpose leaves no core dump in the system's store."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.kept"
+statement = "A completed session leaves on each core the value that passed plus the safety margin in counts, never above 0; the margin is 5 unless it is set, 0 leaves the values that passed, and one below 0 is refused. The session's own values, fail bounds and remembered vectors stay the tested ones, and a resume after a death at the final values writes them again."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.once"
+statement = "The margin is taken off once, where a value leaves the session: Validate tests the values that passed, asks nothing over the final ones and asks over any other, and an aborted validation sends the final ones back; a failed validation moves the final value with the tested one; a continue, a Both session and the starts of the next session take the tested values. No number of validations adds the margin up. A validation that ended in quarantine and is re-engaged goes on from the newest value the session left on a core, the final one included, so it can end milder than without a margin, never deeper."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.stored"
+statement = "A session stored before the safety margin existed loads with a margin of 0, since it left its tested values on the cores, and so does a session that Both mode, Continue or Restart makes from it; a configuration file that names none gets the usual one."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.record"
+statement = "Once every stage has passed, a machine check no moment places is charged to the final value of its core, not to the tested one, also at a resume after the driver died there; before that it is charged to the value the session tests."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.said"
+statement = "The completion event, the driver's last line and corecycler margins name the final value and the value that passed, and one value where they are the same or the session is not completed."
+proof = "built"
+
+[[requirement]]
+id = "MARGIN.shown"
+statement = "The Auto-Tuner's cores and the History detail show the final value beside the tested one once the session is completed; the core map shows the final value; loading a completed session into the Curve-Tuner tab loads its final values."
+proof = "built"
+
+[[requirement]]
+id = "OUTCOME.chance"
+statement = "On simulated cores with known limits whose failures come by chance, more often with each count deeper, every session with the usual settings completes, and over a dozen CPUs of 4 cores the middle one's final values hold at least 8 times as long as the values that passed and longer than the tuning took, limited by one core at a time or by all at once; the values that passed hold longer than those of the plain method given the same hours."
+proof = "built"
+
+[[requirement]]
+id = "BOTH.stock"
+statement = "A pause as stock_unstable of a session that carries a Curve Shaper table names the table that was on beside the cores at 0."
 proof = "built"

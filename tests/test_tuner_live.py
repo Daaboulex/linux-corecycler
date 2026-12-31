@@ -102,6 +102,7 @@ def config(**changes) -> MachineConfig:
         Method.ALTERNATE,
         (0, 1, 8),
         max_offset=-8,
+        safety_margin=0,
         k_1t=2,
         k_2t=1,
         wait_between_cores_s=0.0,
@@ -12625,3 +12626,57 @@ def test_only_a_check_at_stock_waits_for_the_part_of_the_log_still_to_be_read():
     later = read_at_resume(s, world, same_boot=True, reported=held, log_due=True).state
     assert (now.core(0).fb, later.core(0).fb) == (s.core(0).value, s.core(0).value)
     assert (len(now.incidents), len(later.incidents)) == (len(s.incidents) + 1, len(s.incidents))
+
+
+FINAL_BY_TWO = {core: min(0, edge + 2) for core, edge in EDGES.items()}
+
+
+@pytest.mark.req("MARGIN.kept", "MARGIN.once")
+@pytest.mark.parametrize("rebooted", [False, True], ids=["in the same boot", "after a reboot"])
+def test_a_rig_leaves_the_final_values_and_validates_the_ones_that_passed_without_a_question(tmp_path, rebooted):
+    r = rig(tmp_path)
+    r.start(config(safety_margin=2), 1, 7, True)
+    final = r.run_until_rest(0.01)
+    assert (final.lifecycle, {c.core: c.value for c in final.cores}) == (Lifecycle.COMPLETED, EDGES)
+    assert r.hardware.co == FINAL_BY_TWO
+    journal = rows(r, "SELECT core_id, value FROM tuner_co_journal ORDER BY id")
+    assert {row["core_id"]: row["value"] for row in journal} == FINAL_BY_TWO
+    if rebooted:
+        r.hardware.boot, r.hardware.clean, r.hardware.co = "boot-b", True, dict.fromkeys(EDGES, 0)
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    again.validate(1)
+    assert again.refused is None
+    stepped_until(again, lambda: again.worker is not None)
+    assert r.hardware.co == EDGES
+    if rebooted:
+        again.post(live.Abort())
+    assert again.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    assert r.hardware.co == FINAL_BY_TWO
+
+
+@pytest.mark.req("MARGIN.record")
+@pytest.mark.parametrize("case", ["a final write nobody confirmed", "a core that cannot be read"])
+def test_a_machine_check_after_a_death_at_the_final_values_is_charged_to_the_final_value(tmp_path, monkeypatch, case):
+    r = rig(tmp_path)
+    r.start(config(safety_margin=2), 1, 7, True)
+    if case == "a final write nobody confirmed":
+        confirm = r.store.journal_confirm
+
+        def killed(row):
+            if r.state.flow.stage is Stage.FINALIZE and r.hardware.co[0] == FINAL_BY_TWO[0]:
+                raise Killed
+            confirm(row)
+
+        monkeypatch.setattr(r.store, "journal_confirm", killed)
+        with pytest.raises(Killed):
+            r.run_until_rest(0.01)
+    else:
+        stepped_until(r, lambda: r.state.flow.applied)
+    assert r.hardware.co[0] == FINAL_BY_TWO[0]
+    now = time.monotonic_ns() / 1e9
+    r.hardware.records = kernel.JournalHarvest((kernel.CoreMachineCheck(0, 5, True, "core 0 bank 5", now),), (), None)
+    if case == "a core that cannot be read":
+        r.hardware.co[0] = None
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    again.resume(1)
+    assert (again.state.core(0).fb, again.state.core(0).value) == (FINAL_BY_TWO[0], FINAL_BY_TWO[0] + 1)

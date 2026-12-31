@@ -179,10 +179,15 @@ interrupted session that cannot be read stops as aborted unread by its status al
 stays in History as stored: every core its CO journal shows it wrote in this boot goes
 back to stock, and when the journal cannot be read or another session wrote after it, no
 CO is written, so reboot or check the CO before tuning again. **Resume**
-goes on with the newest session, **Validate** proves a completed session's values again, asking first where a core holds a
-CO the session did not leave on it,
+goes on with the newest session, **Validate** proves the values that passed in a completed session again, asking first
+where a core holds a CO the session did not leave on it,
 and **Continue** and **Restart** answer a setup change (below). The tab follows the newest session through the history database,
 so a driver started from a terminal shows there too and its controls work on it.
+
+A completed session sets each core milder than the value that passed, by the **Safety
+margin**, 5 counts unless it is set, and never above 0
+([decision-safety-margin.md](decision-safety-margin.md)). The tab, History and the
+session's log show both: the tested value and the final value.
 
 The same actions run headless: `corecycler tune` (with `--config FILE` or `--cores`;
 with `--simulate` it walks the new session through and writes no CO, see
@@ -198,8 +203,9 @@ at 50 C, set by the core whose single-core limit lies closest to its CO. It writ
 nothing: Both mode proves the values before they are used. `corecycler tune --both
 SESSION_ID` starts Both mode on that split, as Both mode in the app does after showing
 it: a new session takes the parent's configuration, writes the split's CO and Curve
-Shaper and proves them as Validate proves a profile, where a failure moves the failing
-core's CO one step and never the Shaper. A pause, an abort, a close or a database
+Shaper and proves them together: one core at a time, then under the hot all-core load and a
+whole window of changing loads, then with the stages Validate runs. A failure moves the
+failing core's CO one step and never the Shaper. A pause, an abort, a close or a database
 failure sends the Shaper back to 0 with the cores, a completed session leaves its table
 in place until the next reboot, and nothing it proves is applied at boot. A table
 another program wrote is left as found at a pause, a close and a database failure, and
@@ -210,8 +216,8 @@ another, so it leaves the Curve Shaper where it is until the next reboot.
 ### Settings
 
 The tab shows the cores, the core order (alternate across CCDs, one after another or
-random), the deepest offset to try, the temperature limit and the memory test, idle watch
-and endurance stages; **Advanced settings** shows every other setting in four groups
+random), the deepest offset to try, the safety margin, the temperature limit and the
+memory test, idle watch and endurance stages; **Advanced settings** shows every other setting in four groups
 (the search, the all-core stages, temperature, and what happens when a test goes wrong).
 Every setting has its unit to the right of its box and a line saying what it does; a
 duration also reads in minutes or hours. Start refuses a setting outside its range and

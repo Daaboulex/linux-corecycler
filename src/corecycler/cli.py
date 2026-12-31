@@ -516,14 +516,17 @@ def cmd_margins(rest: list[str], db: HistoryDB | None = None) -> int:
             print(f"corecycler margins: session {session_id} could not be read: {exc}", file=sys.stderr)
             return EXIT_REFUSED
     results = {record.core: record for record in stored.cores}
-    print("\n".join(margin_lines(found, results)) if found else f"no single-core tests in session {session_id}")
+    kept = stored.config.kept if stored.status == "completed" else None
+    print("\n".join(margin_lines(found, results, kept)) if found else f"no single-core tests in session {session_id}")
     return EXIT_COMPLETED
 
 
 MARGIN_SHOWN_S = 1.0
 
 
-def margin_lines(found: dict[int, dict], results: dict[int, CoreRecord]) -> list[str]:
+def margin_lines(
+    found: dict[int, dict], results: dict[int, CoreRecord], kept: Callable[[int], int] | None = None
+) -> list[str]:
     from corecycler.tuner.live import MHZ_BIN
 
     lines = []
@@ -532,8 +535,10 @@ def margin_lines(found: dict[int, dict], results: dict[int, CoreRecord]) -> list
         result = results.get(core)
         if result is not None:
             bound = "none" if result.fb is None else result.fb
+            final = "" if kept is None or kept(result.value) == result.value else f", final value {kept(result.value)}"
             lines.append(
-                f"  the session holds {result.value}, failure bound {bound}, crashes attributed {result.crash_count}"
+                f"  the session holds {result.value}{final}, failure bound {bound},"
+                f" crashes attributed {result.crash_count}"
             )
         shown = {mhz: cell for mhz, cell in record["bins"].items() if cell["seconds"] >= MARGIN_SHOWN_S}
         for mhz, cell in shown.items():

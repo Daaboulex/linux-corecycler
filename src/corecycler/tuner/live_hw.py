@@ -84,7 +84,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Collection, Iterator
 
-    from corecycler.tuner.machine.types import Bands, TestSpec
+    from corecycler.tuner.machine.types import Bands, CoreRecord, TestSpec
 
 CPU = Path("/sys/devices/system/cpu")
 HWMON = Path("/sys/class/hwmon")
@@ -1160,10 +1160,17 @@ def _run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> 
     reason = f" ({final.pause.reason.value}: {final.pause.detail})" if final.pause is not None else ""
     say(f"rest: {final.lifecycle.value}{reason}")
     table = f"; Curve Shaper {table_words(final.shaper)}" if final.shaper else ""
-    say("values: " + ", ".join(f"{r.core}={r.value} ({r.phase.value}, fb {r.fb})" for r in final.cores) + table)
+    completed = final.lifecycle is Lifecycle.COMPLETED
+    say("values: " + ", ".join(rest_text(r, final.config, completed) for r in final.cores) + table)
     if final.lifecycle is Lifecycle.COMPLETED and rig.abort_taken:
         return EXIT_VALIDATION_ABORTED
     return EXIT_OF[final.lifecycle]
+
+
+def rest_text(record: CoreRecord, cfg: MachineConfig, completed: bool) -> str:
+    kept = cfg.kept(record.value) if completed else record.value
+    passed = "" if kept == record.value else f" at {record.value}"
+    return f"{record.core}={kept} ({record.phase.value}{passed}, fb {record.fb})"
 
 
 NOT_ALLOWED_TO_WRITE = (

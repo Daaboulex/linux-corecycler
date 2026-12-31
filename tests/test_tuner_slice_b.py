@@ -429,8 +429,8 @@ def test_a_dead_boot_while_a_live1_begun_q6_replay_waits_loosens_no_other_core_f
 
 
 def test_resident_values_follow_the_stage_and_refuse_a_core_the_session_does_not_own():
-    finalize = replace(LIVE, flow=Flow(Stage.FINALIZE, applied=True))
-    assert resident(finalize, 1) == -3
+    finalize = replace(LIVE, config=replace(CFG, safety_margin=2), flow=Flow(Stage.FINALIZE, applied=True))
+    assert resident(finalize, 1) == -1
     assert resident(replace(finalize, flow=Flow(Stage.FINALIZE)), 1) == 0
     with pytest.raises(KeyError):
         resident(finalize, 9)
