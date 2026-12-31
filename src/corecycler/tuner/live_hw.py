@@ -1015,6 +1015,10 @@ def build_rig(
         store.prune_passed_samples()
     except HistoryError as exc:
         say(f"the samples of old passed tests were not pruned: {exc}")
+    try:
+        store.keep_marker_room()
+    except OSError as exc:
+        say(f"no room could be kept on the disk for the stock marker: {exc}")
     return LiveRig(
         hardware=SmuHardware(
             smu,

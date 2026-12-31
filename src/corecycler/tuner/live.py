@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
@@ -844,6 +845,7 @@ class Identity:
 
 
 PASSED_SAMPLES_KEPT_DAYS = 30
+MARKER_ROOM_BYTES = 4 * 16_384
 SLEEP_GAP_S = 1.0
 LEFT_AS_IT_IS = (
     "left as it is, the tuner writes back only what still holds its own value; a resume takes it back only when told to"
@@ -871,6 +873,7 @@ class Store:
     def __init__(self, db: HistoryDB, root: Path, identity: Identity) -> None:
         self.db = db
         self.root = root
+        self.marker_room = root / "stock-marker.room"
         self.identity = identity
         self.retracted: dict[tuple[int, int], int] = {}
         self.unwritten_row: int | None = None
@@ -1139,12 +1142,20 @@ class Store:
     def journal_confirm(self, row: int) -> None:
         self.db.journal_confirm(row)
 
+    def keep_marker_room(self) -> None:
+        """Hold the room on the disk that write_marker gives up for the stock marker: the database fails most often on
+        a full disk, which takes no marker either. It is four blocks of the largest page, the marker's old and new file
+        and their directory among them, of bytes no file system can store in less."""
+        self.marker_room.write_bytes(os.urandom(MARKER_ROOM_BYTES))
+        hand_back(self.marker_room)
+
     def write_marker(
         self, boot: str, session_id: int, mono_ns: int, cores: tuple[int, ...], no_failure: bool = False
     ) -> None:
         marker = {"boot": boot, "session": session_id, "mono_ns": mono_ns, "cores": list(cores)}
         if no_failure:
             marker["no_failure"] = True
+        self.marker_room.unlink(missing_ok=True)
         atomic_write(self.root / "stock-marker.json", json.dumps(marker))
 
     def _marker(self) -> dict | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import itertools
 import json
 import os
@@ -11023,6 +11024,75 @@ def test_a_rig_is_built_over_a_database_that_stopped_taking_writes_and_says_the_
         built = live_hw.build_rig(args, topology(), FakeSmu(), lambda: kagari, said.append, db, IDENTITY, 7)
     assert built.store.db is db
     assert said == ["the samples of old passed tests were not pruned: database is locked"]
+
+
+NO_SPACE = "[Errno 28] No space left on device"
+
+
+def on_a_disk_other_programs_filled(r: LiveRig, monkeypatch, let_go: int) -> None:
+    """Every write of this session fails for lack of space, but for a file that fits what the session itself let go."""
+    held = {path for path in r.store.root.iterdir() if path.stat().st_size >= let_go}
+    real = live.atomic_write
+
+    def written(path: Path, content: str) -> None:
+        if all(path.exists() for path in held):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        real(path, content)
+
+    monkeypatch.setattr(live, "atomic_write", written)
+    monkeypatch.setattr(r.store, "save", database_full)
+
+
+@pytest.mark.req("L18.c.marker.room")
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_resume_after_a_full_disk_goes_on_when_room_was_kept_for_the_stock_marker(tmp_path, monkeypatch, kept):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, db=database(tmp_path / "history.db"))
+    if kept:
+        r.store.keep_marker_room()
+    said = []
+    r.say = said.append
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and any(hardware.co.values()))
+    with monkeypatch.context() as filled:
+        on_a_disk_other_programs_filled(r, filled, 4 * 16_384)
+        assert r.run_until_rest(0.01).pause.reason == PauseReason.DATABASE
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert any(line.startswith("the stock marker could not be written") and NO_SPACE in line for line in said) != kept
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    final = again.run_until_rest(0.01)
+    if kept:
+        assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+    else:
+        assert final.pause.reason == PauseReason.OUTSIDE_WRITE
+
+
+@pytest.mark.req("L18.c.marker.room")
+def test_every_tuner_start_keeps_room_for_the_stock_marker_and_says_where_it_could_not(tmp_path, monkeypatch):
+    args = live_hw.parse(["--state-dir", str(tmp_path / "state"), "--abort", "--session", "1", "--write"])
+    said = []
+
+    def build():
+        db = database(tmp_path / "history.db")
+        return live_hw.build_rig(
+            args, topology(), FakeSmu(), lambda: Programs("y-cruncher"), said.append, db, IDENTITY, 7
+        )
+
+    r = build()
+    (room,) = r.store.root.iterdir()
+    assert (room.stat().st_size, said) == (4 * 16_384, [])
+    r.store.write_marker("boot-a", 1, 5, ())
+    assert [path.name for path in r.store.root.iterdir()] == ["stock-marker.json"]
+    build()
+    assert (room.stat().st_size, said) == (4 * 16_384, [])
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    build()
+    assert said == [f"no room could be kept on the disk for the stock marker: {NO_SPACE}"]
 
 
 @pytest.mark.req("L18.c.unwritable")

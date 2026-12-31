@@ -2685,6 +2685,11 @@ statement = "A stock marker an earlier build left names no session: it is taken 
 proof = "built"
 
 [[requirement]]
+id = "L18.c.marker.room"
+statement = "Each start of the tuner keeps room on the disk beside the stock marker and gives it up before it writes one, so a full disk, which stops the database, does not stop the marker: a resume once there is space again reads which cores the tuner sent to stock and goes on instead of pausing over them as another program's writes. Where no room could be kept a line says so and the command runs"
+proof = "built"
+
+[[requirement]]
 id = "L18.c.marker.explorer"
 statement = "The explorer starts a second session after the first one's database failure and abort, and the fake world refuses a resume that reads a lost verdict for a session whose stored state did not fall behind in that boot, or has been stored since"
 proof = "built"

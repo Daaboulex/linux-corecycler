@@ -95,7 +95,9 @@ runtime SMU writes (requires `ryzen_smu`), then proves the whole set under all-c
 loads. It runs as its own process, the tuner driver
 (`python -m corecycler.tuner.live_hw`): the Auto-Tuner tab and the `corecycler` tuning
 commands start it, and closing or crashing the GUI leaves a running session running.
-Every test, CO write, sample and event lands in the history database. When the database
+Every test, CO write, sample and event lands in the history database, about 14 MB for each
+hour of testing on 16 cores, nearly all of it samples. Those of a passed test are deleted
+30 days after it ended, the next time the tuner starts; its result stays. When the database
 fails, the session pauses with every core it owns back at stock, and a tuner run the tab
 started raises a dialog naming the failure. While the database cannot be opened, every
 tuning command is refused before it starts and changes nothing, Abort included: that is so
