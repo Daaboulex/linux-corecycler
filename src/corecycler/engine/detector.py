@@ -362,11 +362,15 @@ def _get_dmesg_raw_timestamp() -> float:
             text=True,
             timeout=5,
         )
-        lines = result.stdout.strip().splitlines()
-        if lines:
-            ts_str = lines[-1].split()[0] if lines[-1] else ""
+        # Raw lines are bracketed and space-padded ("[ 5932.617565] ..."), so
+        # scan backwards for the first parseable timestamp, skipping
+        # continuation lines that carry none.
+        for line in reversed(result.stdout.splitlines()):
+            ts_match = re.match(r"\s*\[?\s*([\d.]+)\]?\s?", line)
+            if not ts_match:
+                continue
             try:
-                return float(ts_str.strip("[]"))
+                return float(ts_match.group(1))
             except ValueError:
-                return 0.0
+                continue
     return 0.0
