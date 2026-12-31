@@ -38,10 +38,9 @@
                   pkgs.stress-ng
                   pkgs.stressapptest
                 ],
-                pnameSuffix ? "",
               }:
               pythonPkgs.buildPythonApplication {
-                pname = "corecycler${pnameSuffix}";
+                pname = "corecycler";
                 version = "0.0.1";
                 pyproject = true;
 
@@ -141,7 +140,6 @@
                   pkgs.stress-ng
                   pkgs.stressapptest
                 ];
-                pnameSuffix = "-full";
               }).overrideAttrs
                 (o: {
                   meta = o.meta // {
@@ -306,7 +304,6 @@
               };
 
               walk-reaches-every-branch = b.default.overridePythonAttrs (_: {
-                pname = "corecycler-walk";
                 checkPhase = ''
                   runHook preCheck
                   python scripts/fit.py -- -m "not slow" tests/test_tuner_futures.py \
@@ -316,7 +313,6 @@
               });
 
               a-cell-holds-every-step = b.default.overridePythonAttrs (_: {
-                pname = "corecycler-cell";
                 checkPhase = ''
                   runHook preCheck
                   export CELL_PROBE_TOKEN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
