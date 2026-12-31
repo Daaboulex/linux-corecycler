@@ -47,7 +47,9 @@ def desktop():
 
 
 def with_every_state(window):
-    """Every colour a state has is on the screen: each core state, a failure, a changed value and a stale reading."""
+    """Every colour a state has is on the screen: each core state, a failure, a changed value and a stale reading.
+    The window takes no reading of its own any more, which would change the picture on a slow machine."""
+    window._tick_timer.stop()
     statuses = {core: CoreTestStatus(core_id=core, state=state, errors=core % 2) for core, state in enumerate(STATES)}
     window._results_tab.init_cores(statuses)
     for core, state in enumerate(STATES):
