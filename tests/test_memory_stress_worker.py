@@ -520,7 +520,7 @@ class TestStressWorkerRun:
         late.start()
         proc = _proc(stdout=printed, returncode=code)
         [(verdict, said)] = _run_worker(monkeypatch, "stressapptest", proc=proc, stop=stop)
-        assert not late.is_alive()
+        assert stop.is_set()
         assert (verdict, said) == ended
 
     @pytest.mark.req("RUN.poll")
