@@ -616,6 +616,31 @@ def test_a_stopped_pytest_writes_where_it_was_and_ends_on_the_signal_it_was_stop
     assert " in test_spin\n" in written
 
 
+@pytest.mark.parametrize(
+    ("dies", "ended"),
+    [
+        ("os.kill(os.getpid(), signal.SIGKILL)", "gw0 ended with exit -9"),
+        ("os._exit(7)", "gw0 ended with exit 7"),
+        ("os.close(3), os.close(4), time.sleep(600)", "gw0 let go of the run and was still alive 1 s later"),
+    ],
+    ids=["a signal", "an exit", "still alive"],
+)
+def test_a_worker_that_dies_in_the_middle_of_a_run_is_named_with_the_exit_it_ended_on(tmp_path, dies, ended):
+    (tmp_path / "conftest.py").write_text("import fit\nfit.GRACE_S = 1.0\n")
+    (tmp_path / "test_x.py").write_text(f"import os\nimport signal\nimport time\n\n\ndef test_dies():\n    {dies}\n")
+    cmd = [sys.executable, "-m", "pytest", "-p", fit.WATCH, "-q", "-p", "no:cacheprovider", "-n", "1"]
+    ran = subprocess.run(
+        [*cmd, "--max-worker-restart", "0", "test_x.py"],
+        cwd=tmp_path,
+        env=fit._watched(None),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert ran.returncode == 1, ran.stdout
+    assert ended in ran.stderr.splitlines()
+
+
 def budgeted(tmp_path, seconds):
     budget = tmp_path / "budget.json"
     budget.write_text(json.dumps(seconds))

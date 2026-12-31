@@ -11,6 +11,9 @@ with every process the test started, and the most memory one of those processes 
 its own exactly, another's as long as it lived for half a second. It writes them as its session
 finishes, since a worker that has said it is done may be ended before it does anything more.
 
+A worker that dies in the middle of the run is named with the exit it ended on, a negative one being the
+signal that ended it.
+
 With FIT_CPU_BUDGET naming a JSON file of CPU seconds per test, a test that uses more than its
 seconds writes every thread's stack to that same file and ends its process: a test spinning in a
 loop fails at the same work however busy the machine is. A test whose processes do no work for as
@@ -24,6 +27,7 @@ import faulthandler
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -36,6 +40,8 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from xdist.workermanage import WorkerController
 
 WRITE_NEW = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
 
@@ -109,6 +115,17 @@ def pytest_runtest_protocol(item: pytest.Item) -> object:
         return (yield)
     finally:
         watch.end(item.nodeid, start)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: WorkerController, error: object | None) -> None:
+    if error is None:
+        return
+    try:
+        ended = f"ended with exit {node.gateway._io.popen.wait(fit.GRACE_S)}"
+    except subprocess.TimeoutExpired:
+        ended = f"let go of the run and was still alive {fit.GRACE_S:.0f} s later"
+    print(f"\n{node.gateway.id} {ended}", file=sys.stderr, flush=True)
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
