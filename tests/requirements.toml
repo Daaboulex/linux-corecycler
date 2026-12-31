@@ -6372,7 +6372,7 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.key"
-statement = "The explorer tells two states apart by every field of the fake world compared whole, never by a hash, except the lines one move printed, the event being handled, which every event sets before its one read, and the number the next journal row takes; journal rows enter renumbered by rank, since the world reads row numbers only against each other. Two worlds that differ in any other way are two states, so no future is skipped because it looked like one already walked."
+statement = "The explorer tells two states apart by every field of the fake world compared whole, never by a hash, except the lines one move printed, the event being handled, which every event sets before its one read, and the number the next journal row takes; journal rows enter renumbered by rank, since the world reads row numbers only against each other. Each distinct value gets one number for as long as the walk runs, and a state is the numbers of all its fields and of its budget, so equal numbers mean equal values. A field that equals the one of the world it was cloned from keeps that number. Two worlds that differ in any other way are two states, so no future is skipped because it looked like one already walked."
 proof = "built"
 
 [[requirement]]
@@ -6382,12 +6382,12 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.parallel"
-statement = "A walk runs on TUNER_WALK_PROCESSES processes, 8 unless set, in one of as many slots as the cores hold walks of that size, taken through lock files in the user's runtime directory, so several walks share the cores without crowding them, each walk process at the lowest CPU priority, so the walks take only the cores the other tests leave free: each state has one owner process, chosen by a digest of what the state holds, which walks it once and hands each child to the child's owner, and the walk ends when no state is left in flight. It finds the same states, leaves, rule results, steps of the machine alone and longest run of them as the walk in one process, stops at the same cap, and fails on the same loop or runaway. A walk process that dies or cannot send a state ends the walk with its reason, and every walk process is stopped however the walk ends, its parent killed included; the walk ends at the first broken rule a process reports, without waiting for a process that is held, and every process left is stopped."
+statement = "A walk runs on TUNER_WALK_PROCESSES processes, 8 unless set, in one of as many slots as the cores hold walks of that size, taken through lock files in the user's runtime directory, so several walks share the cores without crowding them, each walk process at the lowest CPU priority, so the walks take only the cores the other tests leave free: each state has one owner process, read from its budget, its stage and a coarse step of its clock, which walks it once. A run of the machine's own steps so stays mostly in one process; a child another process owns is packed and sent to it. The walk ends when no state is left in flight. It finds the same states, leaves, rule results, steps of the machine alone and longest run of them as the walk in one process, stops at the same cap, and fails on the same loop or runaway. A walk process that dies or cannot send a state ends the walk with its reason, and every walk process is stopped however the walk ends, its parent killed included; the walk ends at the first broken rule a process reports, without waiting for a process that is held, and every process left is stopped."
 proof = "built"
 
 [[requirement]]
 id = "EXPLORER.memory"
-statement = "A walk keeps one copy of each equal part of its state keys, the whole value of each field and of each container it turns into a key, and empties that table when it ends, also when it fails; equal values compare as before, so the keys stay exact. A walk of a two-core CPU with a crash and a pause in its budget holds a state in under 3 KiB, measured from an empty table and a collected heap with its own peak, also when memory tracing already runs."
+statement = "A walk keeps one copy of each distinct value its states hold, and for a state only the numbers of its values, four bytes each; it empties that table when it ends, also when it fails. A walk of a two-core CPU with one crash or one pause in its budget holds a state in under 1.5 KiB, measured from an empty table and a collected heap with its own peak, also when memory tracing already runs."
 proof = "built"
 
 [[requirement]]

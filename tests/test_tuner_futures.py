@@ -7,9 +7,9 @@ import ctypes
 import fcntl
 import functools
 import gc
-import hashlib
 import math
 import multiprocessing
+import operator
 import os
 import pickle
 import queue
@@ -22,7 +22,9 @@ import tomllib
 import traceback
 import tracemalloc
 import typing
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+import zlib
+from array import array
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,6 +50,7 @@ from corecycler.tuner.machine.types import (
     Mode,
     PauseReason,
     RestartOnSetup,
+    SessionState,
     Stage,
     Start,
     StartBoth,
@@ -236,9 +239,8 @@ BUDGETED = frozenset({*FAULTS, *TOLD, "resume", "total"})
 
 def clone(fake: Fake) -> Fake:
     twin = copy.copy(fake)
-    for name in field_names(Fake):
-        value = getattr(fake, name)
-        if isinstance(value, dict | set | list) or (is_dataclass(value) and type(value).__hash__ is None):
+    for name, value in vars(fake).items():
+        if type(value).__hash__ is None:
             setattr(twin, name, copy.copy(value))
     twin.log = []
     return twin
@@ -262,34 +264,52 @@ def field_names(kind: type) -> tuple[str, ...]:
     return tuple(f.name for f in fields(kind))
 
 
-SHARED: dict = {}
+NUMBERS: dict = {}
 
 
-def shared(value: object) -> object:
-    return SHARED.setdefault(value, value)
-
-
-def keyed(value: object) -> object:
+def numbered(value: object) -> int:
+    """The number of a value, one for all equal values. A container is numbered by its kind and the numbers of what it
+    holds, so it never equals a value that holds such numbers itself."""
     kind = type(value)
-    if kind.__hash__ is not None:
-        return shared(value)
-    if isinstance(value, dict):
-        return shared(frozenset((k, keyed(v)) for k, v in value.items()))
-    if isinstance(value, set):
-        return shared(frozenset(keyed(v) for v in value))
-    if isinstance(value, list):
-        return shared(tuple(keyed(v) for v in value))
-    if is_dataclass(kind):
-        return shared((kind, *(keyed(getattr(value, name)) for name in field_names(kind))))
-    return value
+    if kind.__hash__ is None:
+        if isinstance(value, dict):
+            value = (kind, frozenset((k, numbered(v)) for k, v in value.items()))
+        elif isinstance(value, set):
+            value = (kind, frozenset(map(numbered, value)))
+        elif isinstance(value, list):
+            value = (kind, *map(numbered, value))
+        else:
+            value = (kind, *(numbered(getattr(value, name)) for name in field_names(kind)))
+    return NUMBERS.setdefault(value, len(NUMBERS))
 
 
-KEYED = tuple(name for name in field_names(Fake) if name not in KEY_LEAVES_OUT)
+KEYED = (
+    *(name for name in field_names(Fake) if name not in {*KEY_LEAVES_OUT, "state"}),
+    *(f"state.{name}" for name in field_names(SessionState)),
+)
 JOURNALS = ("journal", "dead_journal")
+VALUES = operator.attrgetter(*KEYED)
 
 
-def key(fake: Fake) -> tuple:
-    return tuple(keyed(renumbered(getattr(fake, name)) if name in JOURNALS else getattr(fake, name)) for name in KEYED)
+class Read(typing.NamedTuple):
+    values: tuple
+    numbers: tuple[int, ...]
+
+
+def read(fake: Fake, before: Read | None = None) -> Read:
+    """Every field of a world with its number. A field equal to the one of the world it was cloned from keeps that
+    number, which is the same one and spares most of the work."""
+    values = VALUES(fake)
+    olds, numbers = (values, (None,) * len(values)) if before is None else before
+    return Read(
+        values,
+        tuple(
+            number
+            if number is not None and (value is old or value == old)
+            else numbered(list(renumbered(value)) if name in JOURNALS else value)
+            for name, value, old, number in zip(KEYED, values, olds, numbers, strict=True)
+        ),
+    )
 
 
 USER_RESUMES = 3
@@ -783,8 +803,8 @@ def validation_reach(node: Fake, move: str) -> str | None:
 BETWEEN_SLOTS = "a dead boot between two slots of a bisection, every owned core at its baseline"
 
 
-def state_key(fake: Fake, left: dict[str, int]) -> tuple:
-    return (key(fake), tuple(sorted(left.items())))
+def state_key(world: Read, budget: int) -> bytes:
+    return array("I", (*world.numbers, budget)).tobytes()
 
 
 def place(fake: Fake) -> str:
@@ -804,41 +824,57 @@ def ran_too_long(run: int, trail: tuple[str, ...]) -> Broken:
     return Broken(f"the machine ran {run} steps by itself without coming to rest: {trail[-12:]}")
 
 
-def judge_own_steps(edges: list[tuple]) -> int:
-    out: dict = {}
-    for source, target, move, where in edges:
-        out.setdefault(source, []).append((target, move, where))
-    longest: dict = {}
-    for root in sorted(out):
-        if root in longest:
-            continue
-        trail: list = [root]
-        steps: list = []
-        at = {root: 0}
-        branches = [iter(out[root])]
-        while branches:
-            target, move, where = next(branches[-1], (None, None, None))
-            if target is None:
-                node = trail.pop()
-                del at[node]
-                longest[node] = max((1 + longest[after] for after, _, _ in out.get(node, ())), default=0)
-                branches.pop()
-                if steps:
-                    steps.pop()
-                continue
-            if target in at:
-                loop = [*steps[at[target] :], f"{where} {move}"]
-                raise Broken(f"a loop of the machine's own steps never comes to rest: {' -> '.join(loop)}")
-            if target in longest:
-                continue
-            at[target] = len(trail)
-            trail.append(target)
-            steps.append(f"{where} {move}")
-            branches.append(iter(out.get(target, ())))
-    run = max(longest.values(), default=0)
-    if run > LONGEST_RUN:
-        raise ran_too_long(run, ())
-    return run
+class OwnSteps:
+    """Every step the machine took by itself, from a state's number to the next one's. A state offers at most one."""
+
+    def __init__(self) -> None:
+        self.sources, self.targets, self.words = array("q"), array("q"), array("H")
+        self.said: dict[str, int] = {}
+
+    def __len__(self) -> int:
+        return len(self.sources)
+
+    def add(self, source: int, target: int, words: str) -> None:
+        self.sources.append(source)
+        self.targets.append(target)
+        self.words.append(self.said.setdefault(words, len(self.said)))
+
+    def extend(self, other: OwnSteps) -> None:
+        said = [self.said.setdefault(words, len(self.said)) for words in other.said]
+        self.sources.extend(other.sources)
+        self.targets.extend(other.targets)
+        self.words.extend(array("H", (said[code] for code in other.words)))
+
+
+NO_STEP, UNREAD, ON_THE_TRAIL = -1, -1, -2
+
+
+def judge_own_steps(steps: OwnSteps) -> int:
+    size = max((*steps.sources, *steps.targets), default=-1) + 1
+    after, words = array("q", [NO_STEP]) * size, array("H", [0]) * size
+    for source, target, code in zip(steps.sources, steps.targets, steps.words, strict=True):
+        if after[source] != NO_STEP:
+            raise ValueError(f"state {source} takes two steps of its own")
+        after[source], words[source] = target, code
+    run = array("q", [UNREAD]) * size
+    for root in range(size):
+        trail, at = [], root
+        while at != NO_STEP and run[at] == UNREAD:
+            run[at] = ON_THE_TRAIL
+            trail.append(at)
+            at = after[at]
+        if at != NO_STEP and run[at] == ON_THE_TRAIL:
+            said = list(steps.said)
+            loop = [said[words[state]] for state in trail[trail.index(at) :]]
+            raise Broken(f"a loop of the machine's own steps never comes to rest: {' -> '.join(loop)}")
+        length = -1 if at == NO_STEP else run[at]
+        for state in reversed(trail):
+            length += 1
+            run[state] = length
+    longest = max(run, default=0)
+    if longest > LONGEST_RUN:
+        raise ran_too_long(longest, ())
+    return longest
 
 
 def too_many(cap: int) -> Broken:
@@ -852,60 +888,78 @@ def known(budget: dict[str, int]) -> dict[str, int]:
     return budget
 
 
-def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
-    known(budget)
-    SHARED.clear()
-    try:
-        return walk_in_one_process(fake, budget, cap)
-    finally:
-        SHARED.clear()
-
-
-def walk_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
-    survey = Survey()
-    ids = {state_key(fake, budget): 0}
-    machine: list[tuple] = []
-    stack = [(fake, budget, (), 0, 0)]
-    while stack:
-        node, left, path, number, run = stack.pop()
-        where = place(node)
-        here = state_key(node, left)
-
-        def same(child: Fake, here: tuple = here[0]) -> bool:
-            return key(child) == here
-
-        for child, after, trail in expand(survey, node, left, path, same):
-            own = trail[-1] in MACHINE_MOVES
-            k = state_key(child, after)
-            reached = ids.get(k)
-            if reached is None:
-                if own and run >= LONGEST_RUN:
-                    raise ran_too_long(run + 1, trail)
-                reached = ids[k] = len(ids)
-                stack.append((child, after, trail, reached, run + 1 if own else 0))
-            if own:
-                machine.append((number, reached, trail[-1], where))
-        if survey.states > cap:
-            raise too_many(cap)
-    survey.own_steps = len(machine)
-    survey.longest_own_run = judge_own_steps(machine)
-    return survey
-
-
 def owner(fake: Fake, left: dict[str, int], processes: int) -> int:
+    """The process that walks a state. It is read from what the machine's own steps seldom change, so a run of them
+    mostly stays in one process and few states are packed and sent."""
     s = fake.state
     seen_from = (
-        fake.now,
-        fake.temperature,
-        sorted(fake.co.items()),
+        int(fake.now // OWNED_FOR_S),
         s.lifecycle.value,
         s.session_id,
         s.flow and s.flow.stage.value,
-        len(fake.journal),
         fake.boot,
         sorted(left.items()),
     )
-    return int.from_bytes(hashlib.blake2b(repr(seen_from).encode(), digest_size=8).digest()) % processes
+    return zlib.crc32(repr(seen_from).encode()) % processes
+
+
+OWNED_FOR_S = 20.0
+
+
+class Share:
+    """The states of a walk one process owns, each walked once, and the children it hands to their owners."""
+
+    def __init__(self, index: int, processes: int) -> None:
+        self.index, self.processes = index, processes
+        self.survey, self.steps = Survey(), OwnSteps()
+        self.numbers: dict[bytes, int] = {}
+        self.left: tuple[dict[str, int] | None, int] = (None, 0)
+        self.stack: list[tuple] = []
+        self.sending: dict[int, list[tuple]] = {}
+
+    def step(self) -> None:
+        node, left, path, before, run, world = self.stack.pop()
+        world = read(node) if world is None else world
+        if left is not self.left[0]:
+            self.left = (left, numbered(left))
+        k = state_key(world, self.left[1])
+        number = self.numbers.get(k)
+        if number is None:
+            number = self.numbers[k] = len(self.numbers) * self.processes + self.index
+            where = place(node)
+            for child, after, trail, its in expand(self.survey, node, left, path, world):
+                own = trail[-1] in MACHINE_MOVES
+                if own and run >= LONGEST_RUN:
+                    raise ran_too_long(run + 1, trail)
+                came = (number, f"{where} {trail[-1]}") if own else None
+                to = self.index if self.processes == 1 else owner(child, after, self.processes)
+                if to == self.index:
+                    self.stack.append((child, after, trail, came, run + 1 if own else 0, its))
+                else:
+                    self.sending.setdefault(to, []).append((child, after, trail, came, run + 1 if own else 0, None))
+        if before is not None:
+            self.steps.add(before[0], number, before[1])
+
+
+def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
+    known(budget)
+    NUMBERS.clear()
+    try:
+        share = Share(0, 1)
+        share.stack.append((fake, budget, (), None, 0, None))
+        while share.stack:
+            share.step()
+            if share.survey.states > cap:
+                raise too_many(cap)
+        return judged(share.survey, share.steps)
+    finally:
+        NUMBERS.clear()
+
+
+def judged(survey: Survey, steps: OwnSteps) -> Survey:
+    survey.own_steps = len(steps)
+    survey.longest_own_run = judge_own_steps(steps)
+    return survey
 
 
 PROCESSES_PER_WALK = int(os.environ.get("TUNER_WALK_PROCESSES", "8"))
@@ -951,13 +1005,12 @@ def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: in
     results = context.Queue()
     in_flight_and_walked = context.Array("q", [1, 0])
     stop = context.Event()
-    inboxes[owner(fake, budget, processes)].put(packed([(fake, budget, (), None, 0)]))
+    inboxes[owner(fake, budget, processes)].put(packed([(fake, budget, (), None, 0, None)]))
     walkers = [
         context.Process(target=walk_share, args=(index, inboxes, results, in_flight_and_walked, stop, cap), daemon=True)
         for index in range(processes)
     ]
-    survey = Survey()
-    machine: list[tuple] = []
+    survey, steps = Survey(), OwnSteps()
     failures: list[tuple[str, bool]] = []
     try:
         for walker in walkers:
@@ -965,13 +1018,13 @@ def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: in
         waiting = set(range(processes))
 
         def receive(item: tuple) -> None:
-            index, share, edges, failure, broken = item
+            index, share, taken_alone, failure, broken = item
             waiting.discard(index)
             if failure is not None:
                 failures.append((failure, broken))
                 return
             survey.add(share)
-            machine.extend(edges)
+            steps.extend(taken_alone)
 
         while waiting and not failures:
             try:
@@ -1000,12 +1053,11 @@ def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: in
     if failures:
         failure, broken = failures[0]
         raise Broken(failure) if broken else RuntimeError(failure)
-    survey.own_steps = len(machine)
-    survey.longest_own_run = judge_own_steps(machine)
-    return survey
+    return judged(survey, steps)
 
 
 TAKEN_AT_ONCE = 4096
+WALKED_AT_ONCE = 64
 SWITCH_S = 0.0001
 LOWEST_PRIORITY = 19
 
@@ -1033,48 +1085,36 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
         return
     os.nice(LOWEST_PRIORITY - os.nice(0))
     sys.setswitchinterval(SWITCH_S)
-    SHARED.clear()
+    NUMBERS.clear()
     for inbox in inboxes:
         inbox.cancel_join_thread()
-    survey = Survey()
-    ids: dict[tuple, tuple[int, int]] = {}
-    machine: list[tuple] = []
+    share = Share(index, len(inboxes))
+    held = walked = 0
     try:
         while not stop.is_set():
-            batch = taken(inboxes[index])
-            if batch is None:
-                with in_flight_and_walked.get_lock():
-                    if in_flight_and_walked[0] == 0:
-                        break
-                continue
-            outgoing: dict[int, list] = {}
-            fresh = 0
-            for node, left, path, parent, run in batch:
-                k = state_key(node, left)
-                number = ids.get(k)
-                if number is None:
-                    number = ids[k] = (index, len(ids))
-                    fresh += 1
-                    where = place(node)
-
-                    def same(child: Fake, k: tuple = k[0]) -> bool:
-                        return key(child) == k
-
-                    for child, after, trail in expand(survey, node, left, path, same):
-                        own = trail[-1] in MACHINE_MOVES
-                        if own and run >= LONGEST_RUN:
-                            raise ran_too_long(run + 1, trail)
-                        outgoing.setdefault(owner(child, after, len(inboxes)), []).append(
-                            (child, after, trail, (number, where), run + 1 if own else 0)
-                        )
-                if parent is not None and path[-1] in MACHINE_MOVES:
-                    machine.append((parent[0], number, path[-1], parent[1]))
-            sending = {target: packed(items) for target, items in outgoing.items()}
+            if not share.stack:
+                batch = taken(inboxes[index])
+                if batch is None:
+                    with in_flight_and_walked.get_lock():
+                        if in_flight_and_walked[0] == 0:
+                            break
+                    continue
+                share.stack.extend(batch)
+                held = len(batch)
+            for _ in range(WALKED_AT_ONCE):
+                if not share.stack:
+                    break
+                share.step()
+            sending = {target: packed(items) for target, items in share.sending.items()}
+            sent = sum(map(len, share.sending.values()))
+            share.sending.clear()
+            done = 0 if share.stack else held
             with in_flight_and_walked.get_lock():
-                in_flight_and_walked[0] += sum(map(len, outgoing.values())) - len(batch)
-                in_flight_and_walked[1] += fresh
-                walked = in_flight_and_walked[1]
-            if walked > cap:
+                in_flight_and_walked[0] += sent - done
+                in_flight_and_walked[1] += share.survey.states - walked
+                over = in_flight_and_walked[1] > cap
+            walked = share.survey.states
+            if over:
                 raise too_many(cap)
             for target, blob in sending.items():
                 inboxes[target].put(blob)
@@ -1086,8 +1126,8 @@ def walk_share(index: int, inboxes: list, results, in_flight_and_walked, stop, c
         stop.set()
         results.put((index, None, None, traceback.format_exc(), False))
         return
-    SHARED.clear()
-    results.put((index, survey, machine, None, True))
+    NUMBERS.clear()
+    results.put((index, share.survey, share.steps, None, True))
 
 
 def expand(
@@ -1095,8 +1135,8 @@ def expand(
     node: Fake,
     left: dict[str, int],
     path: tuple[str, ...],
-    same: typing.Callable[[Fake], bool],
-) -> list[tuple[Fake, dict[str, int], tuple[str, ...]]]:
+    world: Read,
+) -> list[tuple[Fake, dict[str, int], tuple[str, ...], Read]]:
     survey.states += 1
     options = moves(node, left)
     if not options:
@@ -1129,9 +1169,9 @@ def expand(
             survey.tightened_after_one_off.add(flow.one_off[0])
         if move in ("crash", "crash_mce", "crash_shared") and node.worker is not None:
             survey.crashed.add(node.state.session_id)
-        children.append((child, after, (*path, move)))
+        children.append((child, after, (*path, move), read(child, world)))
     changed = [
-        (child, after, trail) for child, after, trail in children if trail[-1] in MACHINE_MOVES or not same(child)
+        reached for reached in children if reached[2][-1] in MACHINE_MOVES or reached[3].numbers != world.numbers
     ]
     if not changed:
         rest(survey, node, path)
@@ -1265,17 +1305,40 @@ ONE_OF_EACH = {
 }
 
 
-@pytest.mark.parametrize("name", [f.name for f in fields(Fake) if f.name not in KEY_LEAVES_OUT])
+@pytest.mark.parametrize("name", KEYED)
 @pytest.mark.req("EXPLORER.key")
 def test_two_worlds_that_differ_in_one_field_are_two_states(name):
     fake = tiny(2, [-3, -2])
     twin = clone(fake)
-    setattr(twin, name, (journal_row(7, 0, -1),) if name in JOURNALS else object())
-    assert key(twin) != key(fake)
+    twin.state = copy.copy(fake.state)
+    assert read(twin).numbers == read(fake).numbers
+    holder, _, inner = name.rpartition(".")
+    object.__setattr__(
+        operator.attrgetter(holder)(twin) if holder else twin,
+        inner,
+        (journal_row(7, 0, -1),) if name in JOURNALS else object(),
+    )
+    assert read(twin).numbers != read(fake).numbers
 
 
 def journal_row(number: int, core: int, value: int) -> JournalRow:
     return JournalRow(number, 1, core, value, "0", None, True, True, False, "")
+
+
+@pytest.mark.req("EXPLORER.key")
+def test_every_field_of_the_world_and_of_the_tuner_s_state_is_in_the_key_or_left_out_with_its_reason():
+    read_whole = {name for name in KEYED if "." not in name}
+    assert read_whole | set(KEY_LEAVES_OUT) | {"state"} == set(field_names(Fake))
+    assert {name for name in KEYED if "." in name} == {f"state.{name}" for name in field_names(SessionState)}
+    assert all(KEY_LEAVES_OUT.values())
+
+
+@pytest.mark.req("EXPLORER.key")
+def test_a_container_is_told_apart_from_another_kind_and_from_a_value_that_holds_the_same_numbers():
+    seven = numbered(7)
+    told = [numbered(value) for value in ([7], {7}, {7: 7}, (7,), frozenset({7}), (seven,), frozenset({seven}))]
+    assert len(set(told)) == len(told)
+    assert numbered([7]) == numbered([7])
 
 
 @pytest.mark.req("EXPLORER.key")
@@ -1287,12 +1350,12 @@ def test_two_journals_that_differ_only_in_their_row_numbers_are_one_state_and_an
     renumbered.journal_seq = fake.journal_seq + 40
     reordered = clone(fake)
     reordered.journal = (journal_row(2, 0, -1), journal_row(1, 1, -2))
-    assert key(renumbered) == key(fake)
-    assert key(reordered) != key(fake)
+    assert read(renumbered).numbers == read(fake).numbers
+    assert read(reordered).numbers != read(fake).numbers
     for world in (fake, renumbered, reordered):
         world.dead_journal, world.journal = world.journal, ()
-    assert key(renumbered) == key(fake)
-    assert key(reordered) != key(fake)
+    assert read(renumbered).numbers == read(fake).numbers
+    assert read(reordered).numbers != read(fake).numbers
 
 
 @pytest.mark.req("EXPLORER.key")
@@ -1313,7 +1376,9 @@ def test_a_world_whose_journal_numbers_start_higher_walks_every_future_step_for_
             a_next, b_next = clone(a), clone(b)
             act(a_next, move)
             act(b_next, move)
-            assert key(b_next) == key(a_next)
+            whole = read(a_next).numbers
+            assert read(b_next).numbers == whole
+            assert read(a_next, read(a)).numbers == whole
             pairs.append((a_next, b_next, after))
     assert walked == 3000
     assert crashed_over_rows
@@ -1440,10 +1505,33 @@ def test_a_machine_that_runs_on_by_itself_stops_the_walk_past_the_longest_run(mo
 
 @pytest.mark.req("EXPLORER.loops")
 def test_the_longest_run_of_the_machine_s_own_steps_is_read_from_the_whole_graph():
-    chain = [(number, number + 1, "deliver", "running steady") for number in range(LONGEST_RUN + 1)]
-    assert judge_own_steps(chain[:-1]) == LONGEST_RUN
+    chain = OwnSteps()
+    for number in range(LONGEST_RUN):
+        chain.add(number, number + 1, "running steady deliver")
+    assert judge_own_steps(chain) == LONGEST_RUN
+    chain.add(LONGEST_RUN, LONGEST_RUN + 1, "running steady deliver")
     with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
         judge_own_steps(chain)
+
+
+@pytest.mark.req("EXPLORER.loops")
+def test_the_steps_of_two_walk_processes_are_one_graph_and_a_loop_names_only_its_own_steps():
+    mine, theirs = OwnSteps(), OwnSteps()
+    mine.add(0, 2, "running steady fire")
+    mine.add(2, 1, "running live1 fire")
+    theirs.add(1, 3, "running live1 deliver")
+    mine.extend(theirs)
+    assert judge_own_steps(mine) == 3
+    theirs.add(3, 2, "running steady deliver")
+    looped = OwnSteps()
+    looped.add(0, 2, "running steady fire")
+    looped.add(2, 1, "running live1 fire")
+    looped.extend(theirs)
+    with pytest.raises(Broken, match="rest: running live1 fire -> running live1 deliver -> running steady deliver$"):
+        judge_own_steps(looped)
+    mine.add(0, 3, "running steady fire")
+    with pytest.raises(ValueError, match="^state 0 takes two steps of its own$"):
+        judge_own_steps(mine)
 
 
 def calls(path: Path) -> list[ast.Call]:
@@ -1741,10 +1829,11 @@ class DyingWorld(Fake):
 
 class UnpackableWorld(Fake):
     def deliver(self, report: Report | None = None) -> None:
-        self.marker = lambda: None
+        self.fire()
 
     def fire(self) -> None:
         self.marker = lambda: None
+        self.now += OWNED_FOR_S
 
 
 HELD_S = 60.0
@@ -1752,7 +1841,7 @@ HELD_S = 60.0
 
 class HeldWorld(Fake):
     def deliver(self, report: Report | None = None) -> None:
-        if self.now > 0:
+        if self.now > 3 * OWNED_FOR_S:
             try:
                 os.close(os.open(self.hold, os.O_CREAT | os.O_EXCL))
             except FileExistsError:
@@ -1793,22 +1882,23 @@ def test_a_walk_on_every_core_ends_at_its_first_broken_rule_while_another_walk_p
 
 
 @pytest.mark.req("EXPLORER.memory")
-def test_a_walk_holds_a_state_in_under_3_kib():
+def test_a_walk_holds_a_state_in_under_one_and_a_half_kib():
     tracing = tracemalloc.is_tracing()
     if not tracing:
         tracemalloc.start()
     try:
-        SHARED.clear()
+        NUMBERS.clear()
         gc.collect()
         tracemalloc.reset_peak()
         before = tracemalloc.get_traced_memory()[0]
-        survey = explore_in_one_process(tiny(2, [-3, -2], 2), {"crash": 1, "pause": 1, "total": 2}, cap=2_000_000)
+        survey = explore_in_one_process(tiny(2, [-3, -2], 2), {"crash": 1, "pause": 1, "total": 1}, cap=2_000_000)
         peak = tracemalloc.get_traced_memory()[1] - before
     finally:
         if not tracing:
             tracemalloc.stop()
-    assert peak / survey.states < 3 * 1024
-    assert SHARED == {}
+    assert survey.states > 5000
+    assert peak / survey.states < 1.5 * 1024
+    assert NUMBERS == {}
 
 
 @pytest.mark.req("EXPLORER.parallel")

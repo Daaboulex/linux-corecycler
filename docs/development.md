@@ -93,9 +93,9 @@ A change to what the tool does is proven in four steps:
   checks one branch of a push, so `main` is pushed by itself. A line that survives gets
   a test, or goes when nothing needs it. A change that no test could ever tell from the
   line is marked there with the reason, in the form `python scripts/mutate.py --help`
-  shows. Named with `--tests`, every test file but `tests/test_tuner_futures.py` saves
-  the hour its walks take before the first line is judged. The result is only stricter:
-  what the walks alone would notice survives and gets a test of its own.
+  shows. Named with `--tests`, every test file but `tests/test_tuner_futures.py` spares
+  its long walks before the first line is judged. The result is only stricter: what the
+  walks alone would notice survives and gets a test of its own.
 - **Nothing else moved.** The whole suite runs before and after the change and the two
   results are compared test by test. The only differences allowed are the new tests.
 
