@@ -166,9 +166,10 @@ def test_the_memory_of_a_process_whose_name_is_not_utf8_is_read():
 
 
 @pytest.mark.parametrize(
-    ("available", "most", "expected"), [(20000, None, 4), (60000, None, 10), (3000, None, 1), (20000, 1, 1)]
+    ("available", "most", "expected"),
+    [(20000, None, 2), (60000, None, 7), (100000, None, 10), (3000, None, 1), (5000, None, 1), (20000, 1, 1)],
 )
-def test_the_worker_count_follows_the_cores_and_the_memory_above_the_floor(available, most, expected):
+def test_the_workers_take_half_of_the_memory_above_the_floor_so_other_programs_can_grow(available, most, expected):
     assert fit.workers({"MemTotal": 32000, "MemAvailable": available}, 10, 4000, most) == expected
 
 
@@ -196,7 +197,7 @@ def spread(cmd):
 def test_a_step_stopped_for_memory_gives_no_verdict_and_runs_again_sized_to_the_peak_it_saw(monkeypatch, tmp_path):
     calls = scripted(monkeypatch, [("short", None, 9000, 2000, "partial"), ("done", 0, 3000, 20000, "1 passed")])
     assert fit.run(["t.py"], 60, tmp_path) == (True, "1 passed")
-    assert [spread(cmd) for cmd in calls] == [6, 2]
+    assert [spread(cmd) for cmd in calls] == [3, 1]
 
 
 def test_a_run_a_signal_ended_says_so_and_pytest_s_own_verdicts_stand_as_they_are(monkeypatch, tmp_path):
@@ -242,7 +243,7 @@ def test_a_crashed_worker_or_a_killed_run_counts_as_a_memory_stop_only_when_memo
     passed, _ = fit.run(["t.py"], 60, tmp_path)
     assert (passed, len(calls)) == (said is not None or code == 0, 1 if said is None else 2)
     stops = [line for line in capsys.readouterr().err.splitlines() if "stopped" in line]
-    assert stops == ([] if said is None else [f"fit: stopped at 6 workers: {said}"])
+    assert stops == ([] if said is None else [f"fit: stopped at 3 workers: {said}"])
 
 
 def test_the_kernel_s_count_of_processes_killed_for_lack_of_memory_is_read_and_is_0_where_it_keeps_none(monkeypatch):
@@ -333,7 +334,7 @@ def test_a_step_told_what_its_tests_hold_is_sized_and_limited_by_that_and_teache
     monkeypatch.setattr(fit, "_step", lambda *given: limits.append(given[5]) or step(*given))
     monkeypatch.setattr(fit, "_room", lambda peak: rooms.append(peak) or ROOMY)
     assert fit.run(["t.py"], 60, tmp_path, need_mb=800) == (True, "1 passed")
-    assert [spread(cmd) for cmd in calls] == [10, 7]
+    assert [spread(cmd) for cmd in calls] == [10, 3]
     assert (rooms, limits, fit.learned_peak_mb) == ([800, 3500], [8000, 8000], 4000)
 
 
@@ -358,7 +359,7 @@ def test_the_first_measured_peak_replaces_the_starting_guess_and_later_ones_only
     monkeypatch.setattr(fit, "FIRST_PEAK_MB", 4096)
     for _ in range(3):
         fit.run(["t.py"], 60, tmp_path)
-    assert [spread(cmd) for cmd in calls] == [6, 10, 10]
+    assert [spread(cmd) for cmd in calls] == [3, 10, 10]
     assert fit.learned_peak_mb == 1000
 
 

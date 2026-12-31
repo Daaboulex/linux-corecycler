@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Run pytest on as many workers as the cores and the free memory allow, decided again at every step.
 
-Before a step it takes the cores and the memory free above a floor of a tenth of the memory,
-divided by the largest worker seen so far. While the step runs it reads free memory twice a second;
-when free memory falls under the floor it stops the step, waits for room and runs the step again,
-smaller. The memory is the host's or the tightest memory.max or memory.high of the cgroup fit runs
-in and every cgroup above it up to the cgroup2 mount its mountinfo names, and free memory is the
-least that the host or any such limit leaves, a cgroup's use counted without its page cache, which
-the kernel takes back before it kills. A cgroup2 mount another mount hides is not one fit can
-reach: inside a cell /sys is empty, and the host's memory is all fit can read. fit reads this
-itself rather than through the app's memory budget, so it never loads the source it may be running
-mutants of.
+Before a step it takes the cores and half of the memory free above a floor of a tenth of the
+memory, divided by the largest worker seen so far. The other half is left for programs that
+grow while the step runs, since a step stopped for memory starts again from its first test.
+While the step runs it reads free memory twice a second; when free memory falls under the floor
+it stops the step, waits for room and runs the step again, smaller. The memory is the host's or
+the tightest memory.max or memory.high of the cgroup fit runs in and every cgroup above it up
+to the cgroup2 mount its mountinfo names, and free memory is the least that the host or any
+such limit leaves, a cgroup's use counted without its page cache, which the kernel takes back
+before it kills. A cgroup2 mount another mount hides is not one fit can reach: inside a cell
+/sys is empty, and the host's memory is all fit can read. fit reads this itself rather than
+through the app's memory budget, so it never loads the source it may be running mutants of.
 A step stopped that way gives no verdict, whoever took the memory, until one of its processes held
 more than twice what was measured before and at least half of the room: that one took it, and the
 step fails. Every worker runs at a low priority, so other work keeps the CPU, and is marked first
@@ -58,6 +59,7 @@ from pathlib import Path
 import cell
 
 FLOOR_SHARE = 0.10
+ROOM_SHARE = 0.5
 FIRST_PEAK_MB = 1024
 READ_EVERY_S = 0.5
 NICE = 10
@@ -100,7 +102,7 @@ def floor_mb(info: dict[str, int]) -> int:
 
 
 def workers(info: dict[str, int], cores: int, peak_mb: int, most: int | None = None) -> int:
-    room = (info["MemAvailable"] - floor_mb(info)) // max(peak_mb, 1)
+    room = int((info["MemAvailable"] - floor_mb(info)) * ROOM_SHARE) // max(peak_mb, 1)
     count = max(1, min(cores, room))
     return count if most is None else min(count, most)
 
