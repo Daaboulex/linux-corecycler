@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,15 +55,6 @@ def fastest(clocks: dict[int, float | None], cpus: Iterable[int]) -> float | Non
     return max((mhz for cpu in cpus if (mhz := clocks.get(cpu)) is not None), default=None)
 
 
-def read_max_frequency(cpu_id: int = 0) -> float | None:
-    """Read the maximum boost frequency for a CPU (MHz)."""
-    path = CPUFREQ_BASE / f"cpu{cpu_id}" / "cpufreq" / "cpuinfo_max_freq"
-    if path.exists():
-        with contextlib.suppress(ValueError, OSError):
-            return int(path.read_text().strip()) / 1000.0
-    return None
-
-
 PLATFORM_PROFILE = Path("/sys/firmware/acpi/platform_profile")
 
 
@@ -92,7 +82,9 @@ class PowerState:
     A setting this machine has no file for is None. A read that fails is "unreadable: <reason>", in the value or,
     per CPU, in split. A setting its CPUs read differently is None and named in split. The scaling maximum is read
     from every CPU that has cpufreq, so it is never absent: one that no CPU could read is None and named in split.
-    ceilings keeps each CPU's own scaling maximum, None where it could not be read.
+    ceilings keeps each CPU's own scaling maximum, None where it could not be read. Boost is each CPU's own policy
+    switch where the kernel has one, as a power profile turns it off under a global switch that still reads on;
+    the global switch only where no CPU has its own.
     """
 
     profile: str | None = None
@@ -149,6 +141,15 @@ def _top(folder: Path) -> float | None:
     return _mhz(top if top.exists() else folder / "cpuinfo_max_freq")
 
 
+def _highest(cpus: list[tuple[int, Path]]) -> float | None:
+    return max((mhz for _, folder in cpus if (mhz := _top(folder)) is not None), default=None)
+
+
+def read_max_frequency() -> float | None:
+    """The highest clock in MHz any CPU can reach, also while boost is off."""
+    return _highest(_cpufreq(CPUFREQ_BASE))
+
+
 def read_power_state(root: Path = CPUFREQ_BASE, profile: Path = PLATFORM_PROFILE) -> PowerState:
     cpus = _cpufreq(root)
     governor, governors = _agreed([(cpu, _text(folder / "scaling_governor")) for cpu, folder in cpus], str)
@@ -157,14 +158,17 @@ def read_power_state(root: Path = CPUFREQ_BASE, profile: Path = PLATFORM_PROFILE
     ceiling, differing = _agreed(ceilings, _shown_mhz)
     if isinstance(ceiling, str):
         ceiling, differing = None, ceiling
-    split = (("governor", governors), ("EPP", epps), ("scaling maximum MHz", differing))
+    boost, boosts = _agreed([(cpu, _text(folder / "boost")) for cpu, folder in cpus], str)
+    if boost is None and boosts is None:
+        boost = _text(root / "cpufreq" / "boost")
+    split = (("governor", governors), ("EPP", epps), ("boost", boosts), ("scaling maximum MHz", differing))
     return PowerState(
         profile=_text(profile),
         governor=governor,
         epp=epp,
-        boost=_text(root / "cpufreq" / "boost"),
+        boost=boost,
         max_mhz=ceiling,
-        top_mhz=max((mhz for _, folder in cpus if (mhz := _top(folder)) is not None), default=None),
+        top_mhz=_highest(cpus),
         split=tuple((name, text) for name, text in split if text is not None),
         ceilings=tuple((cpu, None if isinstance(mhz, str) else mhz) for cpu, mhz in ceilings),
     )

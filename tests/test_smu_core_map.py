@@ -23,12 +23,14 @@ import pytest
 
 from corecycler.smu import driver as drv
 from corecycler.smu.commands import (
+    COMMAND_SETS,
     CPUGeneration,
     get_commands,
 )
 from corecycler.smu.driver import RyzenSMU, SMUResponse, core_map_blocked, physical_ccds
 
 VERMEER = get_commands(CPUGeneration.ZEN3_VERMEER)
+CO_GENERATIONS = [generation for generation, commands in COMMAND_SETS.items() if commands.has_co]
 ZEN5 = get_commands(CPUGeneration.ZEN5_GRANITE_RIDGE)
 CEZANNE = get_commands(CPUGeneration.ZEN3_CEZANNE)
 PHOENIX = get_commands(CPUGeneration.ZEN4_PHOENIX)
@@ -121,7 +123,7 @@ def _mapped_smu(
     ccd_words: tuple[int | None, int | None] | None = None,
     **kw,
 ):
-    smu = RyzenSMU(commands, MagicMock(), **kw)
+    smu = RyzenSMU(commands, MagicMock(), **kw, writes=True)
     silicon = _FakeSilicon(smu, commands, live, smn=smn, ccd_words=ccd_words)
     smu.set_topology(_topo(cores))
     return smu, silicon
@@ -269,10 +271,11 @@ class TestRenumberedHarvested:
         assert smu.core_map == {0: (0, 0), 1: (0, 1), 2: (0, 4), 3: (0, 5), 4: (0, 6), 5: (0, 7)}
         assert silicon.fuse_reads == [_fuse_addr(VERMEER, 0)]
 
-    def test_discovery_sends_no_co_traffic_at_all(self):
-        """The CO read is not a discriminator, so discovery must not use it."""
-        _smu, silicon = _mapped_smu(VERMEER, {c: 0 for c in range(6)}, {0: REPORTED_5600X_LIVE_SLOTS})
-        assert silicon.get_calls == []
+    def test_discovery_maps_from_the_fuse_and_reads_one_co_only_once_the_map_stands(self):
+        """The CO read is not a discriminator, so the map comes from the fuse; the one first read follows it."""
+        smu, silicon = _mapped_smu(VERMEER, {c: 0 for c in range(6)}, {0: REPORTED_5600X_LIVE_SLOTS})
+        assert silicon.fuse_reads == [_fuse_addr(VERMEER, 0)]
+        assert silicon.get_calls == [smu.core_map[0]]
         assert silicon.writes == []
 
     def test_write_lands_on_mapped_slot_and_reads_back(self):
@@ -316,11 +319,12 @@ class TestRenumberedHarvested:
         assert smu.core_map[7] == (0, 7)
         assert smu.core_map[13] == (1, 7)
 
-    def test_mp1_generation_maps_without_touching_its_mailbox(self):
+    def test_an_mp1_generation_sends_its_mailbox_the_one_first_read_and_nothing_else(self):
         smu, silicon = _mapped_smu(VERMEER, {c: 0 for c in range(6)}, {0: REPORTED_5600X_LIVE_SLOTS})
         assert smu._get_cmd_filename() == "mp1_smu_cmd"
         assert smu.core_map is not None
-        assert silicon.get_calls == []
+        assert silicon.get_calls == [(0, 0)]
+        assert silicon.writes == []
 
 
 class TestFuseFailClosed:
@@ -378,7 +382,7 @@ class TestFuseFailClosed:
         assert silicon.fuse_reads == []
 
     def test_cezanne_5600ge_reported_fuse_word_puts_cores_on_slots_2_to_7(self):
-        smu = RyzenSMU(CEZANNE, MagicMock())
+        smu = RyzenSMU(CEZANNE, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, CEZANNE, {0: set(range(2, 8))})
         reads: list[int] = []
 
@@ -397,7 +401,7 @@ class TestFuseFailClosed:
         assert silicon.get_calls[-1] == (0, 2)
 
     def test_cezanne_bare_slot_read_refuses_a_ccd_it_cannot_address(self):
-        smu = RyzenSMU(CEZANNE, MagicMock())
+        smu = RyzenSMU(CEZANNE, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, CEZANNE, {0: set(range(8))})
         assert smu.get_co_offset(8) is None
         assert silicon.get_calls == []
@@ -405,7 +409,7 @@ class TestFuseFailClosed:
         assert silicon.get_calls == [(0, 7)]
 
     def test_cezanne_die_wide_fuse_refuses_a_second_ccd(self):
-        smu = RyzenSMU(CEZANNE, MagicMock())
+        smu = RyzenSMU(CEZANNE, MagicMock(), writes=True)
         _FakeSilicon(smu, CEZANNE, {0: set(range(2, 8))})
         reads: list[int] = []
 
@@ -444,12 +448,12 @@ class TestSmnNodeIO:
 
     def test_read_smn_writes_the_address_and_decodes_the_reply(self, tmp_path):
         (tmp_path / "smn").write_bytes(b"\x00" * 4)
-        smu = RyzenSMU(VERMEER, tmp_path)
+        smu = RyzenSMU(VERMEER, tmp_path, writes=True)
         assert smu.check_smn_readable() == (True, "OK")
         assert smu.read_smn(0x30081D98) == 0x30081D98
 
     def test_missing_smn_node_is_reported_not_guessed(self, tmp_path):
-        smu = RyzenSMU(VERMEER, tmp_path / "ryzen_smu_drv_absent")
+        smu = RyzenSMU(VERMEER, tmp_path / "ryzen_smu_drv_absent", writes=True)
         ok, msg = smu.check_smn_readable()
         assert not ok and "not found" in msg
         assert smu.read_smn(0x30081D98) is None
@@ -457,7 +461,7 @@ class TestSmnNodeIO:
     def test_unwritable_smn_node_names_the_root_only_default(self, tmp_path, monkeypatch):
         (tmp_path / "smn").write_bytes(b"\x00" * 4)
         monkeypatch.setattr(drv.os, "access", lambda *_a, **_k: False)
-        smu = RyzenSMU(VERMEER, tmp_path)
+        smu = RyzenSMU(VERMEER, tmp_path, writes=True)
         ok, msg = smu.check_smn_readable()
         assert not ok
         assert "root-only" in msg and "corecycler group" in msg
@@ -482,7 +486,7 @@ class TestGenerationGating:
     def test_strix_point_keeps_legacy_addressing_untouched(self):
         strix = get_commands(CPUGeneration.ZEN5_STRIX_POINT)
         assert strix is not None and not strix.uniform_8core_ccds
-        smu = RyzenSMU(strix, MagicMock())
+        smu = RyzenSMU(strix, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, strix, {0: set(range(8)), 1: set(range(8))})
         smu.set_topology(_topo({**dict.fromkeys(range(4), 0), **dict.fromkeys(range(8, 16), 1)}))
         assert silicon.fuse_reads == []
@@ -494,7 +498,7 @@ class TestGenerationGating:
     def test_a_strix_point_co_read_out_of_range_refuses_per_core_co_without_a_write(self):
         """PR #21 (chevydan6): an HX 370 on BIOS FA608WV.309 acknowledges the CO read and returns 600."""
         strix = get_commands(CPUGeneration.ZEN5_STRIX_POINT)
-        smu = RyzenSMU(strix, MagicMock())
+        smu = RyzenSMU(strix, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, strix, {0: set(range(8)), 1: set(range(8))})
         silicon.store[(0, 0)] = 600
         smu.set_topology(_topo({**dict.fromkeys(range(4), 0), **dict.fromkeys(range(8, 16), 1)}))
@@ -507,7 +511,7 @@ class TestGenerationGating:
 
     def test_a_failed_strix_point_co_read_refuses_per_core_co(self):
         strix = get_commands(CPUGeneration.ZEN5_STRIX_POINT)
-        smu = RyzenSMU(strix, MagicMock())
+        smu = RyzenSMU(strix, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, strix, {0: set(range(8))})
         sent = []
 
@@ -524,7 +528,7 @@ class TestGenerationGating:
 
     def test_a_strix_point_without_mailbox_access_says_so(self):
         strix = get_commands(CPUGeneration.ZEN5_STRIX_POINT)
-        smu = RyzenSMU(strix, MagicMock())
+        smu = RyzenSMU(strix, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, strix, {0: set(range(8))})
         smu.check_writable = lambda: (False, "no write permission on mp1_smu_cmd")
         smu.set_topology(_topo({c: 0 for c in range(4)}))
@@ -533,26 +537,296 @@ class TestGenerationGating:
 
     def test_the_strix_point_probe_reads_the_lowest_known_core_where_get_co_offset_would(self):
         strix = get_commands(CPUGeneration.ZEN5_STRIX_POINT)
-        smu = RyzenSMU(strix, MagicMock())
+        smu = RyzenSMU(strix, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, strix, {1: set(range(8))})
         silicon.store[(1, 0)] = 600
         smu.set_topology(_topo({8: 1, 9: 1, 10: 1}))
         assert silicon.get_calls == [(1, 0)]
         assert "returned 600" in smu.core_map_error
 
-    @pytest.mark.parametrize("generation", [CPUGeneration.ZEN5_STRIX_HALO, CPUGeneration.ZEN5_GRANITE_RIDGE])
-    def test_only_strix_point_reads_a_co_at_topology_time(self, generation):
+    @pytest.mark.req("SMU.read_first")
+    @pytest.mark.parametrize("generation", CO_GENERATIONS, ids=lambda g: g.name)
+    def test_every_generation_with_a_co_refuses_it_on_a_first_read_no_co_can_hold(self, generation):
+        """Issue #25: a Ryzen AI Max+ 395 answers 525 for every core, whatever was written."""
         commands = get_commands(generation)
-        smu = RyzenSMU(commands, MagicMock())
+        smu = RyzenSMU(commands, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, commands, {0: set(range(8)), 1: set(range(8))})
-        silicon.store[(0, 0)] = 600
+        silicon.store[(0, 0)] = 525
         smu.set_topology(_topo({c: c // 8 for c in range(16)}))
-        assert silicon.get_calls == []
+        low, high = commands.co_range
+        assert f"{generation.name} CO read returned 525, outside {low}..{high}" in smu.core_map_error
+        assert core_map_blocked(smu) == smu.core_map_error
+        assert smu.get_co_offset(1) is None
+        assert smu.set_co_offset(1, -1) is False
+        assert smu.set_all_co(-1) is False
+        assert silicon.writes == []
+        assert silicon.get_calls == [(0, 0)]
+
+    @pytest.mark.req("SMU.read_first")
+    @pytest.mark.parametrize("generation", CO_GENERATIONS, ids=lambda g: g.name)
+    def test_every_generation_with_a_co_reads_its_lowest_core_once_and_leaves_co_usable_on_a_reading(self, generation):
+        commands = get_commands(generation)
+        smu = RyzenSMU(commands, MagicMock(), writes=True)
+        silicon = _FakeSilicon(smu, commands, {0: set(range(8)), 1: set(range(8))})
+        silicon.store[(0, 0)] = commands.co_range[0]
+        smu.set_topology(_topo({c: c // 8 for c in range(16)}))
+        assert silicon.get_calls == [(0, 0)]
         assert smu.core_map_error is None
+        assert smu.get_co_offset(0) == commands.co_range[0]
+
+    @pytest.mark.req("SMU.read_first")
+    def test_a_first_read_no_co_can_hold_is_logged_once_as_an_error_and_a_reading_logs_none(self, caplog):
+        cores = {c: c // 8 for c in range(16)}
+        live = {0: set(range(8)), 1: set(range(8))}
+        refused = RyzenSMU(ZEN5, MagicMock(), writes=True)
+        _FakeSilicon(refused, ZEN5, live).store[(0, 0)] = 525
+        with caplog.at_level(logging.ERROR):
+            refused.set_topology(_topo(cores))
+        said = [record.getMessage() for record in caplog.records]
+        assert said.count(f"Per-core CO unavailable: {refused.core_map_error}") == 1
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            usable, _ = _mapped_smu(ZEN5, cores, live)
+            assert usable.get_co_offset(0) == 0
+        assert (usable.core_map_error, caplog.records) == (None, [])
+
+    @pytest.mark.req("SMU.read_first")
+    def test_an_undiscoverable_core_map_is_logged_as_an_error_naming_why(self, caplog):
+        with caplog.at_level(logging.ERROR):
+            smu, _ = _mapped_smu(VERMEER, dict.fromkeys(range(6), 0), {0: set(range(8))})
+        assert f"SMU core mapping unavailable: {smu.core_map_error}" in [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize(
+        ("online", "hinted"),
+        [(True, False), (None, False), (False, True)],
+        ids=["every CPU online", "a topology that does not say", "a CPU offline"],
+    )
+    def test_only_a_machine_with_a_cpu_offline_is_told_to_online_its_cores(self, online, hinted):
+        topo = _topo(dict.fromkeys(range(6), 0))
+        if online is None:
+            del topo.cpus_all_online
+        else:
+            topo.cpus_all_online = online
+        smu = RyzenSMU(VERMEER, MagicMock(), writes=True)
+        _FakeSilicon(smu, VERMEER, {0: set(range(8))})
+        smu.set_topology(topo)
+        assert "disagrees with the OS" in smu.core_map_error
+        assert ("online all cores" in smu.core_map_error) is hinted
+
+    @pytest.mark.req("SMU.read_first")
+    def test_the_core_map_stands_for_the_sensors_when_only_the_first_read_gives_no_reading(self):
+        smu = RyzenSMU(VERMEER, MagicMock(), writes=True)
+        silicon = _FakeSilicon(smu, VERMEER, {0: REPORTED_5600X_LIVE_SLOTS})
+        silicon.store[(0, 0)] = 600
+        topo = _topo({c: 0 for c in range(6)})
+        smu.set_topology(topo)
+        assert "CO read returned 600" in smu.core_map_error
+        assert smu.core_map == {0: (0, 0), 1: (0, 1), 2: (0, 4), 3: (0, 5), 4: (0, 6), 5: (0, 7)}
+        assert physical_ccds(smu, topo) == dict.fromkeys(range(6), 0)
+        assert silicon.writes == []
+
+    @pytest.mark.req("SMU.read_first")
+    @pytest.mark.parametrize("held", [525, -200], ids=["above the range", "below the range"])
+    def test_a_core_that_gives_no_reading_is_never_written_while_its_neighbour_is(self, held, caplog):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        silicon.store[(0, 3)] = held
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_co_offset(3, -5) is False
+            assert smu.get_co_offset(3) is None
+        assert f"CO read returned {held}, outside -50..10" in caplog.text
+        assert "CO write refused for core 3, which gives no reading: " in caplog.text
+        assert smu.set_co_offset(2, -5) is True
+        assert silicon.writes == [(0, 2, -5)]
+        assert smu.core_map_error is None
+
+    @pytest.mark.req("SMU.read_first")
+    def test_one_core_without_a_reading_stops_a_write_to_all_before_it_is_sent(self, caplog):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        silicon.store[(0, 6)] = 525
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+        assert "set_all_co refused: nothing is written while core [6] gives no reading" in caplog.text
+        assert -3 not in silicon.store.values()
+        silicon.store[(0, 6)] = 0
+        assert smu.set_all_co(-3) is True
+        assert set(silicon.store.values()) == {-3}
+
+    @pytest.mark.req("SMU.read_first")
+    def test_a_read_at_either_end_of_the_range_is_a_reading(self):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        silicon.store[(0, 1)], silicon.store[(0, 2)] = ZEN5.co_range
+        assert (smu.get_co_offset(1), smu.get_co_offset(2)) == ZEN5.co_range
+        assert smu.set_co_offset(1, -4) is True
+
+    @pytest.mark.req("SMU.read_first")
+    def test_the_first_read_of_a_mapped_cpu_goes_to_the_address_the_map_gives_its_lowest_core(self):
+        smu, silicon = _mapped_smu(
+            VERMEER, dict.fromkeys(range(6), 0), {1: REPORTED_5600X_LIVE_SLOTS}, ccd_words=PR23_5600X_CCD_WORDS
+        )
+        assert smu.core_map[0] == (1, 0)
+        assert silicon.get_calls == [(1, 0)]
+        assert smu.core_map_error is None
+
+    @pytest.mark.req("SMU.read_first")
+    def test_an_answer_no_co_can_hold_is_logged_with_its_value_and_a_failed_read_is_not(self, caplog):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        silicon.store[(0, 3)] = 525
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.get_co_offset(3) is None
+        assert "CO read refused for core 3: CO read returned 525, outside -50..10" in caplog.text
+        caplog.clear()
+        failed = SMUResponse(success=False, args=(0,) * 6, raw=b"")
+        smu._send_command = smu._send_rsmu_command = lambda cmd, args=(0,) * 6: failed
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.get_co_offset(2) is None
+        assert caplog.text == ""
+
+    @pytest.mark.req("SMU.read_first")
+    def test_a_write_to_all_the_smu_rejects_after_every_core_read_fails_and_reads_nothing_back(self, caplog):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        answers = silicon._send
+        sent = []
+
+        def rejects_the_write(cmd, args=(0,) * 6):
+            sent.append(cmd)
+            if cmd == ZEN5.set_all_co_cmd:
+                return SMUResponse(success=False, args=(0,) * 6, raw=b"")
+            return answers(cmd, args)
+
+        smu._send_command = smu._send_rsmu_command = rejects_the_write
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+        assert sent == [ZEN5.get_co_cmd] * 8 + [ZEN5.set_all_co_cmd]
+        assert "SMU rejected set_all_co with value -3" in caplog.text
+        assert -3 not in silicon.store.values()
+
+    @staticmethod
+    def _eight_cores(after_the_write_to_all=None, to_a_core=None):
+        smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+        answers = silicon._send
+        sent = []
+
+        def send(cmd, args=(0,) * 6):
+            sent.append(cmd)
+            if cmd == ZEN5.set_co_cmd and to_a_core is not None:
+                return to_a_core(silicon, args)
+            answered = answers(cmd, args)
+            if cmd == ZEN5.set_all_co_cmd and after_the_write_to_all is not None:
+                after_the_write_to_all(silicon)
+            return answered
+
+        smu._send_command = smu._send_rsmu_command = send
+        return smu, silicon, sent
+
+    @pytest.mark.req("SMU.bulk_proof")
+    def test_a_write_to_all_every_core_reads_back_is_proven_core_by_core(self):
+        smu, silicon, sent = self._eight_cores()
+        assert smu.set_all_co(-3) is True
+        assert sent == [ZEN5.get_co_cmd] * 8 + [ZEN5.set_all_co_cmd] + [ZEN5.get_co_cmd] * 8
+        assert silicon.get_calls[-8:] == [(0, slot) for slot in range(8)]
+        assert smu.reset_all_co() is True
+        assert set(silicon.store.values()) == {0}
+
+    @pytest.mark.req("SMU.bulk_proof")
+    @pytest.mark.parametrize("core", [1, 5, 7])
+    def test_a_write_to_all_that_one_core_did_not_take_is_not_proven_whichever_core_it_is(self, caplog, core):
+        smu, _silicon, sent = self._eight_cores(lambda silicon: silicon.store.update({(0, core): 2}))
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+        assert sent == [ZEN5.get_co_cmd] * 8 + [ZEN5.set_all_co_cmd] + [ZEN5.get_co_cmd] * 8
+        assert f"set_all_co unproven: wrote -3, cores read back {{{core}: 2}}" in caplog.text
+
+    @pytest.mark.req("SMU.bulk_proof")
+    def test_a_write_to_all_after_which_a_core_gives_no_reading_is_not_proven(self, caplog):
+        smu, _silicon, _sent = self._eight_cores(lambda silicon: silicon.store.update({(0, 6): 525}))
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+        assert "set_all_co unproven: wrote -3, cores read back {6: None}" in caplog.text
+
+    @pytest.mark.req("SMU.bulk_proof")
+    def test_a_write_to_all_the_smu_acknowledges_and_applies_to_no_core_names_every_core(self, caplog):
+        smu, _silicon, _sent = self._eight_cores(lambda silicon: silicon.store.update(dict.fromkeys(silicon.store, 4)))
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+        assert "cores read back {0: 4, 1: 4, 2: 4, 3: 4, 4: 4, 5: 4, 6: 4, 7: 4}" in caplog.text
+
+    @pytest.mark.req("SMU.bulk_proof")
+    def test_a_write_to_all_is_refused_and_not_sent_without_a_topology_that_names_the_cores(self, caplog):
+        smu = RyzenSMU(ZEN5, MagicMock(), writes=True)
+        silicon = _FakeSilicon(smu, ZEN5, {0: set(range(8))})
+        sent = []
+        smu._send_command = smu._send_rsmu_command = lambda cmd, args=(0,) * 6: (
+            sent.append(cmd) or silicon._send(cmd, args)
+        )
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.set_all_co(-3) is False
+            assert smu.reset_all_co() is False
+        assert sent == []
+        assert "set_all_co refused: no topology names the cores to prove" in caplog.text
+
+    @pytest.mark.req("SMU.put_back")
+    def test_remembered_values_go_back_also_to_a_core_that_gives_no_reading(self):
+        smu, silicon, _sent = self._eight_cores()
+        silicon.store.update({(0, core): -7 for core in range(8)})
+        assert smu.backup_co_offsets(8) == dict.fromkeys(range(8), -7)
+        silicon.store[(0, 3)] = 525
+        assert smu.get_co_offset(3) is None
+        assert smu.restore_co_offsets() == (True, [])
+        assert silicon.store[(0, 3)] == -7
+
+    @pytest.mark.req("SMU.put_back")
+    def test_putting_a_core_back_needs_no_reading_first_and_counts_once_the_core_reads_the_value(self):
+        smu, silicon, _sent = self._eight_cores()
+        silicon.store[(0, 3)] = 525
+        assert smu.get_co_offset(3) is None
+        assert smu.set_co_offset(3, 0) is False
+        assert silicon.writes == []
+        assert smu.put_back_co_offset(3, 0) is True
+        assert silicon.writes == [(0, 3, 0)]
+        assert smu.get_co_offset(3) == 0
+
+    @pytest.mark.req("SMU.put_back")
+    @pytest.mark.parametrize(("left", "read"), [(525, "None"), (-7, "-7")])
+    def test_putting_a_core_back_is_not_claimed_when_the_core_then_reads_nothing_or_another_value(
+        self, caplog, left, read
+    ):
+        def acknowledged_only(silicon, args):
+            silicon.store[(0, 3)] = left
+            return SMUResponse(success=True, args=(0,) * 6, raw=b"")
+
+        smu, silicon, _sent = self._eight_cores(to_a_core=acknowledged_only)
+        silicon.store[(0, 3)] = 525
+        with caplog.at_level(logging.ERROR, logger="corecycler.smu.driver"):
+            assert smu.put_back_co_offset(3, 0) is False
+        assert f"CO read-back mismatch for core 3: wrote 0, read back {read}" in caplog.text
+
+    @pytest.mark.req("SMU.put_back")
+    def test_putting_a_core_back_the_smu_rejects_is_not_claimed(self):
+        rejected = SMUResponse(success=False, args=(0,) * 6, raw=b"")
+        smu, silicon, _sent = self._eight_cores(to_a_core=lambda silicon, args: rejected)
+        silicon.store[(0, 3)] = 525
+        assert smu.put_back_co_offset(3, 0) is False
+
+    @pytest.mark.req("SMU.put_back")
+    def test_putting_a_core_back_keeps_every_refusal_but_the_reading_first(self):
+        smu, silicon, sent = self._eight_cores()
+        with pytest.raises(ValueError, match="out of range"):
+            smu.put_back_co_offset(3, 99)
+        assert smu.put_back_co_offset(42, 0) is False
+        smu.check_writable = lambda: (False, "denied")
+        assert smu.put_back_co_offset(3, 0) is False
+        assert ZEN5.set_co_cmd not in sent
+        blocked = RyzenSMU(ZEN5, MagicMock(), writes=True)
+        board = _FakeSilicon(blocked, ZEN5, {0: set(range(8))})
+        board.store[(0, 0)] = 525
+        blocked.set_topology(_topo({c: 0 for c in range(8)}))
+        assert blocked.core_map_error is not None
+        assert blocked.put_back_co_offset(1, 0) is False
+        assert board.writes == []
 
     def test_zen2_has_no_co_and_no_map(self):
         matisse = get_commands(CPUGeneration.ZEN2_MATISSE)
-        smu = RyzenSMU(matisse, MagicMock())
+        smu = RyzenSMU(matisse, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, matisse, {})
         smu.set_topology(_topo({c: 0 for c in range(6)}))
         assert silicon.fuse_reads == []
@@ -561,7 +835,7 @@ class TestGenerationGating:
         assert smu.get_co_offset(0) is None
 
     def test_dense_l3_group_falls_back_to_legacy(self):
-        smu = RyzenSMU(ZEN5, MagicMock())
+        smu = RyzenSMU(ZEN5, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, ZEN5, {0: set(range(8))})
         smu.set_topology(_topo({c: 0 for c in range(12)}))
         assert silicon.fuse_reads == []
@@ -581,7 +855,7 @@ class TestKnownCoreDomain:
         assert (0, 2) not in silicon.get_calls
 
     def test_get_all_without_topology_keeps_range_fallback(self):
-        smu = RyzenSMU(ZEN5, MagicMock())
+        smu = RyzenSMU(ZEN5, MagicMock(), writes=True)
         _FakeSilicon(smu, ZEN5, {0: set(range(8))})
         offsets = smu.get_all_co_offsets(3)
         assert set(offsets) == {0, 1, 2}
@@ -606,7 +880,7 @@ class TestKnownCoreDomain:
 
 class TestNoL3Grouping:
     def test_window_grouping_reads_the_window_ccd_fuse(self):
-        smu = RyzenSMU(VERMEER, MagicMock())
+        smu = RyzenSMU(VERMEER, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, VERMEER, {0: REPORTED_5600X_LIVE_SLOTS})
         topo = MagicMock()
         topo.cores = {c: MagicMock(ccd=None) for c in range(6)}
@@ -616,7 +890,7 @@ class TestNoL3Grouping:
         assert silicon.fuse_reads == [_fuse_addr(VERMEER, 0)]
 
     def test_empty_topology_keeps_legacy_behaviour(self):
-        smu = RyzenSMU(VERMEER, MagicMock())
+        smu = RyzenSMU(VERMEER, MagicMock(), writes=True)
         _FakeSilicon(smu, VERMEER, {0: set(range(8))})
         topo = MagicMock()
         topo.cores = {}
@@ -646,7 +920,7 @@ class TestCliRefusal:
 
 class TestOfflineCpusDisableGapProof:
     def test_offline_with_vanished_core_reads_the_fuse_and_refuses(self):
-        smu = RyzenSMU(ZEN5, MagicMock())
+        smu = RyzenSMU(ZEN5, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, ZEN5, {0: set(range(8))})
         topo = _topo({c: 0 for c in (0, 1, 2, 4, 5, 6, 7)})
         topo.cpus_all_online = False
@@ -656,7 +930,7 @@ class TestOfflineCpusDisableGapProof:
         assert silicon.fuse_reads == [_fuse_addr(ZEN5, 0)]
 
     def test_offline_but_fuse_matches_still_maps(self):
-        smu = RyzenSMU(VERMEER, MagicMock())
+        smu = RyzenSMU(VERMEER, MagicMock(), writes=True)
         _FakeSilicon(smu, VERMEER, {0: REPORTED_5600X_LIVE_SLOTS})
         topo = _topo({c: 0 for c in (0, 1, 4, 5, 6, 7)})
         topo.cpus_all_online = False
@@ -665,7 +939,7 @@ class TestOfflineCpusDisableGapProof:
         assert smu.core_map == {0: (0, 0), 1: (0, 1), 4: (0, 4), 5: (0, 5), 6: (0, 6), 7: (0, 7)}
 
     def test_fully_online_gap_machine_still_skips_the_fuse(self):
-        smu = RyzenSMU(ZEN5, MagicMock())
+        smu = RyzenSMU(ZEN5, MagicMock(), writes=True)
         silicon = _FakeSilicon(smu, ZEN5, {})
         topo = _topo({c: 0 for c in (0, 1, 2, 4, 5, 6, 7)})
         topo.cpus_all_online = True
@@ -695,3 +969,16 @@ class TestPerCcdCompactionIsResolvedByFuse:
         assert smu.core_map_error is None
         assert silicon.fuse_reads == []
         assert smu.core_map[15] == (1, 7)
+
+
+@pytest.mark.parametrize("writes", [False, True])
+def test_the_tuner_driver_opens_the_smu_to_write_only_when_asked(monkeypatch, writes):
+    from corecycler.engine.topology import CPUTopology, PhysicalCore
+    from corecycler.tuner import live_hw
+
+    monkeypatch.setattr(drv.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(live_hw, "core_map_blocked", lambda smu: None)
+    topo = CPUTopology(model_name="AMD Ryzen 9 9950X3D 16-Core Processor", family=26, model=0x44)
+    topo.cores = {cid: PhysicalCore(core_id=cid, ccd=cid // 8, ccx=None, logical_cpus=(cid,)) for cid in range(16)}
+    built = live_hw.build_smu(topo, writes=writes) if writes else live_hw.build_smu(topo)
+    assert built.writes is writes

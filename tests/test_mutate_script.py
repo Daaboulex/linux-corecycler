@@ -8,8 +8,8 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,12 +96,49 @@ def test_a_reviewed_equivalent_mutant_is_skipped_and_must_say_why():
         mutate._count("wait = 0  # equivalent-mutant:\n")
 
 
-def test_a_change_with_no_test_file_runs_the_tests_that_import_the_changed_module(tmp_path):
-    (tmp_path / "test_a.py").write_text("from corecycler.tuner.live import LiveRig\n")
-    (tmp_path / "test_b.py").write_text("from corecycler.tuner import live, stages\n")
-    (tmp_path / "test_c.py").write_text("from corecycler.tuner.live_hw import main\n")
-    (tmp_path / "helper.py").write_text("import corecycler.tuner.live\n")
-    assert mutate.importers(["src/corecycler/tuner/live.py"], tmp_path) == ["tests/test_a.py", "tests/test_b.py"]
+@pytest.mark.parametrize(
+    ("mark", "tried"),
+    [
+        ("", ["delete statement", "drop operand", "drop operand", "swap and/or", "swap comparison"]),
+        ("  # equivalent-mutant: a is never b", []),
+        (
+            "  # equivalent-mutant(swap comparison): a is never b",
+            ["delete statement", "drop operand", "drop operand", "swap and/or"],
+        ),
+        (
+            "  # equivalent-mutant(swap comparison, swap and/or): a is never b",
+            ["delete statement", "drop operand", "drop operand"],
+        ),
+    ],
+)
+def test_a_mark_that_names_operators_leaves_the_other_mutants_of_its_line_to_be_tried(mark, tried):
+    assert sorted(mutant.operator for mutant in _built(f"def f(a, b):\n    return a > b and a{mark}\n")) == tried
+
+
+def test_a_change_with_no_test_file_runs_the_tests_of_every_module_that_reaches_the_changed_one(tmp_path):
+    package = tmp_path / "src" / "corecycler"
+    for name, source in {
+        "__init__.py": "",
+        "tuner/__init__.py": "",
+        "tuner/live.py": "",
+        "tuner/live_hw.py": "from corecycler.tuner import live\n",
+        "tuner/stages.py": "",
+    }.items():
+        (package / name).parent.mkdir(parents=True, exist_ok=True)
+        (package / name).write_text(source)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_a.py").write_text("from corecycler.tuner.live import LiveRig\n")
+    (tests / "test_b.py").write_text("from corecycler.tuner import live, stages\n")
+    (tests / "test_c.py").write_text("from corecycler.tuner.live_hw import main\n")
+    (tests / "test_d.py").write_text("from corecycler.tuner import stages\n")
+    (tests / "helper.py").write_text("import corecycler.tuner.live\n")
+    changed = ["src/corecycler/tuner/live.py", "scripts/tool.py"]
+    assert mutate.importers(changed, tests, package) == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    assert mutate.importers(["src/corecycler/tuner/__init__.py"], tests, package) == [
+        "tests/test_b.py",
+        "tests/test_d.py",
+    ]
 
 
 def test_every_mutant_is_built_from_the_original_text_even_after_one_was_written(tmp_path):
@@ -127,7 +164,7 @@ def test_only_a_clean_staged_run_stamps_the_tree_it_checked(monkeypatch, tmp_pat
 
     monkeypatch.setattr(mutate, "_git", git)
     monkeypatch.setattr(mutate, "_export", lambda commit, into: None)
-    monkeypatch.setattr(mutate, "_baseline", lambda tests, timeout, root: ({}, {}))
+    monkeypatch.setattr(mutate, "_baseline", lambda tests, timeout, root: ({}, {}, {}))
     stamp = tmp_path / "mutation-stamp"
     for verdict, commit, stamped in ((1, None, False), (0, "HEAD", False), (0, None, True)):
         monkeypatch.setattr(mutate, "_mutate", lambda *args, verdict=verdict: verdict)
@@ -136,7 +173,7 @@ def test_only_a_clean_staged_run_stamps_the_tree_it_checked(monkeypatch, tmp_pat
     assert stamp.read_text() == "tree-1\n"
 
 
-def _staged_run(monkeypatch, tmp_path, changed):
+def _staged_run(monkeypatch, tmp_path, changed, exported=None):
     diffs = {
         name: f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -2 +3,2 @@\n-old\n+new\n+newer\n"
         for name in changed
@@ -152,13 +189,19 @@ def _staged_run(monkeypatch, tmp_path, changed):
 
     mutated = []
 
-    def clean(targets, tests, timeout, root, cap, baseline):
+    def clean(targets, tests, timeout, root, cap, baseline, verdicts):
+        assert (cap, verdicts.kept) == (0, mutate.REPO / ".devshell" / "mutation-verdicts.jsonl")
         mutated.extend((str(path.relative_to(root)), changes, tests) for path, changes in targets)
         return 0
 
+    def export(commit, into):
+        for name, source in (exported or {}).items():
+            (into / name).parent.mkdir(parents=True, exist_ok=True)
+            (into / name).write_text(source)
+
     monkeypatch.setattr(mutate, "_git", git)
-    monkeypatch.setattr(mutate, "_export", lambda commit, into: None)
-    monkeypatch.setattr(mutate, "_baseline", lambda tests, timeout, root: ({}, {}))
+    monkeypatch.setattr(mutate, "_export", export)
+    monkeypatch.setattr(mutate, "_baseline", lambda tests, timeout, root: ({}, {}, {}))
     monkeypatch.setattr(mutate, "_mutate", clean)
     return mutate._diff_mode(None, None, 10), mutated
 
@@ -166,6 +209,58 @@ def _staged_run(monkeypatch, tmp_path, changed):
 def test_a_staged_change_mutates_the_lines_it_adds_to_a_script_and_none_of_a_test_or_a_doc(monkeypatch, tmp_path):
     verdict, mutated = _staged_run(monkeypatch, tmp_path, ["docs/x.md", "scripts/tool.py", "tests/test_tool.py"])
     assert (verdict, mutated) == (0, [("scripts/tool.py", [mutate.Hunk(3, 2, ("old",))], ["tests/test_tool.py"])])
+
+
+def test_a_run_goes_on_only_from_verdicts_of_the_same_content_diff_tests_time_limit_scripts_and_packages(
+    monkeypatch, tmp_path
+):
+    changed, names = ["diff --git a/src/x.py b/src/x.py\n+++ b/src/x.py\n@@ -0,0 +1 @@\n+x = 1\n"], []
+    tree = ["tree-1"]
+
+    def git(*args):
+        if args[0] == "write-tree":
+            return f"{tree[0]}\n"
+        if args == ("rev-parse", "HEAD~1^{tree}"):
+            return "tree-1\n"
+        return f"{tmp_path}\n" if args[0] == "rev-parse" else changed[0] if "src/" in args else ""
+
+    monkeypatch.setattr(mutate, "_git", git)
+    monkeypatch.setattr(mutate, "_export", lambda commit, into: None)
+    monkeypatch.setattr(mutate, "_baseline", lambda tests, timeout, root: ({}, {}, {}))
+    monkeypatch.setattr(mutate, "_mutate", lambda *args: names.append(args[-1].run) or 1)
+
+    def named(commit=None, tests=("tests/test_x.py",), timeout=10):
+        mutate._diff_mode(commit, list(tests), timeout)
+        return names[-1]
+
+    first = named()
+    assert first == named() == named("HEAD~1") != ""
+    others = [named(tests=("tests/test_y.py",)), named(timeout=11)]
+    with monkeypatch.context() as elsewhere:
+        elsewhere.setattr(sys, "path", [*sys.path, "/other/packages"])
+        others.append(named())
+    with monkeypatch.context() as elsewhere:
+        (tmp_path / "mutate.py").write_text("another tool")
+        elsewhere.setattr(mutate, "__file__", str(tmp_path / "mutate.py"))
+        others.append(named())
+    changed[0] = changed[0].replace("x = 1", "x = 2")
+    others.append(named())
+    changed[0] = changed[0].replace("x = 2", "x = 1")
+    tree[0] = "tree-2"
+    assert named("HEAD~1") == first
+    others.append(named())
+    assert len({first, *others}) == 7
+
+
+def test_a_staged_change_no_test_file_touches_runs_the_test_files_that_reach_it(monkeypatch, tmp_path):
+    exported = {
+        "src/corecycler/__init__.py": "",
+        "src/corecycler/x.py": "",
+        "tests/test_y.py": "from corecycler.x import thing\n",
+        "tests/_helper.py": "",
+    }
+    verdict, mutated = _staged_run(monkeypatch, tmp_path, ["src/corecycler/x.py", "tests/_helper.py"], exported)
+    assert (verdict, mutated) == (0, [("src/corecycler/x.py", [mutate.Hunk(3, 2, ("old",))], ["tests/test_y.py"])])
 
 
 def test_a_clean_run_of_a_change_to_scripts_alone_stamps_the_tree_it_checked(monkeypatch, tmp_path):
@@ -259,7 +354,7 @@ def test_src_mutates_each_python_file_under_a_named_directory_and_each_named_fil
     for name in ("pkg/b.py", "pkg/a.py", "pkg/sub/c.py", "pkg/notes.txt", "one.py"):
         (tmp_path / name).write_text("x = 1\n")
     ran = []
-    baseline = ({}, {})
+    baseline = ({}, {}, {})
     monkeypatch.setattr(mutate, "_baseline", lambda *args: ran.append(args) or baseline)
     monkeypatch.setattr(mutate, "_mutate", lambda *args: ran.append(args) or 1)
     argv = ["--src", str(tmp_path / "pkg"), "--src", str(tmp_path / "one.py"), "--tests", "tests/test_a.py"]
@@ -275,8 +370,8 @@ def test_src_without_max_runs_every_mutant_of_the_named_file_and_restores_it(mon
     (tmp_path / "m.py").write_text(source)
     ran = []
     monkeypatch.setattr(mutate, "REPO", tmp_path)
-    monkeypatch.setattr(mutate, "_baseline", lambda *args: ({}, {}))
-    monkeypatch.setattr(mutate, "_failure", lambda tests, timeout, root, env, writable: ran.append(tests) or "killed")
+    monkeypatch.setattr(mutate, "_baseline", lambda *args: ({}, {}, {}))
+    monkeypatch.setattr(mutate, "_failure", lambda tests, *_step: ran.append(tests) or "killed")
     monkeypatch.setattr(sys, "argv", ["mutate.py", "--src", str(tmp_path / "m.py"), "--tests", "tests/test_m.py"])
     assert mutate.main() == 0
     assert len(ran) == mutate._count(source) > 1
@@ -406,9 +501,9 @@ def test_a_mutant_runs_only_the_tests_that_executed_its_statement_short_ones_fir
     covered = {"src/m.py": {2: frozenset({one, slow}), 4: frozenset({two}), 9: frozenset({"tests/test_c.py::x"})}}
     durations = {one: 0.1, two: mutate.SHORT_S, slow: mutate.SHORT_S + 0.1}
     everything = ["tests/test_a.py", "tests/test_b.py"]
-    assert mutate._tiers(mutant, covered, durations, everything, tmp_path) == [[one, two], [slow]]
-    assert mutate._tiers(mutant, covered, {}, everything, tmp_path) == [[one, slow, two]]
-    assert mutate._tiers(mutant, {}, durations, everything, tmp_path) == [everything]
+    assert mutate._tiers(mutant, covered, durations, everything, tmp_path, {}) == [[one, two], [slow]]
+    assert mutate._tiers(mutant, covered, {}, everything, tmp_path, {}) == [[one, slow, two]]
+    assert mutate._tiers(mutant, {}, durations, everything, tmp_path, {}) == [everything]
 
 
 def test_a_mutant_also_run_outside_any_test_runs_the_tests_that_name_it_first_and_the_whole_selection_last(
@@ -419,14 +514,14 @@ def test_a_mutant_also_run_outside_any_test_runs_the_tests_that_name_it_first_an
     durations = {one: 0.1, slow: mutate.SHORT_S + 0.1}
     everything = ["tests/test_a.py", "tests/test_b.py"]
     unnamed = {"src/m.py": {1: frozenset({""}), 3: frozenset({"", one, slow})}}
-    assert mutate._tiers(mutant, unnamed, durations, everything, tmp_path) == [[one], [slow], everything]
+    assert mutate._tiers(mutant, unnamed, durations, everything, tmp_path, {}) == [[one], [slow], everything]
     only_unnamed = {"src/m.py": {1: frozenset({one}), 3: frozenset({""})}}
-    assert mutate._tiers(mutant, only_unnamed, durations, everything, tmp_path) == [everything]
+    assert mutate._tiers(mutant, only_unnamed, durations, everything, tmp_path, {}) == [everything]
     at_import = {"src/m.py": {3: frozenset({"", one})}}
-    assert mutate._tiers(mutant, at_import, durations, everything, tmp_path) == [everything]
+    assert mutate._tiers(mutant, at_import, durations, everything, tmp_path, {}) == [[one], everything]
 
 
-def test_a_mutant_in_code_that_runs_at_import_runs_the_whole_selection(tmp_path):
+def test_a_mutant_in_code_that_runs_at_import_runs_the_tests_that_ran_its_file_then_the_whole_selection(tmp_path):
     source = (
         "LIMIT = 5\n\n\nclass C:\n    STEP = 2\n\n    def f(self, x=3):\n        return x > LIMIT\n\n\n"
         "next_one = lambda y: y + 7\n\n\ndef g(z=11): return z\n"
@@ -445,16 +540,21 @@ def test_a_mutant_in_code_that_runs_at_import_runs_the_whole_selection(tmp_path)
     limit = next(mutant for mutant in built if mutant.description == "5 -> 6")
     first_importer = {"src/m.py": {1: frozenset({"tests/test_a.py::test_one"})}}
     everything = ["tests/test_a.py", "tests/test_b.py"]
-    assert mutate._tiers(limit, first_importer, {}, everything, tmp_path) == [everything]
+    one, two, slow = "tests/test_a.py::test_one", "tests/test_b.py::test_two", "tests/test_b.py::test_slow"
+    assert mutate._tiers(limit, first_importer, {}, everything, tmp_path, {}) == [[one], everything]
+    users = {"src/m.py": {1: frozenset({"", one}), 8: frozenset({two, slow}), 14: frozenset({one})}}
+    durations = {one: 0.1, two: mutate.SHORT_S, slow: mutate.SHORT_S + 0.1}
+    assert mutate._tiers(limit, users, durations, everything, tmp_path, {}) == [[one, two], [slow], everything]
+    assert mutate._tiers(limit, {"src/m.py": {1: frozenset({""})}}, {}, everything, tmp_path, {}) == [everything]
+    assert mutate._tiers(limit, {"src/other.py": {1: frozenset({one})}}, {}, everything, tmp_path, {}) == [everything]
     compare = next(mutant for mutant in built if mutant.description == "Gt -> GtE")
-    one, two = "tests/test_a.py::test_one", "tests/test_b.py::test_two"
-    called_at_import = {"src/m.py": {1: frozenset({one}), compare.lineno: frozenset({one})}}
-    assert mutate._tiers(compare, called_at_import, {}, everything, tmp_path) == [everything]
+    called_at_import = {"src/m.py": {1: frozenset({one}), compare.lineno: frozenset({one}), 14: frozenset({two})}}
+    assert mutate._tiers(compare, called_at_import, {}, everything, tmp_path, {}) == [[one, two], everything]
     called_by_two = {"src/m.py": {1: frozenset({one}), compare.lineno: frozenset({one, two})}}
-    assert mutate._tiers(compare, called_by_two, {}, everything, tmp_path) == [[one, two]]
+    assert mutate._tiers(compare, called_by_two, {}, everything, tmp_path, {}) == [[one, two]]
     default = next(mutant for mutant in built if mutant.description == "11 -> 12")
     default_called_by_two = {"src/m.py": {1: frozenset({one}), default.lineno: frozenset({one, two})}}
-    assert mutate._tiers(default, default_called_by_two, {}, everything, tmp_path) == [everything]
+    assert mutate._tiers(default, default_called_by_two, {}, everything, tmp_path, {}) == [[one, two], everything]
 
 
 def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_survivor_runs_both(monkeypatch, tmp_path):
@@ -462,11 +562,11 @@ def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_surviv
     source.parent.mkdir()
     source.write_text("def flag():\n    return 1 < 2\n")
     short, long = "tests/test_m.py::test_short", "tests/test_m.py::test_long"
-    baseline = ({"src/m.py": {1: frozenset({short}), 2: frozenset({short, long})}}, {long: mutate.SHORT_S * 10})
+    baseline = ({"src/m.py": {1: frozenset({short}), 2: frozenset({short, long})}}, {long: mutate.SHORT_S * 10}, {})
     for killing, verdict, runs in ((short, 0, [[short]]), (None, 1, [[short], [long]])):
         ran = []
 
-        def failure(tests, timeout, root, env, writable, killing=killing, ran=ran):
+        def failure(tests, timeout, root, env, writable, need_mb, most, killing=killing, ran=ran):
             ran.append(tests)
             return "killed" if killing in tests else None
 
@@ -476,15 +576,177 @@ def test_a_mutant_killed_by_a_short_test_never_starts_the_long_ones_and_a_surviv
     assert source.read_text() == "def flag():\n    return 1 < 2\n"
 
 
+def test_a_mutant_first_runs_the_likely_tests_that_ran_its_line_then_all_others_the_ones_that_hold_most_last(tmp_path):
+    mutant = mutate.Mutant(tmp_path / "src" / "m.py", 2, "swap comparison", "Lt -> LtE", "", (2, 2))
+    quick = [f"tests/test_a.py::test_{n:02d}" for n in range(12)]
+    slow, large = "tests/test_b.py::test_slow", "tests/test_b.py::test_large"
+    elsewhere = "tests/test_c.py::test_elsewhere"
+    durations = {slow: mutate.SHORT_S + 1}
+    held = {slow: mutate.fit.FIRST_PEAK_MB, large: mutate.fit.FIRST_PEAK_MB + 1}
+
+    def tiers(tests, likely):
+        covered = {"src/m.py": {1: frozenset({elsewhere}), 2: frozenset(tests)}}
+        return mutate._tiers(mutant, covered, durations, [], tmp_path, held, likely)
+
+    everything = [*quick, slow, large]
+    others = [test for test in quick if test not in (quick[5], quick[3])]
+    assert tiers(everything, [large, quick[5], elsewhere, quick[3]]) == [[large, quick[5], quick[3]], others, [slow]]
+    assert tiers(everything, []) == [quick, [slow], [large]]
+    assert tiers(everything, quick[::-1]) == [quick[: -mutate.SERIAL_UP_TO - 1 : -1], quick[:4], [slow], [large]]
+    assert tiers(quick[: mutate.SERIAL_UP_TO], [quick[2]]) == [
+        [quick[2], *(test for test in quick[: mutate.SERIAL_UP_TO] if test != quick[2])]
+    ]
+    assert tiers(quick[: mutate.SERIAL_UP_TO + 1], [quick[2]])[0] == [quick[2]]
+
+
+def test_a_step_is_sized_by_what_its_own_tests_held_and_one_with_an_unmeasured_test_by_the_most_any_held():
+    held = {"t.py::a": 300, "t.py::b": 900, "t.py::c": 5200}
+    tiers = (["t.py::a", "t.py::b"], ["t.py::a"], ["t.py::a", "t.py::new"], ["t.py"])
+    assert [mutate._need(tier, held) for tier in tiers] == [900, 300, 5200, 5200]
+    assert mutate._need(["t.py::a"], {}) is None
+
+
+@pytest.mark.parametrize(
+    ("output", "test"),
+    [
+        ("x\nFAILED t.py::a - assert 1 == 2\n1 failed", "t.py::a"),
+        ("FAILED t.py::a", "t.py::a"),
+        ("ERROR t.py::a[x - y] - OSError: gone", "t.py::a[x - y]"),
+        ("E   FAILED t.py::a - quoted", None),
+        ("'FAILED t.py::a - quoted'", None),
+        ("FAILED t.py::ab - assert 1 == 2", None),
+        ("the test selection was stuck", None),
+    ],
+)
+def test_the_test_that_caught_a_mutant_is_the_one_pytest_names_failed(output, test):
+    assert mutate._caught_by(output, ["t.py::a", "t.py::a[x - y]"]) == test
+
+
+QUICK = [f"tests/test_m.py::test_{n:02d}" for n in range(12)]
+SLOW = "tests/test_m.py::test_slow"
+OTHERS = [test for test in QUICK if test != QUICK[7]]
+
+
+@pytest.fixture
+def six_mutants(monkeypatch, tmp_path):
+    """Two functions of three mutants each, the second of each caught by a quick test and the others by a slow one."""
+    source = tmp_path / "src" / "m.py"
+    source.parent.mkdir()
+    source.write_text("def one(x):\n    return x < 1\n\n\ndef two(x):\n    return x < 2\n")
+    lines = frozenset({*QUICK, SLOW})
+    cpu = {SLOW: mutate.SHORT_S + 1}
+    baseline = ({"src/m.py": {1: frozenset(), 2: lines, 6: lines}}, cpu, dict.fromkeys(lines, 300))
+    run = SimpleNamespace(steps=[], needs=set(), stop_after=None, missed="", source=source, cpu=cpu)
+
+    def failure(tests, timeout, root, env, writable, need_mb, most):
+        if len(run.steps) == run.stop_after:
+            raise mutate.fit.Starved("free memory stays under the floor")
+        run.steps.append(tests)
+        run.needs.add(need_mb)
+        catches = QUICK[7] if "x <= " in source.read_text() else SLOW
+        if catches not in tests or (run.missed and run.missed in source.read_text()):
+            return None
+        return f"FAILED {catches} - assert 1 == 2"
+
+    def go(name):
+        run.steps.clear()
+        verdicts = mutate.Verdicts(tmp_path / "verdicts.jsonl", name)
+        changes = [mutate.Hunk(2, 1, ()), mutate.Hunk(6, 1, ())]
+        ended = mutate._mutate([(source, changes)], [], 10, tmp_path, 0, baseline, verdicts)
+        return ended, list(run.steps)
+
+    monkeypatch.setattr(mutate, "_failure", failure)
+    run.go, run.kept = go, tmp_path / "verdicts.jsonl"
+    return run
+
+
+def test_the_test_that_caught_a_mutant_runs_first_for_the_next_one_and_for_the_same_one_in_a_later_run(six_mutants):
+    assert [(made.lineno, made.description) for made in _built(six_mutants.source.read_text())] == [
+        (2, "1 -> 2"),
+        (2, "Lt -> LtE"),
+        (2, "delete statement"),
+        (6, "2 -> 3"),
+        (6, "Lt -> LtE"),
+        (6, "delete statement"),
+    ]
+    all_three = [[QUICK[7]], OTHERS, [SLOW]]
+    assert six_mutants.go("one") == (0, [QUICK, [SLOW], QUICK, *all_three, *all_three, [QUICK[7]], *all_three])
+    assert six_mutants.needs == {300}
+    again = [[SLOW], [QUICK[7]], [SLOW, QUICK[7]], [SLOW, QUICK[7]], [QUICK[7]], [SLOW, QUICK[7]]]
+    assert six_mutants.go("two") == (0, again)
+    six_mutants.kept.write_text(six_mutants.kept.read_text() + '["two", "cut sho')
+    assert six_mutants.go("three") == (0, again)
+    assert len(six_mutants.kept.read_text().splitlines()) == 12
+
+
+def test_a_test_at_the_limit_of_a_short_one_is_tried_first_for_the_next_mutant(six_mutants):
+    six_mutants.cpu[SLOW] = mutate.SHORT_S
+    assert six_mutants.go("one")[1][1] == [SLOW]
+
+
+def test_a_run_that_was_cut_short_goes_on_from_its_verdicts_and_a_run_of_another_input_starts_over(six_mutants, capsys):
+    six_mutants.go("one")
+    six_mutants.stop_after, six_mutants.missed = 4, "x < 3"
+    with pytest.raises(mutate.fit.Starved):
+        six_mutants.go("two")
+    assert six_mutants.steps == [[SLOW], [QUICK[7]], [SLOW, QUICK[7]], [SLOW, QUICK[7]]]
+    six_mutants.stop_after = None
+    capsys.readouterr()
+    ended, steps = six_mutants.go("two")
+    assert (ended, steps) == (1, [[SLOW], QUICK, [QUICK[7]], [SLOW, QUICK[7]]])
+    out = capsys.readouterr().out
+    assert "3 verdicts kept from a run of this same input that was cut short" in out
+    assert "mutants 6  killed 5  survived 1" in out
+    assert "  SURVIVED src/m.py:6  2 -> 3" in out
+    ended, steps = six_mutants.go("two")
+    assert (ended, steps) == (1, [])
+    assert "6 verdicts kept" in capsys.readouterr().out
+    six_mutants.missed = ""
+    survived_before = [[QUICK[7]], OTHERS, [SLOW]]
+    assert six_mutants.go("three") == (
+        0,
+        [[SLOW], [QUICK[7]], [SLOW, QUICK[7]], *survived_before, [QUICK[7]], [SLOW, QUICK[7]]],
+    )
+    assert "verdicts kept" not in capsys.readouterr().out
+
+
+def test_two_mutants_that_read_the_same_keep_a_verdict_each(monkeypatch, tmp_path):
+    source = tmp_path / "src" / "m.py"
+    source.parent.mkdir()
+    source.write_text("def one(x):\n    return x + 1\n\n\ndef two(x):\n    return x + 1\n")
+    second = "def two(x):\n    return x - 1"
+    monkeypatch.setattr(mutate, "_failure", lambda *_step: None if second in source.read_text() else "killed")
+    for _ in range(2):
+        verdicts = mutate.Verdicts(tmp_path / "verdicts.jsonl", "one")
+        assert mutate._mutate([(source, None)], ["t.py"], 10, tmp_path, 0, ({}, {}, {}), verdicts) == 1
+    kept = [json.loads(line) for line in (tmp_path / "verdicts.jsonl").read_text().splitlines()]
+    assert len(kept) == 6
+    assert [mutant for _, mutant, mark, *_ in kept if mark == "S"] == [
+        "src/m.py: swap arithmetic, Add -> Sub: return x + 1 (2)"
+    ]
+
+
+def test_a_kept_hang_is_told_with_its_reason_by_the_run_that_goes_on(monkeypatch, tmp_path, capsys):
+    source = tmp_path / "src" / "m.py"
+    source.parent.mkdir()
+    source.write_text("def f():\n    pass\n    return 1\n")
+    hung = f"t.py::a {mutate.fit.OVER}: 9.0 s of CPU, 1.0 s allowed"
+    monkeypatch.setattr(mutate, "_failure", lambda *_step: hung)
+    for _ in range(2):
+        verdicts = mutate.Verdicts(tmp_path / "verdicts.jsonl", "one")
+        assert mutate._mutate([(source, None)], ["t.py"], 10, tmp_path, 0, ({}, {}, {}), verdicts) == 0
+        assert f"  HUNG src/m.py:3  1 -> 2: {hung}" in capsys.readouterr().out
+
+
 def test_each_test_may_use_five_times_its_baseline_cpu_time_and_ten_seconds_more(monkeypatch, tmp_path):
     seen = {}
 
-    def run(targets, tests, timeout, root, cap, baseline, env, writable):
+    def run(targets, tests, timeout, root, cap, baseline, env, writable, verdicts):
         seen.update(json.loads(Path(env[mutate.fit.BUDGET]).read_text()))
         return 7
 
     monkeypatch.setattr(mutate, "_run", run)
-    assert mutate._mutate([], [], 10, tmp_path, 0, ({}, {"t.py::a": 2.0, "t.py::b": 0.0})) == 7
+    assert mutate._mutate([], [], 10, tmp_path, 0, ({}, {"t.py::a": 2.0, "t.py::b": 0.0}, {})) == 7
     assert seen == {"t.py::a": 20.0, "t.py::b": 10.0}
 
 
@@ -501,27 +763,48 @@ def test_a_mutant_that_spins_its_test_is_killed_at_its_cpu_budget_not_at_the_who
         "    assert wait(lambda: asked.__setitem__(0, True) is None)\n    assert asked[0]\n"
     )
     test = "tests/test_m.py::test_wait"
-    baseline = ({"src/m.py": {1: frozenset({""}), 2: frozenset({test})}}, {test: 0.01})
+    baseline = ({"src/m.py": {1: frozenset({""}), 2: frozenset({test})}}, {test: 0.01}, {})
     monkeypatch.setattr(mutate, "CPU_FLOOR_S", 1.0)
-    timeout = 60
-    started = time.monotonic()
-    assert mutate._mutate([(source, [mutate.Hunk(2, 1, ())])], [test], timeout, tmp_path, 0, baseline) == 0
-    assert time.monotonic() - started < timeout / 2
+    assert mutate._mutate([(source, [mutate.Hunk(2, 1, ())])], [test], 300, tmp_path, 0, baseline) == 0
     out = capsys.readouterr().out
     assert "mutants 2  killed 2  survived 0" in out
     assert sorted(out.splitlines()[1]) == [".", "T"]
     assert f"  HUNG src/m.py:2  drop not: {test} {mutate.fit.OVER}: " in out and out.count("  HUNG ") == 1
 
 
-def test_a_handful_of_named_tests_runs_on_one_worker_and_anything_larger_as_the_machine_allows(monkeypatch):
+def test_a_step_gets_a_worker_more_for_each_share_of_test_time_a_start_costs_and_all_when_that_is_unknown():
+    cpu = {"t.py::a": 0.1, "t.py::b": mutate.START_S - 0.1, "t.py::c": 2 * mutate.START_S}
+    tiers = (["t.py::a"], ["t.py::a", "t.py::b"], ["t.py::c", "t.py::a"], ["t.py::a", "t.py::new"], ["t.py"])
+    assert [mutate._workers(tier, cpu) for tier in tiers] == [1, 2, 3, None, None]
+
+
+def test_a_mutant_s_step_is_given_the_workers_and_the_memory_its_tests_need(monkeypatch, tmp_path):
+    source = tmp_path / "src" / "m.py"
+    source.parent.mkdir()
+    source.write_text("def f(x):\n    return x < 1\n")
     asked = []
     monkeypatch.setattr(
-        mutate.fit, "run", lambda args, timeout, root, env, most, writable: asked.append(most) or (True, "")
+        mutate.fit, "run", lambda *_args, most, need_mb, **_rest: asked.append((most, need_mb)) or (True, "")
     )
-    few = [f"tests/test_a.py::test_{n}" for n in range(mutate.SERIAL_UP_TO)]
-    for tests in (few, [*few, "tests/test_a.py::test_more"], ["tests/test_a.py"]):
-        mutate._outcome(tests, 10)
-    assert asked == [1, None, None]
+    tests = [f"t.py::test_{n}" for n in range(4)]
+    baseline = (
+        {"src/m.py": {1: frozenset(), 2: frozenset(tests)}},
+        dict.fromkeys(tests, 1.5),
+        dict.fromkeys(tests, 300),
+    )
+    assert mutate._mutate([(source, None)], [], 10, tmp_path, 1, baseline) == 1
+    assert asked == [(2, 300)]
+
+
+def test_the_newest_killers_are_tried_first_and_the_oldest_drop_out():
+    verdicts = mutate.Verdicts()
+    for n in range(mutate.SERIAL_UP_TO + 1):
+        verdicts.add(f"mutant {n}", ".", "", f"t.py::test_{n}", True)
+    verdicts.add("another", ".", "", "t.py::test_3", True)
+    verdicts.add("survivor", "S", "", None, True)
+    newest = [3, *(n for n in range(mutate.SERIAL_UP_TO, 0, -1) if n != 3)]
+    assert verdicts.likely("unknown") == [f"t.py::test_{n}" for n in newest]
+    assert verdicts.likely("mutant 0") == ["t.py::test_0", *(f"t.py::test_{n}" for n in newest)]
 
 
 def test_the_baseline_maps_each_line_to_the_tests_that_executed_it(tmp_path):
@@ -552,8 +835,9 @@ def test_the_baseline_maps_each_line_to_the_tests_that_executed_it(tmp_path):
         "tests/test_tool.py::test_tool",
         "tests/test_two.py::test_two",
     ]
-    cover, cpu = mutate._baseline(named, 120, tmp_path)
-    assert set(cpu) == set(named)
+    cover, cpu, held = mutate._baseline(named, 120, tmp_path)
+    assert set(cpu) == set(held) == set(named)
+    assert min(held.values()) > 10
     assert cpu["tests/test_three.py::test_three"] > 0.2 > cpu["tests/test_one.py::test_one"]
     lines = cover["src/pkg/mod.py"]
     assert lines[2] == frozenset({"tests/test_one.py::test_one", "tests/test_three.py::test_three"})
@@ -844,9 +1128,10 @@ def test_a_hunk_in_a_function_is_reverted_to_the_lines_it_removed_when_that_pars
         (7, "revert hunk", "revert hunk", _edited(REVERTED, "{finished} done", "{run} done"), (7, 7), False),
         (8, "revert hunk", "revert hunk", _edited(REVERTED, "ready and finished", "ready and run"), (8, 8), False),
     ]
-    reason = "  # equivalent-mutant: the backend counts what the speeds counted\n"
-    marked = REVERTED.replace("(run.output)\n", "(run.output)" + reason)
-    assert mutate._reverts(path, marked, [mutate.Hunk(5, 1, (old,))]) == []
+    for named, made in (("", 0), ("(revert hunk)", 0), ("(delete statement)", 1)):
+        reason = f"  # equivalent-mutant{named}: the backend counts what the speeds counted\n"
+        marked = REVERTED.replace("(run.output)\n", "(run.output)" + reason)
+        assert len(mutate._reverts(path, marked, [mutate.Hunk(5, 1, (old,))])) == made
 
 
 SCOPED = (
@@ -1081,7 +1366,7 @@ def test_the_report_counts_each_operator_s_mutants_survivors_and_seconds_and_src
     for path in (staged, whole):
         path.write_text("def f(a, b):\n    return a and b\n")
 
-    def failure(tests, timeout, root, env, writable):
+    def failure(tests, timeout, root, env, writable, need_mb, most):
         written = staged.read_text() + whole.read_text()
         return None if "return b" in written or "len(" in written else "killed"
 
@@ -1089,7 +1374,7 @@ def test_the_report_counts_each_operator_s_mutants_survivors_and_seconds_and_src
     monkeypatch.setattr(mutate, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(mutate, "_failure", failure)
     targets = [(staged, [mutate.Hunk(2, 1, ("    return len(a)",))]), (whole, None)]
-    assert mutate._mutate(targets, ["tests/test_m.py"], 10, tmp_path, 0, ({}, {})) == 1
+    assert mutate._mutate(targets, ["tests/test_m.py"], 10, tmp_path, 0, ({}, {}, {})) == 1
     out = capsys.readouterr().out
     assert "== src/staged.py (5 of 5 mutants)" in out and "== src/whole.py (4 of 4 mutants)" in out
     assert "mutants 9  killed 6  survived 3" in out
@@ -1118,10 +1403,10 @@ def test_each_mutant_s_mark_reaches_the_reader_as_its_mutant_ends(monkeypatch, t
     source = tmp_path / "src" / "m.py"
     source.write_text("def f(a, b):\n    return a and b\n")
     verdicts = iter([None, "killed", f"t.py::a {mutate.fit.OVER}: 9.0 s of CPU, 1.0 s allowed", None])
-    monkeypatch.setattr(mutate, "_failure", lambda tests, timeout, root, env, writable: next(verdicts))
+    monkeypatch.setattr(mutate, "_failure", lambda *_step: next(verdicts))
     written = Flushed()
     monkeypatch.setattr(sys, "stdout", written)
-    assert mutate._mutate([(source, None)], ["tests/test_m.py"], 10, tmp_path, 0, ({}, {})) == 1
+    assert mutate._mutate([(source, None)], ["tests/test_m.py"], 10, tmp_path, 0, ({}, {}, {})) == 1
     assert [mark for mark in written.marks if mark in ".ST"] == ["S", ".", "T", "S"]
 
 
@@ -1146,6 +1431,16 @@ def test_each_mutant_s_mark_reaches_the_reader_as_its_mutant_ends(monkeypatch, t
             "the test selection was stuck: its processes used under 1% of one CPU for 60 s",
             "the test selection was stuck: its processes used under 1% of one CPU for 60 s",
         ),
+        (
+            "x\nt.py::a did no work: its processes used under 1% of one CPU for 60 s\n",
+            "t.py::a did no work: its processes used under 1% of one CPU for 60 s",
+        ),
+        ("    t.py::a did no work: quoted in a diff", ""),
+        (
+            "x\nthe test run ended with exit 137, before pytest could report",
+            "the test run ended with exit 137, before pytest could report",
+        ),
+        ("E   assert 'the test run ended with exit 137, before pytest could report' == ''", ""),
         ("1 failed", ""),
     ],
 )

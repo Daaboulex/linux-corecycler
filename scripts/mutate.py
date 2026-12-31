@@ -12,10 +12,17 @@ With --staged or --commit it mutates only the lines that diff adds under src/
 and scripts/, in a throwaway copy of exactly that content (the index, or the commit), and runs the
 test files the same change touches unless --tests names others.
 
-Each mutant runs the tests coverage saw execute its lines, the short ones first, and stops at the
-first that fails. A line that also ran under no test's name, in a process a test started or at
-collection, runs the whole selection after them before it counts as survived; a line that ran only
-at import or under no name runs the whole selection alone.
+Each mutant runs the tests coverage saw execute its lines and stops at the first that fails: first
+the one that caught it in an earlier run and the ones that caught the mutants just before it, then
+the short ones, and the ones that hold the most memory last. What caught it before only orders the
+tests: a mutant that survives ran every one. A line that also ran under no test's name, in a process
+a test started or at collection, runs the whole selection after them before it counts as survived; a
+line that ran only at import or under no name runs the tests that ran any line of its file first,
+then the whole selection.
+
+A run of --staged or --commit that was cut short goes on from its verdicts, kept in .devshell, as
+long as the content, the diff, the tests, the time limit, these scripts and the installed packages
+are the same.
 
     python3 scripts/mutate.py --src src/corecycler/smu/commands.py \\
         --tests tests/test_smu_commands.py --max 60
@@ -44,16 +51,23 @@ seconds they took:
   top level annotates that parameter bool.
 Not made: a bit dropped from a mask (& 3 to & 1), and an is comparison widened to the other
 members of its enum.
+
+A mutant no test can tell from its line is left out by a comment on that line that says why:
+"# equivalent-mutant(revert hunk): the old line said the same" leaves out what the operators it
+names make there, and "# equivalent-mutant: reason" every mutant of the line.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -61,8 +75,13 @@ from functools import cache, reduce
 from itertools import chain
 from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 
 import fit
+import scope
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -220,7 +239,7 @@ class _Mutator(ast.NodeTransformer):
         self.target = target
         self.inert = _inert(tree)
         self.lines = lines
-        self.skip = _reviewed(source)
+        self.reviewed = _reviewed(source)
         self.members = _named_sets(tree, path)
         self.flags = _flags(tree)
         self.seen = 0
@@ -229,7 +248,9 @@ class _Mutator(ast.NodeTransformer):
 
     def _take(self, node: ast.AST, operator: str, description: str, region: tuple[int, int] | None = None) -> bool:
         line = getattr(node, "lineno", 0)
-        if id(node) in self.inert or line in self.skip or (self.lines is not None and line not in self.lines):
+        if id(node) in self.inert or (self.lines is not None and line not in self.lines):
+            return False
+        if _left_out(self.reviewed, line, operator):
             return False
         hit = self.seen == self.target
         self.seen += 1
@@ -399,19 +420,26 @@ class _Mutator(ast.NodeTransformer):
     visit_Return = visit_Raise = visit_Delete = visit_Break = visit_Continue = _delete
 
 
-EQUIVALENT = re.compile(r"#\s*equivalent-mutant:(.*)$")
+EQUIVALENT = re.compile(r"#\s*equivalent-mutant(?:\((.*?)\))?:(.*)$")
 
 
-def _reviewed(source: str) -> set[int]:
-    reviewed = set()
+def _reviewed(source: str) -> dict[int, str | None]:
+    """The marked lines, each with the operators its mark names, None for a mark that names none."""
+    reviewed = {}
     for number, line in enumerate(source.splitlines(), start=1):
         match = EQUIVALENT.search(line)
         if match is None:
             continue
-        if not match.group(1).strip():
+        operators, reason = match.groups()
+        if not reason.strip():
             raise ValueError(f"line {number} marks an equivalent mutant without saying why")
-        reviewed.add(number)
+        reviewed[number] = operators
     return reviewed
+
+
+def _left_out(reviewed: dict[int, str | None], line: int, operator: str) -> bool:
+    named = reviewed.get(line, "")
+    return named is None or operator in named.split(", ")
 
 
 def _walk(source: str, target: int | None, lines: set[int] | None, path: Path | None) -> tuple[_Mutator, ast.AST]:
@@ -462,13 +490,15 @@ def _reverts(path: Path, source: str, hunks: list[Hunk]) -> list[Mutant]:
         if isinstance(node, (ast.If, ast.While)) and node.test.end_lineno == node.lineno
     }
     new = _behaviour(ast.parse(source))
-    skip = _reviewed(source)
+    reviewed = _reviewed(source)
     found = []
     for hunk in hunks:
         span = (hunk.start, hunk.start + hunk.count - 1)
         first = lines[hunk.start - 1]
         position = (hunk.start, len(first) - len(first.lstrip()))
-        if not hunk.removed or span not in statements | headers or hunk.start in skip or _at_import(plain, position):
+        if not hunk.removed or span not in statements | headers or _at_import(plain, position):
+            continue
+        if _left_out(reviewed, hunk.start, "revert hunk"):
             continue
         reverted = "\n".join([*lines[: hunk.start - 1], *hunk.removed, *lines[hunk.start - 1 + hunk.count :]])
         try:
@@ -484,7 +514,7 @@ def _reverts(path: Path, source: str, hunks: list[Hunk]) -> list[Mutant]:
 def _at_import(tree: ast.Module, position: tuple[int, int]) -> bool:
     """Whether the code at position runs when its module is imported: outside every function and lambda
     body. Coverage credits such a line only to the test that first imported the module, so its mutant
-    must run the whole selection."""
+    counts as survived only after the whole selection."""
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             bodies = node.body
@@ -517,16 +547,23 @@ def _outcome(
     extra: list[str] | None = None,
     env: dict | None = None,
     writable: tuple[Path, ...] = (),
+    need_mb: int | None = None,
+    most: int | None = None,
 ) -> tuple[bool, str]:
-    serial = len(tests) <= SERIAL_UP_TO and all("::" in test for test in tests)
-    args = ["-x", "-q", "--no-header", "-p", "no:cacheprovider", "-m", "not slow", *(extra or []), *tests]
-    return fit.run(args, timeout, root, env, most=1 if serial else None, writable=writable)
+    args = ["-x", "-q", "--no-header", "-m", "not slow", *(extra or []), *tests]
+    return fit.run(args, timeout, root, env, most=most, writable=writable, need_mb=need_mb)
 
 
 def _failure(
-    tests: list[str], timeout: int, root: Path = REPO, env: dict | None = None, writable: tuple[Path, ...] = ()
+    tests: list[str],
+    timeout: int,
+    root: Path = REPO,
+    env: dict | None = None,
+    writable: tuple[Path, ...] = (),
+    need_mb: int | None = None,
+    most: int | None = None,
 ) -> str | None:
-    passed, output = _outcome(tests, timeout, root, None, env, writable)
+    passed, output = _outcome(tests, timeout, root, None, env, writable, need_mb, most)
     return None if passed else output
 
 
@@ -537,7 +574,9 @@ SAID = re.compile(
     + "|".join(
         (
             rf"{re.escape(LATE)} \d+ s",
+            rf"{re.escape(fit.ENDED)} -?\d+, before pytest could report",
             rf"{re.escape(fit.STUCK)}: .+",
+            rf"\S+ {re.escape(fit.STILL)}: its processes used under \d+% of one CPU for \d+ s",
             rf"\S+ {re.escape(fit.OVER)}: [\d.]+ s of CPU, [\d.]+ s allowed",
         )
     )
@@ -546,22 +585,28 @@ SAID = re.compile(
 
 
 def reported_hang(output: str) -> str:
-    """The line fit or its plugin wrote when a step hung; a test's own output quoting one is not one."""
+    """The line fit or its plugin wrote when a step hung or was killed; a test's own output quoting one is not one."""
     return next((line for line in output.splitlines() if SAID.match(line)), "")
 
 
 Cover = dict[str, dict[int, frozenset[str]]]
 CpuTimes = dict[str, float]
+Held = dict[str, int]
+Baseline = tuple[Cover, CpuTimes, Held]
 
 
-def _cpu_times(folder: Path) -> CpuTimes:
-    found: CpuTimes = {}
-    for part in sorted(folder.glob("*.json")):
-        found.update(json.loads(part.read_text()))
-    return found
+def _measured(folder: Path) -> tuple[CpuTimes, Held]:
+    """The CPU time each test used and the most memory, in MiB, that one of its processes held."""
+    cpu: CpuTimes = {}
+    held: Held = {}
+    for part in folder.glob("*.json"):
+        recorded = json.loads(part.read_text())
+        cpu.update(recorded["cpu"])
+        held.update(recorded["mb"])
+    return cpu, held
 
 
-def _baseline(tests: list[str], timeout: int, root: Path) -> tuple[Cover, CpuTimes] | None:
+def _baseline(tests: list[str], timeout: int, root: Path) -> Baseline | None:
     with tempfile.TemporaryDirectory(prefix="mutate-cover-") as scratch:
         data_file = Path(scratch) / "coverage"
         record = Path(scratch) / "cpu"
@@ -573,7 +618,7 @@ def _baseline(tests: list[str], timeout: int, root: Path) -> tuple[Cover, CpuTim
             print(output)
             print("BASELINE FAILED: the test selection is already red or did not finish within --timeout")
             return None
-        return _contexts(data_file, root), _cpu_times(record)
+        return _contexts(data_file, root), *_measured(record)
 
 
 def _contexts(data_file: Path, root: Path) -> Cover:
@@ -593,19 +638,89 @@ def _contexts(data_file: Path, root: Path) -> Cover:
 
 
 SHORT_S = 2.0
+START_S = 5.0
 
 
-def _tiers(mutant: Mutant, cover: Cover, cpu: CpuTimes, tests: list[str], root: Path) -> list[list[str]]:
+def _tiers(
+    mutant: Mutant,
+    cover: Cover,
+    cpu: CpuTimes,
+    tests: list[str],
+    root: Path,
+    held: Held,
+    likely: Sequence[str] = (),
+) -> list[list[str]]:
     lines = cover.get(str(mutant.path.relative_to(root)), {})
     first, last = mutant.span
     contexts = frozenset().union(*(lines.get(number, frozenset()) for number in range(first, last + 1)))
     importers = lines[min(lines)] if lines else frozenset()
-    if mutant.at_import or contexts <= importers:
-        return [tests]
-    named = contexts.difference({""})
-    short = sorted(test for test in named if cpu.get(test, 0.0) <= SHORT_S)
-    long = sorted(named.difference(short))
-    return [tier for tier in (short, long, tests if "" in contexts else []) if tier]
+    unplaced = mutant.at_import or contexts <= importers
+    named = (frozenset().union(*lines.values()) if unplaced else contexts).difference({""})
+    likeliest = [test for test in likely if test in named][:SERIAL_UP_TO]
+    others = sorted(named.difference(likeliest))
+    large = [test for test in others if test in held and held[test] > fit.FIRST_PEAK_MB]
+    small = [test for test in others if test not in large]
+    short = [test for test in small if cpu.get(test, 0.0) <= SHORT_S]
+    long = [test for test in small if cpu.get(test, 0.0) > SHORT_S]
+    if len(likeliest) + len(short) <= SERIAL_UP_TO:
+        likeliest, short = [*likeliest, *short], []
+    return [tier for tier in (likeliest, short, long, large, tests if unplaced or "" in contexts else []) if tier]
+
+
+def _need(tier: list[str], held: Held) -> int | None:
+    """The most one process of these tests held, or of any test when one of them was not measured by itself."""
+    own = [held[test] for test in tier if test in held]
+    return max(own if len(own) == len(tier) else held.values(), default=None)
+
+
+def _workers(tier: list[str], cpu: CpuTimes) -> int | None:
+    """One, and one more for each START_S of test time, which is what the start of a worker costs."""
+    if any(test not in cpu for test in tier):
+        return None
+    return 1 + int(sum(cpu[test] for test in tier) // START_S)
+
+
+def _caught_by(output: str, tier: list[str]) -> str | None:
+    said = {line.partition(" ")[2] for line in output.splitlines() if line.startswith(("FAILED ", "ERROR "))}
+    return next((test for test in tier if any(f"{line} - ".startswith(f"{test} - ") for line in said)), None)
+
+
+class Verdicts:
+    """What earlier runs found, kept in a file when one is given. A run of the same input that was cut short goes on
+    from its verdicts. The test that caught a mutant in any other run only orders the tests of this one."""
+
+    def __init__(self, kept: Path | None = None, run: str = "") -> None:
+        self.kept, self.run = kept, run
+        self.last: dict[str, tuple[str, str, str, str | None]] = {}
+        self.recent: list[str] = []
+        if kept is not None and kept.is_file():
+            for line in kept.read_text().splitlines():
+                with contextlib.suppress(json.JSONDecodeError):
+                    found_in, mutant, mark, why, test = json.loads(line)
+                    self.last[mutant] = (found_in, mark, why, test)
+            rewritten = kept.with_suffix(".part")
+            rewritten.write_text("".join(self._line(mutant) for mutant in self.last))
+            rewritten.replace(kept)
+
+    def _line(self, mutant: str) -> str:
+        found_in, *found = self.last[mutant]
+        return json.dumps([found_in, mutant, *found]) + "\n"
+
+    def judged(self, mutant: str) -> tuple[str, str] | None:
+        found_in, mark, why, _ = self.last.get(mutant, (None, "", "", None))
+        return (mark, why) if found_in == self.run else None
+
+    def likely(self, mutant: str) -> list[str]:
+        *_, test = self.last.get(mutant, (None,))
+        return list(dict.fromkeys([*filter(None, [test]), *self.recent]))
+
+    def add(self, mutant: str, mark: str, why: str, test: str | None, quick: bool) -> None:
+        self.last[mutant] = (self.run, mark, why, test)
+        if test is not None and quick:
+            self.recent = [test, *(other for other in self.recent if other != test)][:SERIAL_UP_TO]
+        if self.kept is not None:
+            with self.kept.open("a") as file:
+                file.write(self._line(mutant))
 
 
 CPU_FACTOR = 5
@@ -646,47 +761,43 @@ def _export(commit: str | None, into: Path) -> None:
     subprocess.run(["tar", "-x", "-C", str(into)], input=archive, check=True)
 
 
-def importers(changed: list[str], test_dir: Path) -> list[str]:
-    patterns = []
-    for name in changed:
-        module = name.removeprefix("src/").removesuffix(".py").replace("/", ".")
-        parent, _, leaf = module.rpartition(".")
-        patterns.append(re.compile(rf"\b{re.escape(module)}\b|^from {re.escape(parent)} import [^\n]*\b{leaf}\b", re.M))
-    return [
-        f"tests/{path.name}"
-        for path in sorted(test_dir.glob("test_*.py"))
-        if any(pattern.search(path.read_text()) for pattern in patterns)
-    ]
+def importers(changed: list[str], test_dir: Path, package: Path) -> list[str]:
+    modules = scope.read(package)
+    names = {scope.module_name(Path(name), Path("src")) for name in changed if name.startswith("src/")}
+    return scope.tests_of(names.union(*(scope.reaching(modules, name) for name in names)), test_dir)
 
 
 def _diff_mode(commit: str | None, tests: list[str] | None, timeout: int) -> int:
     span = ("--cached",) if commit is None else (f"{commit}~1", commit)
-    changed = hunks(_git("diff", "-U0", "--no-color", *span, "--", "src/", "scripts/"))
+    diff = _git("diff", "-U0", "--no-color", *span, "--", "src/", "scripts/")
+    changed = hunks(diff)
     touched = _git("diff", "--name-only", "--diff-filter=AM", *span, "--", "tests/").split()
     if not changed:
         print("no source lines changed: nothing to mutate")
         return 0
-    selection = (
-        tests
-        or [name for name in touched if Path(name).name.startswith("test_")]
-        or importers(list(changed), REPO / "tests")
-    )
-    if not selection:
-        print("no test file touches or imports the changed modules: name the tests that prove it with --tests")
-        return 2
-    tree = _git("write-tree").strip() if commit is None else None
+    tree = (_git("write-tree") if commit is None else _git("rev-parse", f"{commit}^{{tree}}")).strip()
     workdir = REPO / ".devshell"
     workdir.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mutate-", dir=workdir) as copy:
         root = Path(copy)
         _export(commit, root)
+        selection = (
+            tests
+            or [name for name in touched if Path(name).name.startswith("test_")]
+            or importers(list(changed), root / "tests", root / "src" / "corecycler")
+        )
+        if not selection:
+            print("no test file touches or imports the changed modules: name the tests that prove it with --tests")
+            return 2
         baseline = _baseline(selection, timeout, root)
         if baseline is None:
             return 2
-        verdict = _mutate(
-            [(root / name, lines) for name, lines in sorted(changed.items())], selection, timeout, root, 0, baseline
-        )
-    if verdict == 0 and tree is not None:
+        targets = [(root / name, lines) for name, lines in sorted(changed.items())]
+        tools = [script.read_text() for script in sorted(Path(__file__).parent.glob("*.py"))]
+        given = json.dumps([tree, diff, selection, timeout, tools, sys.path])
+        verdicts = Verdicts(workdir / "mutation-verdicts.jsonl", hashlib.sha256(given.encode()).hexdigest())
+        verdict = _mutate(targets, selection, timeout, root, 0, baseline, verdicts)
+    if verdict == 0 and commit is None:
         stamp_path().write_text(tree + "\n")
     return verdict
 
@@ -701,7 +812,8 @@ def _mutate(
     timeout: int,
     root: Path,
     cap: int,
-    baseline: tuple[Cover, CpuTimes],
+    baseline: Baseline,
+    verdicts: Verdicts | None = None,
 ) -> int:
     """Each test may use CPU_FACTOR times the CPU time it used in the baseline, plus CPU_FLOOR_S for a
     process's first imports, before its mutant counts as hung, and so killed."""
@@ -709,7 +821,7 @@ def _mutate(
         budget = Path(scratch) / "budget.json"
         budget.write_text(json.dumps({test: CPU_FACTOR * used + CPU_FLOOR_S for test, used in baseline[1].items()}))
         env = {**os.environ, fit.BUDGET: str(budget)}
-        return _run(targets, tests, timeout, root, cap, baseline, env, (Path(scratch),))
+        return _run(targets, tests, timeout, root, cap, baseline, env, (Path(scratch),), verdicts or Verdicts())
 
 
 def _run(
@@ -718,11 +830,15 @@ def _run(
     timeout: int,
     root: Path,
     cap: int,
-    baseline: tuple[Cover, CpuTimes],
+    baseline: Baseline,
     env: dict,
     writable: tuple[Path, ...],
+    verdicts: Verdicts,
 ) -> int:
+    cover, cpu, held = baseline
     killed, survived, hung = 0, [], []
+    met: Counter[str] = Counter()
+    kept = 0
     made: Counter[str] = Counter()
     spent: defaultdict[str, float] = defaultdict(float)
     for path, changes in targets:
@@ -735,28 +851,41 @@ def _run(
         print(f"== {path.relative_to(root)} ({len(indices) + len(reverts)} of {total + len(reverts)} mutants)")
         try:
             for mutant in chain((_build(path, original, index, lines) for index in indices), reverts):
-                path.write_text(mutant.source)
-                started = monotonic()
-                tiers = _tiers(mutant, *baseline, tests, root)
-                failed = next(
-                    (output for tier in tiers if (output := _failure(tier, timeout, root, env, writable)) is not None),
-                    None,
-                )
-                made[mutant.operator] += 1
-                spent[mutant.operator] += monotonic() - started
-                if failed is not None:
-                    killed += 1
-                    why = reported_hang(failed)
-                    if why:
-                        hung.append((mutant, why))
-                    print("T" if why else ".", end="", flush=True)
+                line = original.splitlines()[mutant.lineno - 1].strip()
+                named = f"{path.relative_to(root)}: {mutant.operator}, {mutant.description}: {line}"
+                met[named] += 1
+                named = f"{named} ({met[named]})"
+                found = verdicts.judged(named)
+                if found is None:
+                    path.write_text(mutant.source)
+                    started = monotonic()
+                    failed, test = None, None
+                    for tier in _tiers(mutant, cover, cpu, tests, root, held, verdicts.likely(named)):
+                        failed = _failure(tier, timeout, root, env, writable, _need(tier, held), _workers(tier, cpu))
+                        if failed is not None:
+                            test = _caught_by(failed, tier)
+                            break
+                    why = "" if failed is None else reported_hang(failed)
+                    found = ("S" if failed is None else "T" if why else ".", why)
+                    verdicts.add(named, *found, test, cpu.get(test, 0.0) <= SHORT_S)
+                    spent[mutant.operator] += monotonic() - started
                 else:
+                    kept += 1
+                mark, why = found
+                made[mutant.operator] += 1
+                if mark == "S":
                     survived.append(mutant)
-                    print("S", end="", flush=True)
+                else:
+                    killed += 1
+                if why:
+                    hung.append((mutant, why))
+                print(mark, end="", flush=True)
         finally:
             path.write_text(original)
         print()
 
+    if kept:
+        print(f"\n{kept} verdicts kept from a run of this same input that was cut short")
     total = killed + len(survived)
     score = (killed / total * 100) if total else 100.0
     print(f"\nmutants {total}  killed {killed}  survived {len(survived)}  score {score:.1f}%")

@@ -19,6 +19,7 @@ from corecycler.history.db import (
     CoreResultRecord,
     CorruptSessionError,
     HistoryDB,
+    NotOpenedError,
     RunRecord,
     SchemaTooNewError,
     TelemetrySample,
@@ -66,7 +67,7 @@ class TestOpenGuards:
     def test_a_corrupt_file_is_refused(self, tmp_path):
         path = tmp_path / "history.db"
         path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 512)
-        with pytest.raises((RuntimeError, sqlite3.DatabaseError)):
+        with pytest.raises(NotOpenedError):
             HistoryDB(path)
 
     def test_a_newer_schema_is_refused_and_left_as_it_was(self, tmp_path):
@@ -134,7 +135,7 @@ class TestOpenGuards:
             return opened[-1]
 
         monkeypatch.setattr(db_module, "sqlite3", _Sqlite3With(without_wal))
-        with pytest.raises(RuntimeError, match=r"cannot use write-ahead logging \(journal mode delete\)"):
+        with pytest.raises(NotOpenedError, match=r"cannot use write-ahead logging \(journal mode delete\)"):
             HistoryDB(tmp_path / "history.db")
         assert opened[0].closed is True
 
@@ -435,9 +436,9 @@ class TestFailClosedOnBadInput:
         raw[-4096:] = b"\xde\xad\xbe\xef" * 1024
         path.write_bytes(bytes(raw))
 
-        with pytest.raises(RuntimeError, match="failed integrity check"):
+        with pytest.raises(NotOpenedError, match="failed integrity check"):
             HistoryDB(path)
 
 
 def _seed_run_only(db):
-    return db.create_run(RunRecord(started_at="2026-07-20T10:00:00+00:00", status="completed"))
+    return db.create_run(RunRecord(started_at="2026-07-20T09:00:00+00:00", status="completed"))

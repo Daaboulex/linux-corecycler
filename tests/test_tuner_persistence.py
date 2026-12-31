@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from corecycler.history.db import HistoryDB
-from corecycler.tuner.live import crash_suspects, resident_at_death
+from corecycler.tuner.held import may_hold, unproven
 from tests._machine import journaled, this_boot
 from tests._old_rows import seed_old_session
 
@@ -31,7 +31,8 @@ def _session(db) -> int:
 
 
 def _suspects(db, sid) -> dict[int, int]:
-    return crash_suspects(resident_at_death(db.journal_rows(sid, this_boot())), -1)
+    left = {core: unproven(may, sid) for core, may in may_hold(db.journal_rows(sid, this_boot())).items()}
+    return {core: held.value for core, held in left.items() if held is not None}
 
 
 class TestSchemaMigration:
@@ -113,8 +114,8 @@ class TestSchemaV13:
             journaled(db, sid, 0, -30)
             journaled(db, sid, 1, -30)
             journaled(db, sid, 0, -41, survived=True)
-            resident = resident_at_death(db.journal_rows(sid, this_boot()))
-            assert {core_id: held.last.value for core_id, held in resident.items()} == {0: -41, 1: -30}
+            held = may_hold(db.journal_rows(sid, this_boot()))
+            assert {core: may[-1].value for core, may in held.items()} == {0: -41, 1: -30}
         finally:
             db.close()
 
@@ -290,8 +291,6 @@ class TestJournalProof:
         db.journal_confirm(journaled(db, sid, 1, 3))
         journaled(db, sid, 1, 6)
 
-        resident = resident_at_death(db.journal_rows(sid, this_boot()))
-        assert crash_suspects(resident, 1) == {1: 3}
         assert db.journal_proven_values(sid, 1) == {0: 8}
 
     @pytest.mark.parametrize("direction", [-1, 1])

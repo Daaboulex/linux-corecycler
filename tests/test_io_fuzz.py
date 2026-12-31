@@ -32,7 +32,7 @@ class TestSmuPrimitiveFailsClosed:
     def test_send_command_never_crashes_on_any_response(self, resp, tmp_path):
         for name in ("smu_args", "rsmu_cmd", "mp1_smu_cmd"):
             (tmp_path / name).write_bytes(b"\x00" * 24)
-        smu = RyzenSMU(commands=_ZEN5, sysfs_path=tmp_path)
+        smu = RyzenSMU(commands=_ZEN5, sysfs_path=tmp_path, writes=True)
         with patch("pathlib.Path.read_bytes", return_value=resp):
             r = smu._send_command(0x06, (0, 1, 2))
             assert isinstance(r.success, bool)
@@ -69,4 +69,3 @@ class TestTimefmtRobust:
     @given(s=st.text(max_size=60))
     def test_format_local_never_crashes(self, s):
         assert isinstance(format_local(s), str)
-        assert isinstance(format_local(s, date_only=True), str)

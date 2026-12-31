@@ -2,8 +2,9 @@
 
 Colors resolve against the desktop's current color scheme: the semantic hues come
 from the scheme table, the neutrals from the live QPalette, so the app renders in
-the desktop's own colors. Read them through ``theme`` -- importing a color name by
-value freezes it at import time and a scheme change is then never seen.
+the desktop's own colors. What is painted reads them through ``theme`` as it paints;
+a style sheet, a text and a table cell name them through ``wear``, ``write_html`` and
+``tint``, which set them again when the desktop changes its scheme.
 """
 
 from __future__ import annotations
@@ -14,9 +15,11 @@ import signal
 import subprocess
 import sys
 from datetime import datetime
+from string import Template
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtWidgets import QLabel, QTableWidget, QTableWidgetItem, QWidget
 
 from corecycler.config.paths import child_environment
 from corecycler.tuner.machine.types import Group, PauseReason, Phase, Stage
@@ -24,6 +27,9 @@ from corecycler.tuner.wording import ON_OFF
 
 DARK = "dark"
 LIGHT = "light"
+
+SHEET, HTML = "themed_sheet", "themed_html"
+TINT = Qt.ItemDataRole.UserRole + 1  # equivalent-mutant: any role no other code uses holds the color as well
 
 _SEMANTIC: dict[str, dict[str, str]] = {
     DARK: {
@@ -91,7 +97,6 @@ TUNER_PHASE_LABELS: dict[Phase, str] = {
 
 PAUSE_LABELS: dict[PauseReason, str] = {
     PauseReason.USER: "Asked by you",
-    PauseReason.RESUMING: "Reading what the last boot left",
     PauseReason.APPARATUS: "A test could not be judged",
     PauseReason.SMU_WRITE: "A Curve Optimizer write failed",
     PauseReason.SMU_READ: "A Curve Optimizer read failed",
@@ -102,8 +107,9 @@ PAUSE_LABELS: dict[PauseReason, str] = {
     PauseReason.PROFILE_APPLY: "The found values could not be applied",
     PauseReason.START_FAILURES: "Cores failed their first value",
     PauseReason.INTERNAL: "Internal error",
-    PauseReason.OUTSIDE_WRITE: "Another program changed a Curve Optimizer value",
-    PauseReason.HELD_KNOB: "A core outside the session failed",
+    PauseReason.RESUMING: "Reading what the last boot left",
+    PauseReason.OUTSIDE_WRITE: "Something else changed the CO",
+    PauseReason.HELD_KNOB: "A core failed at a value the session does not own",
     PauseReason.SETUP_CHANGED: "The setup changed",
     PauseReason.KERNEL_LOG_UNREAD: "The kernel log could not be read",
 }
@@ -127,8 +133,46 @@ VERDICT_LABELS: dict[str, str] = {
     Group.THERMAL: "Too hot",
     Group.ENVIRONMENT: "Machine fault no core is blamed for",
     Group.APPARATUS: "Could not be judged",
+    Group.SUSPECT: "Crash or hang that may be software",
     Group.SLEPT: "Machine slept",
     "internal_error": "Internal error",
+}
+
+EVENT_LABELS: dict[str, str] = {
+    "aborted": "Aborted",
+    "acknowledged": "Acknowledged",
+    "bios_co": "Boot CO changed",
+    "boot_end_unread": "Last boot's end not read",
+    "co_left": "CO not written back",
+    "completed": "Completed",
+    "continued": "Continued",
+    "cut_judged": "Cut test judged",
+    "database_failed": "Database failed",
+    "internal_error": "Internal error",
+    "judged": "Judged",
+    "kernel_log_unread": "Kernel log not read",
+    "loosened": "Loosened",
+    "memory_skipped": "Memory test skipped",
+    "paused": "Paused",
+    "pausing": "Pausing",
+    "program_fault": "Program fault",
+    "quarantined": "Quarantined",
+    "record_unjudged": "Machine check not judged",
+    "record_unplaced": "Machine check not placed in time",
+    "reengaged": "Re-engaged",
+    "restarted": "Restarted",
+    "resumed": "Resumed",
+    "revert_failed": "Write back failed",
+    "setup_noted": "Setup noted",
+    "shaper_left": "Curve Shaper not written back",
+    "skipped": "Skipped",
+    "started": "Started",
+    "starts": "Starting values",
+    "superseded": "Superseded",
+    "taken_back": "Taken back",
+    "telemetry_unwritten": "Telemetry not written",
+    "validating": "Validating",
+    "warning": "Warning",
 }
 
 POWER_LABELS = {
@@ -147,7 +191,7 @@ GRID_STATE_LABELS: dict[str, str] = {
     "passed": "Passed",
     "failed": "Failed",
     "skipped": "Skipped",
-    "warned": "Warned",
+    "unjudged": "No verdict",
     "backoff": "Backoff",
     "mem_stress": "Mem stress",
 }
@@ -162,6 +206,9 @@ SESSION_STATUS_LABELS: dict[str, str] = {
     "aborted": "Aborted",
     "crashed": "Crashed",
     "stopped": "Stopped",
+    "ended early": "Ended early",
+    "setup changed": "Setup changed",
+    "superseded": "Superseded",
     "idle": "Idle",
 }
 
@@ -202,47 +249,45 @@ def _neutrals(scheme: str, palette: QPalette) -> dict[str, str]:
     }
 
 
-def _state_colors(c: dict[str, str]) -> dict[str, tuple[str, str, str]]:
-    return {
-        "pending": (c["BG_DEFAULT"], c["COLOR_MUTED"], c["BORDER_DIM"]),
-        "testing": (c["BG_TESTING"], c["COLOR_ACTIVE"], c["COLOR_ACTIVE"]),
-        "passed": (c["BG_PASS"], c["COLOR_PASS"], c["COLOR_PASS"]),
-        "failed": (c["BG_FAIL"], c["COLOR_FAIL"], c["COLOR_FAIL"]),
-        "skipped": (c["BG_DEFAULT"], c["COLOR_MUTED_DARKER"], c["BORDER_DIM"]),
-        "warned": (c["BG_WARN"], c["COLOR_WARN_SOFT"], c["COLOR_WARN_SOFT"]),
-        "queued": (c["BG_DEFAULT"], c["COLOR_TEXT_DIM"], c["COLOR_MUTED_DARKER"]),
-        "backoff": (c["BG_BACKOFF"], c["COLOR_WARN_SOFT"], c["COLOR_ORANGE"]),
-        "mem_stress": (c["BG_MEM_STRESS"], c["COLOR_MEM_STRESS"], c["CHART_VOLT"]),
-    }
+STATE_COLORS: dict[str, tuple[str, str, str]] = {
+    "pending": ("BG_DEFAULT", "COLOR_MUTED", "BORDER_DIM"),
+    "testing": ("BG_TESTING", "COLOR_ACTIVE", "COLOR_ACTIVE"),
+    "passed": ("BG_PASS", "COLOR_PASS", "COLOR_PASS"),
+    "failed": ("BG_FAIL", "COLOR_FAIL", "COLOR_FAIL"),
+    "skipped": ("BG_DEFAULT", "COLOR_MUTED_DARKER", "BORDER_DIM"),
+    "unjudged": ("BG_WARN", "COLOR_WARN_SOFT", "COLOR_WARN_SOFT"),
+    "queued": ("BG_DEFAULT", "COLOR_TEXT_DIM", "COLOR_MUTED_DARKER"),
+    "backoff": ("BG_BACKOFF", "COLOR_WARN_SOFT", "COLOR_ORANGE"),
+    "mem_stress": ("BG_MEM_STRESS", "COLOR_MEM_STRESS", "CHART_VOLT"),
+}
 
 
-def _status_colors(c: dict[str, str]) -> dict[str, str]:
-    return {
-        "completed": c["COLOR_PASS"],
-        "crashed": c["COLOR_FAIL"],
-        "quarantined": c["COLOR_FAIL"],
-        "stopped": c["COLOR_WARN"],
-        "aborted": c["COLOR_WARN"],
-        "running": c["COLOR_ACTIVE"],
-        "interrupted": c["COLOR_WARN"],
-        "validating": c["COLOR_ACTIVE"],
-        "paused": c["COLOR_MUTED"],
-        "idle": c["COLOR_MUTED"],
-    }
+STATUS_COLORS: dict[str, str] = {
+    "completed": "COLOR_PASS",
+    "crashed": "COLOR_FAIL",
+    "quarantined": "COLOR_FAIL",
+    "stopped": "COLOR_WARN",
+    "ended early": "COLOR_WARN",
+    "setup changed": "COLOR_WARN",
+    "aborted": "COLOR_WARN",
+    "running": "COLOR_ACTIVE",
+    "interrupted": "COLOR_WARN",
+    "validating": "COLOR_ACTIVE",
+    "paused": "COLOR_MUTED",
+    "superseded": "COLOR_MUTED",
+    "idle": "COLOR_MUTED",
+}
 
 
-def resolve(scheme: str, palette: QPalette) -> dict[str, object]:
+def resolve(scheme: str, palette: QPalette) -> dict[str, str]:
     """Every display color for one scheme against one desktop palette."""
     if scheme not in _SEMANTIC:
         raise ValueError(f"unknown color scheme {scheme!r}")
     colors: dict[str, str] = dict(_SEMANTIC[scheme])
     colors.update(_neutrals(scheme, palette))
     colors["CHART_FREQ"] = colors["COLOR_ACTIVE"]
-    values: dict[str, object] = dict(colors)
-    values["STATE_COLORS"] = _state_colors(colors)
-    values["STATUS_COLORS"] = _status_colors(colors)
-    values["scheme"] = scheme
-    return values
+    colors["scheme"] = scheme
+    return colors
 
 
 class _Theme:
@@ -269,6 +314,24 @@ def use_scheme(scheme: str, palette: QPalette) -> None:
     vars(theme).update(resolved)
 
 
+def wear(widget: QWidget, sheet: str) -> None:
+    """Set a style sheet that names the theme's colors as $NAMES, so that follow can set it again in another scheme."""
+    widget.setProperty(SHEET, sheet)
+    widget.setStyleSheet(Template(sheet).substitute(vars(theme)))
+
+
+def write_html(label: QLabel, html: str) -> None:
+    """Set a text whose colors are $NAMES, as wear does. What else holds a $ stays as it is."""
+    label.setProperty(HTML, html)
+    label.setText(Template(html).safe_substitute(vars(theme)))
+
+
+def tint(cell: QTableWidgetItem, color: str) -> None:
+    """Give a cell's text the theme's color of that name, as wear does."""
+    cell.setData(TINT, color)
+    cell.setForeground(QColor(getattr(theme, color)))
+
+
 def follow(app) -> None:
     """Render in the desktop's color scheme, now and whenever the desktop changes it."""
     hints = app.styleHints()
@@ -277,9 +340,18 @@ def follow(app) -> None:
         palette = app.palette()
         use_scheme(scheme_for(hints.colorScheme(), palette), palette)
         for widget in app.allWidgets():
+            if sheet := widget.property(SHEET):
+                wear(widget, sheet)
+            if html := widget.property(HTML):
+                write_html(widget, html)
+            cells = widget.findItems("", Qt.MatchFlag.MatchContains) if isinstance(widget, QTableWidget) else ()
+            for cell in filter(None, cells):
+                if color := cell.data(TINT):
+                    tint(cell, color)
             widget.update()
 
-    hints.colorSchemeChanged.connect(lambda _scheme: _resolve())
+    # why: Qt announces the new scheme before it sets the new palette, so the palette is read once Qt is done.
+    hints.colorSchemeChanged.connect(lambda _scheme: _resolve(), Qt.ConnectionType.QueuedConnection)
     _resolve()
 
 
@@ -290,17 +362,24 @@ def font_mono(size: int = 9, bold: bool = False) -> QFont:
     return QFont("monospace", size, QFont.Weight.Bold if bold else QFont.Weight.Normal)
 
 
-def button_qss(bg: str) -> str:
+def button_qss(bg: str, only_with: str = "") -> str:
     return (
-        f"QPushButton {{ background: {bg}; color: white; padding: 6px 14px; "
+        f"QPushButton{only_with} {{ background: ${bg}; color: white; padding: 6px 14px; "
         f"border-radius: 4px; font-weight: bold; }}"
-        f"QPushButton:disabled {{ background: {theme.COLOR_MUTED_DARKER}; "
-        f"color: {theme.COLOR_MUTED}; }}"
+        f"QPushButton{only_with}:disabled {{ background: $COLOR_MUTED_DARKER; color: $COLOR_MUTED; }}"
     )
 
 
+SCHEDULER_PHASE_LABELS: dict[str, str] = {
+    "variable load": "Changing load",
+    "idle stability": "Idle watch",
+    "late machine checks": "Log check",
+    "inter-core idle": "Pause",
+}
+
+
 def scheduler_phase_label(phase: str) -> str:
-    return phase.capitalize() if phase else ""
+    return SCHEDULER_PHASE_LABELS.get(phase, phase.capitalize())
 
 
 def tuner_phase_label(value: str) -> str:
@@ -319,6 +398,10 @@ def pause_text(message: str) -> str:
     reason, colon, detail = message.partition(": ")
     label = PAUSE_LABELS.get(reason)
     return f"{label}: {detail}" if label is not None and colon else message
+
+
+def event_text(severity: str, message: str) -> str:
+    return f"{EVENT_LABELS.get(severity, severity)}: {pause_text(message) if severity == 'paused' else message}"
 
 
 def power_text(pairs: tuple[tuple[str, str], ...]) -> str:
@@ -352,14 +435,16 @@ def duration_str(seconds: float | None) -> str:
 
 
 def span_str(start_iso: str | None, end_iso: str | None) -> str:
-    if not start_iso or not end_iso:
-        return ABSENT
+    return duration_str(span_seconds(start_iso, end_iso))
+
+
+def span_seconds(start_iso: str | None, end_iso: str | None) -> float:
     try:
         start = datetime.fromisoformat(start_iso)
         end = datetime.fromisoformat(end_iso)
     except ValueError, TypeError:
-        return ABSENT
-    return duration_str((end - start).total_seconds())
+        return 0.0
+    return (end - start).total_seconds()
 
 
 def _assert_complete() -> None:
@@ -372,13 +457,11 @@ def _assert_complete() -> None:
         unlabelled = set(members) - set(table)
         if unlabelled:
             raise AssertionError(f"{members.__name__} has no label for {sorted(unlabelled)}")
-    for scheme in _SEMANTIC:
-        resolved = resolve(scheme, QPalette())
-        if set(resolved["STATE_COLORS"]) != set(GRID_STATE_LABELS):
-            raise AssertionError("STATE_COLORS and GRID_STATE_LABELS disagree on states")
-        unstyled = set(SESSION_STATUS_LABELS) - set(resolved["STATUS_COLORS"])
-        if unstyled:
-            raise AssertionError(f"STATUS_COLORS is missing statuses: {sorted(unstyled)}")
+    if set(STATE_COLORS) != set(GRID_STATE_LABELS):
+        raise AssertionError("STATE_COLORS and GRID_STATE_LABELS disagree on states")
+    unstyled = set(SESSION_STATUS_LABELS) - set(STATUS_COLORS)
+    if unstyled:
+        raise AssertionError(f"STATUS_COLORS is missing statuses: {sorted(unstyled)}")
 
 
 _assert_complete()

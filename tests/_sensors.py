@@ -19,6 +19,9 @@ class FakeSensors:
     def available(self):
         return self.reading.tctl is not None
 
+    def has_tctl(self):
+        return self.available()
+
     def read(self):
         return self.reading
 

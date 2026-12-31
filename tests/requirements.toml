@@ -119,7 +119,7 @@ proof = "built"
 
 [[requirement]]
 id = "UNREAD.readback"
-statement = "A session that turns unreadable between the resume's read and the crash attribution's read back pauses as DATABASE naming it, as a failed read back does, never a crash: before the dead boot's tail is packed, every owned core sent to stock, the stock marker written and a database_failed event recorded"
+statement = "A session that turns unreadable between the resume's read and the crash attribution's read back refuses the resume naming it, as a failed read back does, never a crash: before the dead boot's tail is packed, with the cores, the stock marker and the records as they were (L18.c.resume)"
 proof = "built"
 
 [[requirement]]
@@ -289,6 +289,11 @@ statement = "A reclaim never tries a value at or past FB: a crash landing that f
 proof = "built"
 
 [[requirement]]
+id = "L05.ruled_out"
+statement = "A value that failed or crashed is ruled out for its core, whatever passed there before: the walk, the proof, a crash landing and its reclaim test only values above the mildest one that failed or crashed, a failure after a crash landing moves toward stock, and the core settles above every value that failed. A value a late record or a later read names counts the same (L18.d.3.core): neither the best pass nor a reclaim floor stays at or behind it, a fine walk left without a best pass goes on one step below stock, and no failure leaves a core deeper than it stood."
+proof = "built"
+
+[[requirement]]
 id = "K12.reclaim.stored"
 statement = "A reclaim in progress survives the session file; a file written before reclaims existed reads as none in progress"
 proof = "built"
@@ -370,7 +375,7 @@ proof = "built"
 
 [[requirement]]
 id = "K21.hang"
-statement = "y-cruncher hang: no newly finished test (a Running line ending Passed or Failed) within its window is a STALL; the window counts wall time with every planned rest and never a heat or unread hold (D123)"
+statement = "y-cruncher hang: no newly finished test (a Running line ending Passed or Failed) within its window is a hang, HUNG while its payload still used CPU (SUSPECT.hang) and a STALL otherwise; the window counts wall time with every planned rest and never a heat or unread hold (D123)"
 proof = "built"
 
 [[requirement]]
@@ -380,7 +385,7 @@ proof = "built"
 
 [[requirement]]
 id = "K22"
-statement = "Load floor 0.5 x CPUs x seconds, counted over thawed time only"
+statement = "Load floor 0.5 x CPUs x seconds, counted over thawed time only, less what VERDICT.floor leaves for the tests a program sets up on one CPU"
 proof = "built"
 
 [[requirement]]
@@ -401,12 +406,12 @@ task = "S3"
 
 [[requirement]]
 id = "K26"
-statement = "WARM: 480 s of wall time, 30 s per test, one 60 s slice per test, holds Tctl above 65 C to below 55 C when the Tctl read before its load is at or below 53 C (WARM.rest), the hold cycling inside the wall time, one hold past 300 s is no verdict (D119)"
+statement = "WARM: its asked seconds of wall time, 480 by default, 30 s per test, one 60 s slice per test and from the first again when more is asked, a rest under half a slice joining the last one, holds Tctl above 65 C to below 55 C when the Tctl read before its load is at or below 53 C (WARM.rest), the hold cycling inside the wall time, one hold past 300 s is no verdict (D119)"
 proof = "built"
 
 [[requirement]]
 id = "K27"
-statement = "BURST: 480 s, 15 s per test, 2 GB, power-of-two draws plus all, first restart 60 s then 40-80 s, first switch 3 s then 1 or 2 s, run 200-3000 ms, frozen 300-4000 ms"
+statement = "BURST: 480 s, 15 s per test, 2 GB, power-of-two draws plus all, first restart 60 s then 40-80 s, no run under 40 s left at the end, first switch 3 s then 1 or 2 s, run 200-3000 ms, frozen 300-4000 ms"
 proof = "built"
 
 [[requirement]]
@@ -452,7 +457,7 @@ proof = "built"
 
 [[requirement]]
 id = "ALLCORE.continue"
-statement = "A child continued from an all-core stage, or a Bisect of one, re-enters STEADY with each core at the looser of its value and its floor plus the margin; floors and frozen kept, the reclaim run again; validating flows and other stages keep their stage"
+statement = "A child continued after a kernel move from an all-core stage, or a Bisect of one, re-enters STEADY with each core at the looser of its value and its floor plus the margin; floors and frozen kept, the reclaim run again; validating flows and other stages keep their stage; after a power-limit or memory-clock move a child in or past the all-core stages re-enters the same way (L24.d.reproof.allcore)"
 proof = "built"
 
 [[requirement]]
@@ -502,7 +507,7 @@ proof = "built"
 
 [[requirement]]
 id = "ALLCORE.failed_vector.explorer"
-statement = "The fake world records every all-core test and every Bisect slot that delivered a failure, a lost verdict included, and clears one only when an exact replay of it passes before a continue or a re-engage, each of which starts a new epoch whose passes clear nothing earlier; no future completes at or past a recorded vector on every core. SOAK is judged too (D98): a SOAK watch's unblamed record is a failure there. A dead boot while a worker runs an all-core load or a Bisect slot is recorded as that test's failure, since the session remembers it, convicts a core of it or runs it again at the same plan seed; a dead boot shared with another unit, or with no test running, is an incident and is not recorded (D118). The explorer injects an unnamed HOT failure after a paused load"
+statement = "The fake world records every all-core test and every Bisect slot that delivered a failure, a lost verdict included, and clears one only when two clean all-core tests at its vector pass before a continue or a re-engage, each of which starts a new epoch whose passes clear nothing earlier; no future completes at or past a recorded vector on every core. SOAK is judged too (D98): a SOAK watch's unblamed record is a failure there. A dead boot while a worker runs an all-core load or a Bisect slot is recorded as that test's failure, since the session remembers it, convicts a core of it or runs it again at the same plan seed; a dead boot shared with another unit, or with no test running, is an incident and is not recorded (D118). The explorer injects an unnamed HOT failure after a paused load"
 proof = "built"
 
 [[requirement]]
@@ -538,6 +543,11 @@ proof = "built"
 [[requirement]]
 id = "ALLCORE.bisect.hang"
 statement = "A hang in a TRANSIENT Bisect slot of two or more cores is that group's FAIL on resume, its values unchanged (owner 2026-10-17, allcore-bisect.md)"
+proof = "built"
+
+[[requirement]]
+id = "ALLCORE.window.stock"
+statement = "A TRANSIENT or ENDURANCE failure with every owned core at 0, reported or lost with its boot, sets tClean to 0 as a failure at any other values does, so the window it cut runs whole again after the resume and no clean second from before the failure counts"
 proof = "built"
 
 [[requirement]]
@@ -714,7 +724,7 @@ proof = "built"
 
 [[requirement]]
 id = "TERMS.failing_effect"
-statement = "Effects run in order, stop at the first failure, keep the new state and post the failure event"
+statement = "Effects run in order, stop at the first failure, keep the new state and post the failure event, except a resume that goes on or pauses whose own store fails, which goes back to the state it was asked from (L18.c.resume)"
 proof = "built"
 
 [[requirement]]
@@ -794,12 +804,12 @@ proof = "built"
 
 [[requirement]]
 id = "VERDICT.7"
-statement = "UNATTRIBUTED_MCE (no core, or a shared bank) is environment"
+statement = "UNATTRIBUTED_MCE (no core, a shared bank, or a machine check the kernel logs without its details) is environment"
 proof = "built"
 
 [[requirement]]
 id = "VERDICT.8"
-statement = "KERNEL_TROUBLE (lockup, panic, Oops) is environment"
+statement = "KERNEL_TROUBLE (a hard lockup, an RCU stall, a panic, an Oops, a kernel BUG, a bad page, a soft lockup on no CPU of the lane) is environment"
 proof = "built"
 
 [[requirement]]
@@ -830,6 +840,11 @@ proof = "built"
 [[requirement]]
 id = "VERDICT.14"
 statement = "UNEXPLAINED (unknown exit code) is apparatus"
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.floor"
+statement = "The load floor asks of the CPUs of the lane together half of what they could have worked while the payload was let run, its planned rests and its holds left out, with one CPU at work for up to a second of each test the program set up. The least busy CPU must have worked half of the time beside those set-ups, and a twentieth of all of it at least. y-cruncher sets each of its tests up on one CPU, every one it finished and the one it is on, and its clock runs on in a rest: an IDLE test, let run for 0.1 to 0.4 s between rests of 15 to 40 s, is mostly set-ups, and in one of seven recorded healthy ones the second of two CPUs worked a third of the time, while in every recorded BURST, WARM and HOT test all of them worked nearly all of it."
 proof = "built"
 
 [[requirement]]
@@ -959,6 +974,96 @@ statement = "A failed SMU read is G10 (SMU_READ)"
 proof = "built"
 
 [[requirement]]
+id = "VERDICT.41"
+statement = "A contained run proves its width: at each watchdog read and at its stop, what each thread of the scope ran since the last good read, or since the launch, is spread over the lane's CPUs as evenly as it can be, and the share of the least busy CPU adds up. What threads that ended ran in between only the scope's total still holds: it is spread over them, or over the new ones if those are as many. A run whose least busy CPU worked less than the load floor asks of each is NO_WORK_DONE, apparatus, naming both and how many thread reads failed, so a payload running fewer threads than its lane has CPUs, or one thread hopping between them, passes no load that lets it run for more than about two seconds for each test it sets up, as every load but IDLE does at its default length; an IDLE test, which is little else than set-ups, may not show it, and one under two minutes may be let run too little to be judged. A program that keeps its CPUs busy whenever it is let run, but for the time it sets each of its tests up on one of them, passes each load at its default length, however much of it the load rests, also when each of its tests starts new threads. Every other reason a run has no verdict is named first."
+proof = "built"
+
+[[requirement]]
+id = "SAT.sized"
+statement = "stressapptest never starts without a size, for without one 1.0.11 asks for 94 % of all memory, in use or not. The tuner gives it the lane's budget; a run nobody sized takes the live memory budget anew at each launch, and with too little room it is not launched and its core gets no verdict, naming the numbers."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.42"
+statement = "A pass still counts and keeps a note when, from /proc/stat between its launch and our stop, other programs and interrupts took 5 % or more of its lane's CPUs, or a CPU sharing a one-thread test's core was 5 % busy or more; a reading that misses a CPU notes nothing. The tuner keeps the note with the test: a one-core test's, each all-core segment's before its load share, and each memory lane's by core. A test started by hand tells the note of its load in the Test Log and in the run's events."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.43"
+statement = "A payload that ends by itself with code 0 before the engine stops it is UNEXPLAINED, apparatus, naming how early, since every backend runs until the engine stops it; a cut-short run, a load floor not met or a failed read is named first."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.44"
+statement = "The rig reads every core's CO when a test starts, after the tuner's own writes, and again when it ends. A test during which a core's CO moved or became unreadable is not judged, unless the machine slept through it and the core reads what a sleep leaves (VERDICT.sleep): its row ends as apparatus saying so and keeping what the test reported, the session pauses at once as OUTSIDE_WRITE or SMU_READ naming the cores, with no retry, the test stays owed, a machine check it reported is noted unjudged and no bound, best value, count or incident moves. The tuner's own writes while a test runs, as when a pause sends the values back, move the reading taken at its start."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.45"
+statement = "The reading taken when a test starts, once its row is open and before its worker runs, is checked by the machine against the test's vector, the tuner's own writes and the base of the cores the session does not own. A core that moved pauses as OUTSIDE_WRITE and one that cannot be read as SMU_READ, naming the cores: no worker starts, the row ends once as apparatus with no run time and says it was not started, the test stays owed, and no bound, best value or count moves. A refusal for a test that is not the one in flight is dropped, and a row that cannot be closed takes the database failure path."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.47"
+statement = "A test that has not failed leaves no failure to lose. When the database fails, the stock marker says whether the test in flight had failed, by the rules the session judges a report by: one whose worker never started, one the database failure itself stopped, a pass, a first suspect and a result of the environment or of the tool had not, and a resume, in that boot or a later one, moves no bound, count or value for it and runs the test again. A failure, also one the stopped test reports after the marker was written, is marked without that word and its resume takes the test's FAIL rule. A marker whose no_failure field is anything but true is refused as in no shape a build writes."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.48"
+statement = "A revert that leaves a core as another program wrote it stores what it read there with the pause. What a core may hold and who put it there is one fold over what the records of the boot say in the order they happened, the CO journal, the stored reads and the stock marker: a confirmed write or a read leaves that value alone, an unconfirmed write adds its value to what may be there, and a read that gives none of them is another program's. A resume after a dirty boot end takes no core as a crash suspect whose last read in that boot gave neither value the journal left possible: the journaled value was no longer on the core, so no bound or count moves and no stock pause is raised for it. A core another program changed and set back to the tuner's number counts as not the tuner's when the boot ended (L18.d.3.outside). A read at or before the write, one that gives the journaled value, and a row with no time leave the core a suspect."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.sleep"
+statement = "After a sleep since the last test started, an owned core that reads the value its boot set, as the session recorded it, or 0 was reset by the sleep: it is no other program's, a test may start and every core is written again, and a revert writes it back. Any other value is another program's, as without a sleep: the session pauses as OUTSIDE_WRITE, a test it happened under is not judged and the core is left. The record of what the tuner wrote outlives the sleep. A resume in the same boot, also by a new process, goes by the same rule after any sleep since the boot."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.49"
+statement = "A resume told to take back takes the cores another program wrote: where the only thing that would pause it is an OUTSIDE_WRITE on cores the session owns, it resumes, writes every owned core again through the journal, says which reads it took back and runs the owed test. A core the session does not own and a core that cannot be read pause it as before, and with nothing to take back it resumes as any other and says nothing. The driver takes --take-back with --resume alone; without it a resume over such a core pauses again and the core is left."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.50"
+statement = "In the tab, Resume on a session paused over another program's CO write in this boot asks once, naming the pause in words; a yes resumes with --take-back and a no launches nothing; any other pause, and that pause from an earlier boot, resumes without asking and without the flag"
+proof = "built"
+
+[[requirement]]
+id = "DOC.match"
+statement = "What a doc shows of the project exists: every corecycler command it shows is one the command line has, every flag it gives one is a flag the command line takes, every file of the project it names is there, and every link to a file of the project lands on the file and on a heading of it"
+proof = "built"
+
+[[requirement]]
+id = "DOC.cpus"
+statement = "docs/cpus.md is rendered from src/corecycler/smu/cpus.py, the command sets and the Tjmax table, and a page that differs fails; every generation with commands has a row; a recorded fact names what it rests on; the Curve-Tuner's generation label shows on hover how this CPU's values are known"
+proof = "built"
+
+[[requirement]]
+id = "SMU.bulk_proof"
+statement = "A write to all cores counts only when every core the topology names reads the value afterwards, each by its own read: one core that reads another value or gives no reading makes the call false and is named with what it read, whichever core it is and whatever the SMU acknowledged; without a topology that names the cores the write is refused and not sent. reset_all_co is that write of 0. When it is false the tab sends each core back by itself and names the cores it could not prove"
+proof = "built"
+
+[[requirement]]
+id = "SMU.put_back"
+statement = "Sending a core back, to a value held from before or to 0, is the one CO write a reading does not have to precede: put_back_co_offset keeps every other refusal of set_co_offset and is true only when the core then reads the value. The tuner's reverts and putting remembered values back take it, and no tuning write does; a core that does not read the value afterwards is said and recorded as revert_failed with its value unknown and is never taken as put back"
+proof = "built"
+
+[[requirement]]
+id = "SMU.read_first"
+statement = "No CO is written to a core that gives no reading, on every generation, but to send it back (SMU.put_back): an answer outside the range the firmware accepts is not a reading; set_co_offset reads the core before it sends and set_all_co reads every known core; at topology time one read of the lowest known core, addressed as get_co_offset addresses it, decides whether per-core CO is offered, and its reason is the one the tab and the tuner show. The core map stands for the sensors when only the read fails"
+proof = "built"
+
+[[requirement]]
+id = "L01.write"
+statement = "The driver refuses every command at once when --write is not given, before it opens the SMU, a lock, the database or the state directory, and says that nothing was read, written or started. --simulate is its own mode: it goes with --start alone and never with --write, opens the SMU for reads only, keeps what it would have written and reads that back, puts the session's database and state in a temporary directory that is deleted when it ends, labels every line simulated and sends no notification."
+proof = "built"
+
+[[requirement]]
+id = "VERDICT.46"
+statement = "A revert the tuner issues by itself, at a pause, a close, a quarantine or a database failure, reads each core first and writes back only the cores that still read what is expected on them: what this driver last wrote, else what any session of the tool last wrote there in this boot by the CO journal and the stock marker, else the first value the session read there in this boot, else what stood there when the session last ran in it. A core that reads another value is left as it is, said and recorded as co_left, and the stock marker does not name it. A core that cannot be read, one nothing is expected on, and one that a sleep since the last test started can have reset (VERDICT.sleep) is written back, through the driver's put-back write, and counts as put back only when it then reads the value (SMU.put_back). A revert the user asked for, an abort, writes every owned core. A resume pauses again as OUTSIDE_WRITE while such a core reads the other value."
+proof = "built"
+
+[[requirement]]
 id = "PRELUDE.1"
 statement = "The WorkerReported prelude first checks SLEPT"
 proof = "built"
@@ -1080,7 +1185,7 @@ proof = "built"
 
 [[requirement]]
 id = "G7.slept"
-statement = "SLEPT also forgets the resident cache"
+statement = "SLEPT also forgets the resident cache, so the next test writes every owned core; what the tuner last wrote before the sleep still tells it that another program wrote a core since"
 proof = "built"
 
 [[requirement]]
@@ -1120,7 +1225,7 @@ proof = "built"
 
 [[requirement]]
 id = "G12"
-statement = "A setup change is raised at resume; after Continue the child resumes the same loop at the same cursor, but a child continued from the all-core stages re-enters STEADY with the margin (owner 2026-10-15)"
+statement = "A setup change is raised at resume; after Continue the child proves again what the moves void (L24.d.reproof.full to L24.d.reproof.widest) and otherwise resumes the same loop at the same cursor, and after a kernel move a child continued from the all-core stages re-enters STEADY with the margin (owner 2026-10-15)"
 proof = "built"
 
 [[requirement]]
@@ -1352,7 +1457,7 @@ proof = "built"
 
 [[requirement]]
 id = "L01.2.stored"
-statement = "Start refuses while another stored session is held (running or paused), offering Resume N or Abort N"
+statement = "Start, and Validate of a completed session, refuse while another stored session is held (running or paused), the newest or an older one, offering Resume N or Abort N; the Auto-Tuner tab shows the held session, also an older one, so its Resume and Abort are offered there"
 proof = "built"
 
 [[requirement]]
@@ -1373,6 +1478,11 @@ proof = "built"
 [[requirement]]
 id = "L01.6"
 statement = "Gate 6: a thermal sensor reads"
+proof = "built"
+
+[[requirement]]
+id = "L01.6.tctl"
+statement = "Gate 6 also refuses while Tctl gives no reading, after the refusal for no temperature at all: the warm load holds on Tctl and no other input stands in for it (T22.F18), so a session started without it would end every warm test without a verdict."
 proof = "built"
 
 [[requirement]]
@@ -1794,6 +1904,11 @@ statement = "Per core at most k x (abs(p0) + 1) verdicts; at the bound p = 0 is 
 proof = "built"
 
 [[requirement]]
+id = "L05.explorer"
+statement = "The fake world counts each core's clean Search passes at each value in each class and forgets them when a session starts or restarts, a Both start aside; no future completes with a core off stock unless it sits at or behind a value it passed k times in 1T, and in 2T when every owned core has two CPUs, so no step that calls a core proven skips its proof. The explorer re-engages a session that three dead boots quarantined while a walk value had only survived, and one they quarantined from its first test"
+proof = "built"
+
+[[requirement]]
 id = "L06.a"
 statement = "The 2T class re-proves every value with both SMT threads under Kagari, backing off where it fails"
 proof = "built"
@@ -2085,6 +2200,11 @@ statement = "A single-core slot crash convicts c (3 steps) and ends Bisect; a la
 proof = "built"
 
 [[requirement]]
+id = "L09.G4.universe"
+statement = "A crash conviction of any core the Bisect replays ends the Bisect, the core being in the slot that runs or not: the values the Bisect replays hold the one the conviction ruled out, so a later slot would run the core at or past its fail bound. The CO journal names such a core where the machine died after a slot's result was stored and before its values were written back"
+proof = "built"
+
+[[requirement]]
 id = "L09.G5_G9"
 statement = "THERMAL, apparatus and pause retry the same slot; Pause and Abort keep the queue"
 proof = "built"
@@ -2194,7 +2314,7 @@ proof = "built"
 
 [[requirement]]
 id = "L11.h"
-statement = "After a crash tClean goes to 0, whether the flow rule starts a Bisect or a conviction backs a core off"
+statement = "After a crash tClean goes to 0, whether the flow rule starts a Bisect, a conviction backs a core off, the crash counts as an incident with no core blamed or it is charged to a core this session does not own. A process that ends without the machine going down cuts no window"
 proof = "built"
 
 [[requirement]]
@@ -2205,6 +2325,16 @@ proof = "built"
 [[requirement]]
 id = "L12.b"
 statement = "TIGHTEN runs once; a second pass never runs it; with no items it exits at once"
+proof = "built"
+
+[[requirement]]
+id = "L12.window"
+statement = "A reclaim that ends with nothing dirty after a round passed runs the transient window once more at its final values, BURST, WARM, BURST and IDLE until tClean reaches the window, then goes on past TIGHTEN to ENDURANCE, MEMORY, SOAK or FINALIZE; one that passed no round holds the values the window just ran and goes on at once, and a dirty end goes on to its second pass"
+proof = "built"
+
+[[requirement]]
+id = "L12.window.explorer"
+statement = "The fake world records each vector whose TRANSIENT tests passed clean for a whole window on the facts an all-core proof stands on, a silicon failure there starting its count again, and forgets them when a session starts or restarts, a Both start aside; no future completes unless its values sit at or behind such a vector on every core"
 proof = "built"
 
 [[requirement]]
@@ -2470,7 +2600,7 @@ proof = "built"
 
 [[requirement]]
 id = "SOAK.bisect.explorer"
-statement = "The explorer injects each unnamed SOAK failure alone (a silicon verdict naming no core, an unblamed record, a lost verdict, a dead boot): every future reaches a SOAK Bisect and none completes at or past the failed vector (D98; PLAN Next 77)"
+statement = "The explorer injects each unnamed SOAK failure alone (a silicon verdict naming no core, an unblamed record, a dead boot) and a silicon verdict with the database failure that loses it: every future reaches a SOAK Bisect and none completes at or past the failed vector (D98; PLAN Next 77). A database failure alone loses no failure, and no future of it starts a Bisect."
 proof = "built"
 
 [[requirement]]
@@ -2486,7 +2616,7 @@ proof = "built"
 
 [[requirement]]
 id = "L17.d.clean"
-statement = "A clean FINALIZE first writes every owned knob to its final value, then on the next continuation stores completed, sets unattributed to 0 and announces the values"
+statement = "A clean FINALIZE first compares the setup and every core as a test's start does and pauses on what moved, then writes every owned knob to its final value, then on the next continuation stores completed, sets unattributed to 0 and announces the values"
 proof = "built"
 
 [[requirement]]
@@ -2521,17 +2651,32 @@ proof = "built"
 
 [[requirement]]
 id = "L18.c.marker"
-statement = "The stock marker is one fsynced file in the machine state directory naming the boot, the session whose database failed and the cores put at stock"
+statement = "The stock marker is one fsynced file in the machine state directory naming the boot, the session whose database failed and the cores put at stock: it is written naming no core before the write back and written again after it naming each core written back and read back at stock, so a core the write back left at another program's value, one the CPU refused and one whose write was acknowledged and not read back are named by none, a record there counting against the value the CO journal last holds, and a marker whose second write failed names no core; a later database failure before the session was stored writes the marker anew, with its own boot, moment and cores, and carries over only that a failure is due, which a marker of the session that does not say no test had failed leaves due, as does one that cannot be read, another session's leaving none; a failed test reported during the pause writes it again with the same cores and moment. Open points: the marker holds one boot and one moment, so after a later failure a record from before it is placed without the earlier marker, and a failure left due by a marker of an earlier boot is not read by the next resume; a resume whose store fails writes no marker (L18.c.resume)"
+proof = "built"
+
+[[requirement]]
+id = "L18.c.lost_replay"
+statement = "A test owes its replay whatever made it a failure: the stress program's own result, a machine check on the tested core beside a pass, or an unblamed corrected record that recurred. One whose result the database lost owes it at the resume that reads it, as one whose result was stored does: a validation whose values are all at 0 and that failed at stock is aborted, not left completed, by an abort, whether or not the abort's resume could be stored"
+proof = "built"
+
+[[requirement]]
+id = "L18.c.unwritable"
+statement = "While the database takes no writes, every command of the driver but an abort is refused before it runs, naming the failure, with the cores, the stock marker and the stored session as they were: one page written back as it is, asked before the command, says so, which another writer's lock and a file that cannot grow both refuse. An abort is not asked. Over a database that was opened it runs: the system context of a setup the database has not seen stays unrecorded and a line says so, the samples of old passed tests stay and a line says so, and the abort sends a killed tuner's cores to stock, ends aborted with the stored session as it was and leaves the stock marker. A database that cannot be opened refuses every command, the abort too, and corecycler resume --interrupted with it, each as a refusal the boot unit tries again after: one another writer holds or whose file is read-only cannot be opened, since opening it writes, and neither can one that is damaged, that a newer version wrote, or whose folder cannot be made. Open: a database that stops taking writes between that question and a command's first store is a database failure of the run, where a resume is refused (L18.c.resume) and a validation sends the completed values it found on the cores to stock; an abort over a database that cannot be opened leaves a killed tuner's value on the cores until the database opens or the machine reboots; a file that cannot grow is proven with a file size limit, not with a full disk"
+proof = "built"
+
+[[requirement]]
+id = "L18.c.resume"
+statement = "A resume does nothing when what the last boot left cannot be read or when its own store fails: it says the session is not resumed and why, and the stored session, the marker, the CO journal and the cores are as they were. That holds for every resume, one that goes on, pauses, carries on under a new kernel, re-engages a quarantined session or ends the session after repeated crashes, but not for the one an abort runs. The machine answers a resume it does not refuse with one effect, the read of what the last boot left, and changes nothing; what was read decides the resume in one transition, whose effects one function orders: the store first, what is written to the CPU, then what is said, the note that the last boot's end could not be read before the rest. When the read or the store fails the process is in the state the resume was asked from, with the kernel read point it held, and where it holds the session paused for the database with a failure due it writes the marker again as it holds it. The resume of an abort keeps its write back before its store where it pauses, and a read or a store that fails there runs as a database failure does, every owned core sent to stock, so the abort reaches the cores without the database. A quarantine whose store landed sends the cores to stock whatever fails after it, the marker's removal and its notes included. A failure after the resume's own store has landed is a database failure. Open points: a resume that pauses stores the pause before it writes the cores back, so a machine that dies between the two with a killed tuner's bisect group still on the cores charges nobody; an abort in a later boot whose store fails writes a new marker, so the next resume does not read a failure the database had lost; an abort whose resume could not be stored ends the session without a failed test at stock the database had lost, in the same boot too, and no event tells of it; a reading the refused resume took is kept only by its process, so in a later boot a value another program writes before a resume in a new process is taken as the BIOS's; the samples a killed test left loose in the dead boot are packed during the read, before the store, which loses none, and where that pack fails one telemetry_unwritten event is written though the resume is refused"
 proof = "built"
 
 [[requirement]]
 id = "L18.c.marker.session"
-statement = "A resume reads the stock marker of its own session alone, for its lost verdict and for the stock reads it accepts; a crash of another session in the boot a marker names is judged by its own evidence and flow rule, the marker set aside and said (PLAN Next 84)"
+statement = "A resume reads the stock marker of its own session alone for its lost verdict; what a marker of any session says was sent to stock in this boot counts among the tool's writes there (VERDICT.46); a crash of another session in the boot a marker names is judged by its own evidence and flow rule, the marker set aside and said (PLAN Next 84)"
 proof = "built"
 
 [[requirement]]
 id = "L18.c.marker.landed"
-statement = "The stock marker is deleted once a commit or supersede of the session it names has landed, whatever the transition stored (a resume going on or pausing or quarantined, an abort, a continue); a store in the marker's own boot stores, in that same transaction, the moment the marker carried as the session's CO reads, and a store in a later boot needs no moment, since the stored boot moves on; a store of another session, and a store that fails, leave it (PLAN Next 84, Next 86)"
+statement = "The stock marker is deleted once a commit or supersede of the session it names has landed, whatever the transition stored (a resume going on or pausing or quarantined, an abort, a continue); a store in the marker's own boot stores, in that same transaction, the writes of 0 the marker carried, at its moment, as confirmed rows of the session's CO journal, so they are never read as another program's or as what the cores booted with, and each once, also where the process died before the marker was deleted and the next resume reads it again, and a store in a later boot needs no moment, since the stored boot moves on; a store of another session, and a store that fails, leave it (PLAN Next 84, Next 86)"
 proof = "built"
 
 [[requirement]]
@@ -2546,7 +2691,7 @@ proof = "built"
 
 [[requirement]]
 id = "L18.c.marker.unreadable"
-statement = "A stock marker file that cannot be read or deleted, or in no shape a build writes by its JSON or its fields, is refused naming the file and the fault: a resume that reads it, or a store that meets it once a session is stored, pauses the session as DATABASE with every owned core at stock"
+statement = "A stock marker file that cannot be read or deleted, or in no shape a build writes by its JSON or its fields, is refused naming the file and the fault: a resume or a validation that reads it changes nothing (L18.c.resume), and a store that meets it once a session is stored pauses the session as DATABASE with every owned core at stock"
 proof = "built"
 
 [[requirement]]
@@ -2585,8 +2730,13 @@ statement = "Same boot: a resume whose read of this boot's kernel log reports a 
 proof = "built"
 
 [[requirement]]
+id = "L18.d.3.between"
+statement = "After a test whose kernel read succeeded, the wait before the next test ends by reading this boot's journal from that test's last read point, judged as a resume's read is, so a machine check logged between two tests while values are live is never missed; a failed read pauses as kernel_log_unread, and a test with no read point leaves nothing to read."
+proof = "built"
+
+[[requirement]]
 id = "L18.d.3.charged"
-statement = "Same boot: a record is charged to the latest value off stock its core held, by the CO journal and the CO reads of every session in that boot with the first read in a boot standing from the boot's start and the moment a database failure sent the session's cores to stock, carried by its stock marker and stored with the next resume's commit, standing as a stock read of each of them, from its log time less the machine's own check interval and the kernel timer's 1 s rounding (300 s when unread) to its log time, and to stock only when the core held stock that whole window; no charge moves the core deeper; when the read has a record to charge, a journal row or CO read of any session in the boot that cannot be read pauses as database naming that session, and a read with none reads neither"
+statement = "Same boot: a record is charged to the latest value off stock its core held, by the CO journal and the CO reads of every session in that boot, the reads this process took and has not stored yet among them, with the first read in a boot standing from the boot's start and the moment a database failure sent the session's cores to stock, carried by its stock marker and stored with the next resume's commit, standing as a write of 0 to each core it names, from its log time less the machine's own check interval and the kernel timer's 1 s rounding (300 s when unread) to its log time, and to stock only when the core held stock that whole window; a write of 0 inside the window that the journal never confirmed changes no placing, the core then holding 0 or the value before it; a write the journal never confirmed that covers the start of the window places nothing by itself, and a value read or written inside the window after it still decides; no charge moves the core deeper; a CO journal row or CO read of any session in the boot a resume goes on in that cannot be read refuses the resume naming that session, since it leaves open whose value a core holds; a timer read with a record to charge pauses as database for either, and one with none reads neither"
 proof = "built"
 
 [[requirement]]
@@ -2596,7 +2746,7 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.3.outside"
-statement = "Same boot: a record on a core another program wrote while the session was away, or whose CO cannot be read, is charged to its current value and the event log names that cause, except that a record on such a core the session held at stock is named in the event log as not judged, with that cause, unless the CO journal places it at a value other than stock, where it is judged; every other record is judged as normal; then the session pauses as outside_write or smu_read"
+statement = "A record counts by who put its value on the core. The CO journal and the boot's stored reads charge it to the latest value off stock its core held over the window before it (L18.d.3.charged); that value is the tool's where a journal row put it there or a read shows a value the journal left on the core, the journal having written it, going back from that read, before any read showed another value and before the journal confirmed another, and otherwise another program's or the boot's, also where the tool wrote that number at an earlier time. A record at a value of the tool's is judged as normal at it, in the same boot and after a restart, except after a restart from a boot the stock marker names, where every record but the ones the row of the test in flight holds counts at stock (L18.d.4.3a), an open point, also where another program wrote the core later and where the core now reads that very number from the other program. A record at a value the tool only read fails none: on a timer read, a resume in the same boot and a resume after a restart alike the event log names it as not judged because the tuner did not write that value, and no value, bound, incident or crash count moves. In the same boot it pauses nothing by itself, the other program's write pausing the session while it stands; a record of a core the session does not tune is judged whoever set that core's value and pauses as held_knob naming it (G3.held), no write of another program's being watched for there; after a restart the session pauses as held_knob naming the core, a validation owing its stage's test again, and after a crash an uncorrected one is also the crash at a value the session does not own (L18.d.4.3b), its core paused for once and every other record judged as after a crash at a core outside the session. A record a test's own report carries is charged to the value the test ran its core at (G3.charged) and passes through no such reading, an open point. A write the tool never read is invisible to it, so a record logged before the tool first read another program's value counts against the tool's own. A read the database could not take stays with the process until a store lands and places records from then on; when the process ends first, or a later start or validation in it replaces the reads not stored yet, the read is lost and a record from that time is placed as if it had never been taken, at the value the journal last holds or at stock, an open point. Same boot: a record the journal and reads place at stock or nowhere on a core another program wrote while the session was away is named in the event log as not judged, with that cause, and no bound moves, the session's current value not having been on the core; a core another program wrote is treated so also where another core's CO cannot be read. A record on a core whose CO cannot be read is charged to its current value and the event log names that cause, except that one on such a core the session held at stock is named in the event log as not judged, with that cause, unless the CO journal places it at a value other than stock, where it is judged; every other record is judged as normal; then the session pauses as outside_write or smu_read"
 proof = "built"
 
 [[requirement]]
@@ -2606,7 +2756,7 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.3.core"
-statement = "One read judges each core once, by the one record whose verdict is strongest: one that pauses, then the one that leaves the core loosest, then the one that leaves the tighter fail bound; the read's stock verdicts are counted before any record is chosen, one incident for each core with one in a live or same-boot read, a clean end or a test's verdict (L18.d.3.batch), the one incident for a dead boot (L18.d.4.once), and every core's strongest is then chosen against that same state, so the order the kernel log holds the records in never changes a verdict and, outside SEARCH where a stock record pauses, every record charged to a tuned value backs its core off, in every kind of read, a counted stock record set aside being named as counted; the core a same-boot resume fails for the test its database lost is judged by that verdict alone, and a dead boot's convicted core by that conviction alone, save a record of it charged to stock, judged as the stock verdict it is (L18.d.4.3b); the event log names every record set aside"
+statement = "One read judges each core once, by the one record whose verdict is strongest: one that pauses, then the one that leaves the core loosest, then the one that leaves the tighter fail bound; the read's stock verdicts are counted before any record is chosen, one incident for each core with one in a live or same-boot read, a clean end or a test's verdict (L18.d.3.batch), the one incident for a dead boot (L18.d.4.once), and every core's strongest is then chosen against that same state, so the order the kernel log holds the records in never changes a verdict and, outside SEARCH where a stock record pauses, every record charged to a tuned value backs its core off, in every kind of read, a counted stock record set aside being named as counted; the core a same-boot resume fails for the test of that one core its database lost is judged by that verdict alone, a lost test of several cores failing no core and so setting no record aside, and a dead boot's convicted core by that conviction alone, save a record of either at a milder tuned value than the one that failed, which rules that value out too (L05.ruled_out), and a record of a convicted core charged to stock, judged as the stock verdict it is (L18.d.4.3b); the event log names every record set aside"
 proof = "built"
 
 [[requirement]]
@@ -2631,7 +2781,7 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.4.1"
-statement = "Another session wrote CO later in the dead boot: no penalty"
+statement = "Another session wrote CO later in the dead boot: no penalty. Later is after this session's last CO write in that boot or, where it wrote none there, after its first CO read there, so the writes of a parent that completed in the boot its Both session starts in are not later ones and a crash of that start is counted"
 proof = "built"
 
 [[requirement]]
@@ -2646,12 +2796,12 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.4.3a"
-statement = "The session's stock marker naming the dead boot: each in-test core takes its stage's FAIL rule, the crash is an incident, records count at stock, nothing below applies"
+statement = "The session's stock marker naming the dead boot: each in-test core takes its stage's FAIL rule, the crash is an incident, records count at stock but the ones the row of the test in flight holds (L18.d.4.unstored), also one of a core the boot was last read with the BIOS's value on where the marker names that core as sent to 0, while one of a core the marker left at another program's value is not judged and pauses as held_knob, nothing below applies"
 proof = "built"
 
 [[requirement]]
 id = "L18.d.4.3b"
-statement = "An uncorrected core-bank record on a non-zero resident value convicts that core unless its charge is stock (L18.d.4.charged), where it is a stock verdict, or at or behind its fail bound, where it repeats a judged failure (L18.d.3.repeat); a record charged to stock is judged as that stock verdict even when the crash convicts its core by another rule, the core moved once, by the conviction, and every other record of a convicted core, its uncorrected ones included, is named in the event log as decided by the conviction; one naming a held core is evidence plus P(HELD_KNOB); in a crash during the full-set slot of a Bisect over two or more cores none convicts: Q6 decides and each backs its core off as a record (D102), unless the crash is blamed on a core the session does not own, which pauses P(HELD_KNOB) and by itself moves nothing, a record of an owned core charged to the set's values still failing the set; a one-core full set still convicts its core (L09.retest.single)"
+statement = "An uncorrected core-bank record on a non-zero resident value convicts that core unless its charge is stock (L18.d.4.charged), where it is a stock verdict, or at or behind its fail bound, where it repeats a judged failure (L18.d.3.repeat); a record charged to stock is judged as that stock verdict even when the crash convicts its core by another rule, the core moved once, by the conviction, one charged to a milder tuned value than the convicted one rules that value out too, the core moved once, to the looser of the two, and every other record of a convicted core, its uncorrected ones included, is named in the event log as decided by the conviction; one naming a held core is evidence plus P(HELD_KNOB); in a crash during the full-set slot of a Bisect over two or more cores none convicts: Q6 decides and each backs its core off as a record (D102), unless the crash is blamed on a core the session does not own, which pauses P(HELD_KNOB) and by itself moves nothing, a record of an owned core charged to the set's values still failing the set; a one-core full set still convicts its core (L09.retest.single)"
 proof = "built"
 
 [[requirement]]
@@ -2671,7 +2821,12 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.4.poll"
-statement = "A machine-check record lands inside the test that caused it: Start and Resume refuse while the kernel polls the machine-check banks less often than every 5 s, naming the command that sets it (ryzen 2026-10-13: at the default 300 s, corrected records from failed tests on cores 8 and 9 were logged minutes later and paused the session as unstable at stock)."
+statement = "A machine-check record lands inside the test that caused it: Start and Resume refuse while the kernel polls the machine-check banks less often than every 5 s or not at all, naming the command that sets it (ryzen 2026-10-13: at the default 300 s, corrected records from failed tests on cores 8 and 9 were logged minutes later and paused the session as unstable at stock)."
+proof = "built"
+
+[[requirement]]
+id = "L18.d.4.ce"
+statement = "Start and Resume refuse while the kernel ignores corrected machine checks or does not log them (ignore_ce or dont_log_ce set, or either unreadable), after the poll gate and before the lane gate, naming the switch and how to clear it: a core whose CO makes only corrected errors would otherwise pass every test."
 proof = "built"
 
 [[requirement]]
@@ -2690,8 +2845,13 @@ statement = "A single in-test core that was not live is convicted"
 proof = "built"
 
 [[requirement]]
+id = "L18.d.4.death"
+statement = "The value a core held when a boot ended is read from that boot's CO journal, for a conviction by a named record and for a record no moment places alike: the value the journal holds unproven on the core, else the last one it confirmed, a write it never confirmed being no proof that the value changed. A core the journal confirmed no value on held the last value the tool read on it in that boot; where the session's journal put no value on the core and that read is neither 0 nor the value the tool last confirmed there in that boot, in any session, it is the BIOS's or another program's. A core read with another value after its last row held that value, which is another program's. This session does not own such a core for that boot's end: a record that no moment places on it or that is placed at stock, corrected or not, after a crash or a clean end, fails no value, is named in the event log as not judged and pauses the session as held_knob, a validation owing its stage's test again, and a crash with only such a core in test convicts none; a record the journal places at a value off stock on such a core is judged by who put its value there (L18.d.3.outside), one at a value of the tool's failing that value and convicting nothing. The stored state says a core's value only where neither the journal nor a read shows one. The state alone can be one write behind, the machine having died after the write and before the commit, and one ahead, a failed value still being on the core, and each read a crash at a tuned value as one at stock or at a value the core never ran. The fake world gives its resumes the same reading of the journal, and of the reads only the cores a session at rest was paused for as written by another program, each with the value on it then, and refuses one that leaves a core open to the value its journal shows under an uncorrected record."
+proof = "built"
+
+[[requirement]]
 id = "L18.d.4.3f"
-statement = "Unproven resident journal rows are crash suspects and convicted; a Bisect group's slot rows never are"
+statement = "Unproven resident journal rows are crash suspects and convicted at the value the journal holds, which the session may not have stored yet, the machine having died between the write and the commit, or may have left since: the core lands above that value as after a crash in its test, or stays where it stands when that is milder, and the value is ruled out (L05.ruled_out); in a Bisect no row is a suspect, in a slot, where the crash is the group's failure, or between two slots, where it is an incident (L18.d.4.3b.between)"
 proof = "built"
 
 [[requirement]]
@@ -2702,6 +2862,11 @@ proof = "built"
 [[requirement]]
 id = "L18.d.4.3h"
 statement = "Otherwise, with in_test clear, an incident if the session was running, nothing if paused"
+proof = "built"
+
+[[requirement]]
+id = "L18.d.4.3clean"
+statement = "A resume after a clean reboot of a session whose last verdict the database lost (the stock marker names its last boot) restores that verdict as after a dirty end, counting no crash, so a FAIL the database could not store is never tested again."
 proof = "built"
 
 [[requirement]]
@@ -2743,6 +2908,11 @@ proof = "built"
 [[requirement]]
 id = "L18.d.4.once"
 statement = "One dead boot raises the incidents at most once, its crash and its records together: when the crash raised none and any of its records is a stock verdict, the one incident is counted before any record is chosen or judged, and no record adds another, so records at stock on two cores count one, where a read of the live boot counts each (L18.d.3.batch); a stock record then set aside is named in the event log as counted in the dead boot's one incident"
+proof = "built"
+
+[[requirement]]
+id = "L18.d.4.unstored"
+statement = "A test's result is written to its row before the session state that judges it is stored, and the process or the machine can die between the two. The row is opened in the transaction that stores its core as in test, so the session's last row of the stored boot is that test's. A resume reads the row back as the test in flight and its result: a failure there is judged by the rule the same failure is judged by while the session runs, the cores it names, its context, the records it holds and the strike of a first suspect included, so the session stands the same either way, and a failure only the database lost is judged as a silicon failure that names no core. A failure the row holds counts whatever else the resume reads: a marker that says no failure was due, another session's later write and a database that fell behind take none of it away, while a result only the database lost is not counted after another session's later write (L18.d.4.1). The kernel log holds a copy of each record the row holds, of the same core and kind, and the two count once: at the value the CO journal places the copy at by its moment (L18.d.3.charged), not at all where that is another program's, and at the value the test ran the core at where the log has no copy, cannot place it or tells of a boot whose database fell behind. While part of this boot's log is still to be read, a record the row charges to stock is left to that read, since no fail bound would show that it was counted; the records of a result with no verdict are left to the log. A crash of that boot is then charged with no test in flight. It decides the failure too where it convicts every core the failure speaks against by itself, the ones the test named, else the one core it tested; a failure that can be of any core, an all-core one naming none or a live1 test of a core at 0, is decided by any conviction; the cores a failure names beside the convicted ones are judged by it. A core stored as in test whose test left no row, as an earlier build could leave one, is judged by no result, the row of the test before it, of another stage or other values, being none of its own, and tested again. A row that cannot be read back refuses the resume (L18.c.resume). The fake world dies and is killed between the two writes."
 proof = "built"
 
 [[requirement]]
@@ -2797,7 +2967,7 @@ proof = "built"
 
 [[requirement]]
 id = "L18.d.8.sameboot"
-statement = "In the same boot owned reads must equal the last confirmed rows and held reads base, else P(OUTSIDE_WRITE); the marker's stock reads are accepted in its boot"
+statement = "In the same boot owned reads must equal the last confirmed rows, or a last row left unconfirmed that the core reads, or after a sleep what VERDICT.sleep allows, and held reads base, else P(OUTSIDE_WRITE); the marker's stock reads are accepted in its boot"
 proof = "built"
 
 [[requirement]]
@@ -2808,6 +2978,11 @@ proof = "built"
 [[requirement]]
 id = "L18.d.8.reengage"
 statement = "Re-engage on proven ground (from quarantine, interactive only)"
+proof = "built"
+
+[[requirement]]
+id = "L18.d.8.reengage.proof"
+statement = "A re-engage keeps a core proven only when its stored record is proven at a value its CO journal marks survived, above its fail bound; every other core proves again at count 0 in the first single-core class, from its newest survived value above its fail bound backed off as a crash lands, three fine steps toward stock or one step below stock where that would reach it, or from stock with none; a survived mark says only that the machine lived through a test, a fail and a thermal stop among them"
 proof = "built"
 
 [[requirement]]
@@ -3041,6 +3216,11 @@ statement = "Resume after a database failure resets the latch and re-attributes 
 proof = "built"
 
 [[requirement]]
+id = "L23.unstored"
+statement = "A completion the database could not store is none, whether the commit fails or a write before it: the session stays where it stood, its cores go to 0 with the stock marker, it pauses as DATABASE, nothing says it completed, and its resume completes it once the database can store it. An abort that cannot be stored stays aborted in memory alone (L23.G9)."
+proof = "built"
+
+[[requirement]]
 id = "L23.h"
 statement = "In the same boot the session's stock marker makes L18 take the stock reads as the tool's own revert"
 proof = "built"
@@ -3056,8 +3236,38 @@ statement = "The comparison also runs at ValidateProfile"
 proof = "built"
 
 [[requirement]]
+id = "L24.power"
+statement = "A setup change and a power change found together pause once, naming both in one line with the power first to put back; Continue and Restart wait until the power state is back, and a power change alone or nothing changed is refused naming Resume"
+proof = "built"
+
+[[requirement]]
+id = "L24.fresh"
+statement = "The setup a start, a resume, a continue, a restart, a validate or a Both start is judged by is read after the checks that come before it, so a change made while they ran is seen."
+proof = "built"
+
+[[requirement]]
+id = "L24.tuned_bios"
+statement = "A tuned core whose BIOS CO moved across a reboot is named once in the log and pauses nothing, as the tuner writes that core itself and no verdict reads its BIOS value; the line says that the first CO read on the core in this boot is not the recorded one, since neither need be what the BIOS set: a program can have written the core before that read, and nothing tells the two apart. Every resume records the value each tuned core booted with whether it goes on or pauses, so a sleep later in that boot is excused; where it does not go on the line ends there, and a resume that carries the session onto a new kernel keeps what was recorded. What a core booted with is this session's first read of it in the boot, taken before the CO journal or the stock marker shows any session wrote it there. A resume that ends in quarantine records none: the next resume of that boot derives it from the stored reads. Open: a boot value is not seen where the tuner wrote the core in that boot before any read of it, or at a Validate in a later boot; a later sleep in that boot then pauses as OUTSIDE_WRITE. Stock a session left in that boot with neither a journal row nor a marker to show for it, as a quarantine whose every write failed, is taken for the value the cores booted with"
+proof = "built"
+
+[[requirement]]
+id = "G12.live"
+statement = "The Curve Shaper, the PBO limits and every other setup fact a verdict reads are read again before each test, when each test ends and before the session completes; a change another tool made while the session runs pauses it, the test it happened under gives no verdict, a held core written beside it is named in the same line, and a fact of which more cannot be read than when it was recorded pauses as a failed read, never taken as the new setup"
+proof = "built"
+
+[[requirement]]
+id = "G12.row"
+statement = "A test whose setup did not hold reads the same everywhere: a setup fact or a power state that moved, or a fact that cannot be read when the test ends, ends its row as apparatus with the reason the session pauses for and what the test reported, so no margin, split or last result reads a pass or a failure from it; a core a cut all-core test names under such a setup keeps its value; and a machine check the test reported is noted unjudged. A Curve Shaper table the tuner itself sent back at a pause, or failed to, is no move, while a test that was stopped with another table than the session's in place is not judged and its row says what the Shaper read."
+proof = "built"
+
+[[requirement]]
 id = "L24.c.keys"
 statement = "The pausing keys are the setup facts (app, bios, kernel, microcode, pbo, ryzen_smu, smu_firmware) plus one topology key"
+proof = "built"
+
+[[requirement]]
+id = "L24.c.memory"
+statement = "The setup holds the memory clocks, FCLK, UCLK and MCLK to the whole MHz from a calibrated PM table, so a memory profile changed between tests or across a reboot moves the setup; without a calibrated table the fact is a fixed 'not read', which never moves and never pauses as unreadable. A table this CPU has that gives no values, no version or no plausible clocks makes the fact unreadable, a failed read and never a changed profile."
 proof = "built"
 
 [[requirement]]
@@ -3082,6 +3292,41 @@ statement = "Continue seeds a child from the parent under the current setup and 
 proof = "built"
 
 [[requirement]]
+id = "L24.d.reproof.full"
+statement = "A continue after the BIOS, the microcode or the Curve Shaper moved, after a fact or a part of the PBO fact the re-proof rule does not name moved, or after a held core's CO moved voids all proof: each core starts again at NOT_STARTED with its fail bound kept, its value its start when it was proving or proven and its old start else, the flow goes back to the first single-core class, and a validation goes on as a tuning pass"
+proof = "built"
+
+[[requirement]]
+id = "L24.d.reproof.single"
+statement = "A continue after the PBO scalar or boost limit moved, or after the PBO fact appeared, voids the single-core and two-thread proof: every proving or proven core proves its value again at count 0 from the first single-core class, a walk going on as it was, and every stage after runs again"
+proof = "built"
+
+[[requirement]]
+id = "L24.d.reproof.two"
+statement = "A continue after the core layout moved proves the two-thread class again once the session has begun it: one still in the first class goes on as it is, any later one goes back to the end of the first class with every core proven there, so the two-thread class runs next from count 0, or is skipped as on a first pass when a core has one CPU, and every stage after runs again"
+proof = "built"
+
+[[requirement]]
+id = "L24.d.reproof.allcore"
+statement = "A continue after PPT, TDC, EDC or the memory clocks moved runs the all-core stages again: a session in or past them, a Bisect of one and a LIVE1 pass that goes back to MEMORY or FINALIZE included, re-enters STEADY with the margin over its floors, MEMORY following in its turn; one before them goes on as it is; a validation goes on as a tuning pass, since a validation runs no STEADY, TRANSIENT or TIGHTEN"
+proof = "built"
+
+[[requirement]]
+id = "L24.d.reproof.none"
+statement = "A continue after only the tuner version or ryzen_smu moved, or a PBO fact that reads the same parts, proves nothing again: the child goes on where the parent stood, writing its values and reading each write back as every test does"
+proof = "built"
+
+[[requirement]]
+id = "L24.d.reproof.widest"
+statement = "Several moves together take the widest re-proof, and a kernel move among them still adds its LIVE1 pass before FINALIZE; a power-state move still holds the continue until it is put back"
+proof = "built"
+
+[[requirement]]
+id = "L24.reproof.explorer"
+statement = "The fake world keys each clean Search pass and each clean HOT test by the facts its proof stands on and forgets them when a session starts or restarts, a Both start aside: a single-core pass by every verdict fact but the tuner version, the kernel, ryzen_smu, the memory clocks, the core layout and the PBO power limits, a two-thread pass the same but the core layout, and a HOT test by every verdict fact but the tuner version, the kernel and ryzen_smu; no future completes unless each core sits at or behind a value proven in each class on its setup and its values at or behind a vector that passed HOT on it. The explorer moves the tuner version, the core layout, PPT and the PBO scalar between runs, each followed by a continue, and PPT with a kernel, the layout with the scalar, and PPT under a validation"
+proof = "built"
+
+[[requirement]]
 id = "L24.d.restart"
 statement = "Restart passes Start's gates on the stored config and starts a new session, superseding the parent"
 proof = "built"
@@ -3093,7 +3338,7 @@ proof = "built"
 
 [[requirement]]
 id = "L24.d.nochange"
-statement = "The setup records pm_table, python, qt and zenpower too, but never compares them for a pause; on a resume with no verdict change, each of them that changed is written as one setup_noted event line, the session goes on, and its setup takes the new values (design-packaging-trust.md B1 and B4)"
+statement = "The setup records pm_table, python, qt, stress_tools and zenpower too, but never compares them for a pause; on a resume with no verdict change, each of them that changed is written as one setup_noted event line, the session goes on, and its setup takes the new values (design-packaging-trust.md B1 and B4)"
 proof = "built"
 
 [[requirement]]
@@ -3153,7 +3398,7 @@ proof = "built"
 
 [[requirement]]
 id = "L25.e"
-statement = "The engine reports PASS, COMPUTATION, CPU_SIGNAL, UNEXPLAINED (no error text), NOT_STARTED, STALL, OUTSIDE_KILL, THERMAL, the MCE classes, UNVERIFIED, HELD_TOO_LONG, CUT_SHORT and DID_NOT_STOP"
+statement = "The engine reports PASS, COMPUTATION, CPU_SIGNAL, UNEXPLAINED (no error text), NOT_STARTED, STALL, OUTSIDE_KILL, THERMAL, the MCE classes, UNVERIFIED, HELD_TOO_LONG, CUT_SHORT, DID_NOT_STOP and the suspects ABORTED, HUNG and SOFT_LOCKUP"
 proof = "built"
 
 [[requirement]]
@@ -3303,6 +3548,11 @@ statement = "Abort with no value changed returns to completed, save the unresolv
 proof = "built"
 
 [[requirement]]
+id = "L30.e.moved"
+statement = "That abort sends the values back only while the setup and the power read at the abort are the ones the session recorded; a moved or unreadable fact or a moved power leaves every owned core at its baseline, the session completed, and the completion names what moved, since the values were never proven there (the explorer's kernel, validate and abort walk, 2026-11-28)"
+proof = "built"
+
+[[requirement]]
 id = "L30.e.failed"
 statement = "An Abort while a validation owes a failure that moved no value a passing replay ends the session aborted, every owned core at its baseline, saying the validation failed and its values are not restored. The flow records the stage of every failed test at the validated values, a silicon report named or not and with any machine check, and a SOAK failure, unblamed included; a resume records a dead boot's counted incident, its conviction at stock and its crash at a core the session does not own; a machine check at an owned core at stock is recorded as a stock conviction is when an all-core test, another core's one-core test or the kernel log reports it. Each stage is recorded once in the stored flow. Only a clean pass of that stage's test at the same values clears it, the Bisect's exact replay included; a Bisect or a solo test still to run also holds the failure; a passing test whose machine check names a core the session does not own is no failure (D95 and D101, owner 2026-10-27, tuning-loops-round2.md; PLAN Next 60, 62 and 74)"
 proof = "built"
@@ -3319,7 +3569,7 @@ proof = "built"
 
 [[requirement]]
 id = "L30.e.explorer"
-statement = "The fake world keeps its own record of what a validation owes: a failed test at the validated values owes its stage's test, and a dead boot while the stored cores hold them or a stock core's machine check owes the next test at them, whatever its stage. While the cores hold those values no future completes owing, and an Abort ends aborted exactly when something is owed or the values sit at or past a failure the world still holds against them on every core it moved: one no exact replay passed in its epoch, one that failed twice (D118.again) or a failed Bisect slot's vector (D116); a session aborted otherwise breaks the run (D118.abort). The explorer validates a session that owns two of three cores, one at stock, with endurance on and two faults left: a dead boot after LIVE1's last test then an Abort, a memory failure naming the core it does not own then a skipped memory test, a stock core's machine check then an Abort, and every routine fault (D95 and D101; PLAN Next 74, 76 and 77, matrix blind spots 1 and 3)"
+statement = "The fake world keeps its own record of what a validation owes: a failed test at the validated values owes its stage's test, and a dead boot while the stored cores hold them or a stock core's machine check owes the next test at them, whatever its stage. While the cores hold those values no future completes owing, and an Abort ends aborted exactly when something is owed or the values sit at or past a failure the world still holds against them on every core it moved: one that two clean all-core tests at it did not clear in its epoch, one that failed twice (D118.again) or a failed Bisect slot's vector (D116); a session aborted otherwise breaks the run (D118.abort). The explorer validates a session that owns two of three cores, one at stock, with endurance on and two faults left: a dead boot after LIVE1's last test then an Abort, a memory failure naming the core it does not own then a skipped memory test, a stock core's machine check then an Abort, and every routine fault (D95 and D101; PLAN Next 74, 76 and 77, matrix blind spots 1 and 3)"
 proof = "built"
 
 [[requirement]]
@@ -3429,6 +3679,16 @@ proof = "built"
 [[requirement]]
 id = "EVENTS.machine.paused_internal"
 statement = "An internal error in a pause replaces the reason with INTERNAL"
+proof = "built"
+
+[[requirement]]
+id = "EVENTS.paused"
+statement = "Every session that comes to stand paused has one line in its events saying why, a Stop's as stopped by the user's order, and a Stop of one that stands paused already adds none. The Auto-Tuner and corecycler status show that line however many came after it, status likewise the one of a session that ended, and the last line of one that runs."
+proof = "built"
+
+[[requirement]]
+id = "EVENTS.judged"
+statement = "What the tuner decides without a test's own verdict is one judged line in the session's events and on the terminal: a core a machine check or a crash fails, with the value it failed at and the value it holds now; a test a crash or a lost result fails; and a crash or a machine check at a stock value that counts as an incident, with how many the session counts. What a pause names itself gets no such line: a Search result lost at stock moves no value and pauses as STOCK_UNSTABLE naming its core."
 proof = "built"
 
 [[requirement]]
@@ -3766,6 +4026,11 @@ task = "T32"
 [[requirement]]
 id = "H5.w"
 statement = "One shaper band written, read back and restored"
+proof = "built"
+
+[[requirement]]
+id = "H5.w.read"
+statement = "The Curve Shaper is read before a table is written to it, and one that gives no reading gets no write; sending it back, to the table held from before or to 0 on every band (Shaper to 0, an all-zero corecycler shaper --set, the tuner's revert), needs no reading first and counts only when the Curve Shaper then reads that table (docs/decision-read-before-write.md)"
 proof = "built"
 
 [[requirement]]
@@ -4291,7 +4556,7 @@ proof = "built"
 
 [[requirement]]
 id = "D123"
-statement = "A y-cruncher hang is caught in BURST: its hang window counts planned rests, since y-cruncher's own per-test clock keeps running through them, and never heat or unread holds, so on test 409's freeze timeline a hang 16 s or 32 s into its burst segment ends STALL while the same run healthy passes (D123, the Next 91 review: both hangs ended PASS when only thawed time counted)"
+statement = "A y-cruncher hang is caught in BURST: its hang window counts planned rests, since y-cruncher's own per-test clock keeps running through them, and never heat or unread holds, so on test 409's freeze timeline a hang 16 s or 32 s into its burst segment ends HUNG while the same run healthy passes (D123, the Next 91 review: both hangs ended PASS when only thawed time counted)"
 proof = "built"
 
 [[requirement]]
@@ -4421,6 +4686,11 @@ statement = "The SMU-holder gate checks every process by name and, where readabl
 proof = "built"
 
 [[requirement]]
+id = "D84.own"
+statement = "The gate skips only the process its proc tree names as self, so it never refuses itself and a fake or foreign proc tree decides alone which entry is the reader; the process's own pid in another PID namespace skips nothing (a mutation baseline on ryzen went red when a test worker held a fake tree's pid, 2026-11-28)"
+proof = "built"
+
+[[requirement]]
 id = "D85"
 statement = "Old-engine sessions are archived once to a self-describing JSON next to the database, the rows kept, History lists only machine sessions"
 proof = "built"
@@ -4477,7 +4747,7 @@ proof = "built"
 
 [[requirement]]
 id = "D118.cleared"
-statement = "A remembered vector is cleared by the first clean all-core pass (PASS, no machine check, not skipped) at that vector after its first failure, when that failure came from a test outside a Bisect and the session has remembered no failure since: a stage test re-run at it, the full-set re-test of the Bisect it began and a validation's replay at it all clear it. A Bisect slot's failure is never cleared, so a stage test at a failed slot's vector after a conviction clears nothing (D116); a LIVE1 test or a LIVE1-begun slot at the vector clears nothing, and a continue or a re-engage between the failure and the pass leaves it uncleared. A close and resume keep the mark and the failure still to be cleared, and a validation and a continue keep the marks (D118 and D95; PLAN Next 85, review round 1)"
+statement = "A remembered vector is cleared by the second clean all-core pass (PASS, no machine check, not skipped) at that vector after its first failure, when that failure came from a test outside a Bisect and the session has remembered no failure since; the first clean pass only counts toward it: a stage test re-run at it, the full-set re-test of the Bisect it began and a validation's replay at it each count. A Bisect slot's failure is never cleared, so a stage test at a failed slot's vector after a conviction clears nothing (D116); a LIVE1 test or a LIVE1-begun slot at the vector counts nothing, and a continue or a re-engage between the failure and the second pass leaves it uncleared and drops its count. A close and resume keep the mark, the failure still to be cleared and its count, and a validation and a continue keep the marks (D118 and D95; PLAN Next 85, review round 1)"
 proof = "built"
 
 [[requirement]]
@@ -4492,12 +4762,17 @@ proof = "built"
 
 [[requirement]]
 id = "D118.abort"
-statement = "An Abort of a validation whose values an uncleared remembered failure bars, on every core it moved, ends aborted with every owned core at its baseline, sending no value back, as one owing a replay does: a failure that repeated at those values (D118.again), a failed Bisect slot's vector, or a failure stored by a build that kept no mark. A validation whose single failure at its values an exact replay passed clean is restored completed with its values, as is one at values no remembered failure bars (D118 and D95; PLAN Next 85, review round 1)"
+statement = "An Abort of a validation whose values an uncleared remembered failure bars, on every core it moved, ends aborted with every owned core at its baseline, sending no value back, as one owing a replay does: a failure that repeated at those values (D118.again), a failed Bisect slot's vector, or a failure stored by a build that kept no mark. A validation whose single failure at its values two clean all-core passes at them cleared is restored completed with its values, as is one at values no remembered failure bars (D118 and D95; PLAN Next 85, review round 1)"
 proof = "built"
 
 [[requirement]]
 id = "D118.stored"
 statement = "The stored session keeps the cleared vectors and the one failure a re-test may still clear; a session stored before the record existed reads as none cleared and none clearable. A core is an integer in every stored vector, never 0.0 or true. A failed list naming a vector twice refuses the session naming failed_vectors, a cleared list that is not a list of owned vectors, holds a vector twice or names one not remembered refuses it naming cleared_vectors, and a clearable vector that is malformed, not remembered or already cleared refuses it naming clearable_vector (D118; PLAN Next 85)"
+proof = "built"
+
+[[requirement]]
+id = "D118.stored.passes"
+statement = "The stored session keeps how many clean all-core passes its clearable vector has had; a session stored before the count existed reads as none, and a stored count that is no integer, a bool among them, is below 0 or at or above the passes that clear, or is above 0 with no clearable vector refuses the session naming clearable_passes"
 proof = "built"
 
 [[requirement]]
@@ -4739,7 +5014,7 @@ proof = "built"
 
 [[requirement]]
 id = "KC.2"
-statement = "In the same boot an owned core must read its last confirmed write and a held core its base, else P(OUTSIDE_WRITE) naming the core, the read and the expected value"
+statement = "In the same boot an owned core must read its last confirmed write, or its last write when it reads exactly that and the tuner died before it could confirm it, or after a sleep the value the boot set or 0, and a held core its base, else P(OUTSIDE_WRITE) naming the core, the read and the expected value"
 proof = "built"
 
 [[requirement]]
@@ -4764,7 +5039,7 @@ proof = "built"
 
 [[requirement]]
 id = "KC.7"
-statement = "At Validate an unreadable CO and a moved power state refuse; owned cores are not compared"
+statement = "At Validate an unreadable CO and a moved power state refuse. An owned core that reads a value the completed session did not leave on it, neither its own value, its baseline, the value the boot set as the session recorded it, nor 0, is named with what it reads, and Validate writes nothing until that is acknowledged, also where the setup changed and it would pause and send the cores back, by --acknowledge at the command line and by the app's question, as a Start asks; the acknowledgement is a session event. The fake world refuses a validation that goes on over another program's value unasked, and its walk writes one on a completed session."
 proof = "built"
 
 [[requirement]]
@@ -4783,6 +5058,11 @@ statement = "The rig reads the setup for Start, Resume and Validate; Start store
 proof = "built"
 
 [[requirement]]
+id = "L24.l24a.unread"
+statement = "A setup fact that was unreadable when the session recorded it and reads now pauses like any differing fact, named as unreadable until now when all of it that did read before reads the same; when nothing else moved, the pause offers Continue and Restart and nothing to put back."
+proof = "built"
+
+[[requirement]]
 id = "L24.l24a.compare"
 statement = "At Resume, after the attribution and before any write, a differing key (readable against unreadable included) pauses SETUP_CHANGED naming each key with its old and new value, every core at baseline; the kernel alone differing continues by itself instead at a resume or continue (KERNEL.continue)"
 proof = "built"
@@ -4798,8 +5078,13 @@ statement = "Continue and Restart are valid only while paused SETUP_CHANGED with
 proof = "built"
 
 [[requirement]]
+id = "L24.l24b.once"
+statement = "A continue or a restart answers the setup change its own resume found, before any test runs. A setup that moves after that pauses the session and waits for an answer of its own."
+proof = "built"
+
+[[requirement]]
 id = "L24.l24b.continue"
-statement = "Continue: the child is the parent's state under a new id and the setup now; it commits, clears the marker, writes the baseline and schedules"
+statement = "Continue: the child is the parent's state under a new id and the setup now, with what the moves void proven again (L24.d.reproof.full to L24.d.reproof.widest); it commits, clears the marker, writes the baseline and schedules. A core another program wrote in this boot is named with both values and asked about before anything is stored or written, and the child's events keep the answer"
 proof = "built"
 
 [[requirement]]
@@ -4859,7 +5144,7 @@ proof = "built"
 
 [[requirement]]
 id = "KERNEL.final"
-statement = "A continued session, by hand or by itself, is marked carried until its final pass ends: reaching FINALIZE clean while marked, it runs one full LIVE1 pass, every owned core tested alone at its value on the new setup, whatever stage it was continued in and whatever LIVE1 ran before, a continue during the final pass starting it again from its first core with any crash bisection in it kept; nothing moves and it completes, a value moves and it enters the dirty loop; an abort while marked leaves a continued validation aborted, never completed"
+statement = "A session continued after a kernel move, by hand or by itself, is marked carried until its final pass ends: reaching FINALIZE clean while marked, it runs one full LIVE1 pass, every owned core tested alone at its value on the new setup, whatever stage it was continued in and whatever LIVE1 ran before, a kernel continue during the final pass starting it again from its first core with any crash bisection in it kept; nothing moves and it completes, a value moves and it enters the dirty loop; an abort while marked leaves a continued validation aborted, never completed; a continue with no kernel move keeps the mark its parent had"
 proof = "built"
 
 [[requirement]]
@@ -4959,8 +5244,228 @@ statement = "History shows one Show selector with three views and counts; the se
 proof = "built"
 
 [[requirement]]
+id = "UI4.evidence"
+statement = "History's line for an ended test names beside its verdict the cores a machine check was logged on while it ran, and says when that evidence cannot be read, so a pass never stands alone over a logged fault."
+proof = "built"
+
+[[requirement]]
+id = "RUN.setup"
+statement = "A stress run started by hand is filed under the setup read at its start, every fact of it part of that setup's identity: each core's CO, the PBO scalar, the boost limit, PPT, TDC, EDC and the Curve Shaper, which the setup's note names off 0 and names as not read when it could not be, a setup of its own. The run's own events name the Curve Shaper it started with and what of the CO and the Shaper could not be read then. The setup is read again when the run ends or is stopped: a fact that changed is named in the run's events with both values and ends the run as setup changed, and a fact that can no longer be read is named and is no change."
+proof = "built"
+
+[[requirement]]
+id = "RUN.setup.older"
+statement = "A setup stored before the PBO scalar, the boost limit and the Curve Shaper were part of its identity keeps the runs filed under it and takes no new ones on a CPU that reads them, and History says in its tooltip that its runs were not told apart by them."
+proof = "built"
+
+[[requirement]]
+id = "RUN.setup.shown"
+statement = "History lists a run whose setup changed with that as its status and with no result, in its detail and beside other runs too, and counts it neither as a pass nor as a failure of the setup it is filed under; the status bar says the change when such a run ends. A setup tells in its tooltip the boost limit and the power limits its columns leave out, and runs filed under none are said to have no setup recorded."
+proof = "built"
+
+[[requirement]]
+id = "RUN.verdict"
+statement = "A test started by hand fails a core only for what is the core's own: a machine check on it, a wrong result or a crash of the program on it. After heat, a suspect, a refused launch or any other test that says nothing about the core, the core has no verdict and the reason is told. Over several rounds one failure fails the core, and one round without a verdict leaves it without one. The core grid, the Results table and summary, the button that retests, History's run, its comparison and the stored counts all say the same. A core's error count counts its failures alone: a test without a verdict tells its reason and counts none."
+proof = "built"
+
+[[requirement]]
+id = "RUN.pause"
+statement = "The pause between cores belongs to the core tested before it. A pass waits for the pause: a machine check on that core in it fails the core, and heat or a fault no core is blamed for leaves it without a verdict and ends the run. A result that is no pass is told and stored before the pause, and what the pause then shows stands beside it; a kernel log that could be read neither in the test nor in the pause is told once. The pause is no part of the core's test time and none follows the core that ends the run. A run that is stopped in the pause, or whose window closes or is told to quit, still records the core tested before it."
+proof = "built"
+
+[[requirement]]
+id = "RUN.found"
+statement = "A machine check that names another core than the one a test started by hand has under test fails the core it names, at once and whatever that core's own rounds say: it is told and stored once in each test of another core, with an error, a line and a History row of its own, it counts no round, and it brings a core the run did not choose into the run's counts. It is found in an idle phase, the log check and the pause as in a load, and ends a run that stops at the first error there and then. One on a CPU that no core has is a note of the run."
+proof = "built"
+
+[[requirement]]
+id = "RUN.poll"
+statement = "A test started by hand and a memory test run with the kernel's machine-check poll at 5 s where they may raise it, put the old value back, and say what still hides a corrected error or logs it late: a stress run in the Test Log and in its events, a memory test beside its error sources. Raising the poll makes the kernel log what the CPU still held, so the first load starts one poll later: a stress run says so, tells what is logged by then as a note from before the run and fails no core for it. Stop counts from before that wait and ends it with nothing tested."
+proof = "built"
+
+[[requirement]]
+id = "RUN.close"
+statement = "A run started by hand that ends while the window asks whether to stop it and exit ends as any other: its record is ended, its end is told and the window can start the next one when the answer was no."
+proof = "built"
+
+[[requirement]]
+id = "RUN.rounds"
+statement = "A round of a run started by hand counts as completed only when every core of it has its result. A run holds the count of its own cores from its start, and one that ended before its last round says so in the status bar and in its events, and History lists it as ended early, never as completed. The events of a stopped run say how many of its rounds were completed, and name nobody as the one who stopped it."
+proof = "built"
+
+[[requirement]]
+id = "RUN.live"
+statement = "While a run started by hand goes, the core grid and the Results table follow the core under test: its phase in the words of the form, its time from its start through every launch, and its result at once, also when its program never started. A core cut by a stop or by an error of the tool goes back to what its finished rounds said. A new run, a memory test and the tuner start the core grid with nothing left of what ran before, and a tuning session that goes on shows every core of its own again. A session that is deleted leaves none of its cores on the Auto-Tuner tab or in the core grid, where the results of a test by hand stay, also when an older session is left to show: a session at rest overwrites no result of a test by hand, and the tuner that starts clears the grid first. An abort beside a test of this window changes neither its grid and its status line nor what the test locks."
+proof = "built"
+
+[[requirement]]
+id = "RUN.events"
+statement = "The events of a run started by hand read in History as words: what the program and the setup were, and each phase in the words of the form, with no stored name of an event or a phase."
+proof = "built"
+
+[[requirement]]
+id = "NG.checked"
+statement = "stress-ng runs its matrix product on every CPU of a lane, with the matrix stressor that computes it twice and compares, whatever instruction set a profile names. Its fft method, once run for AVX and AVX2, checks no result: 0.22.03 given a wrong value for every cexp call still said passed, while its rand48 method failed at the first wrong value. It has no switch for its instructions, so the form offers none, as for stressapptest, a saved profile that names one for it is refused, and History names for a run only the settings its program has."
+proof = "built"
+
+[[requirement]]
+id = "HIST.export"
+statement = "An export from History that cannot be written says why and is no internal error, and the file that was there before stays whole."
+proof = "built"
+
+[[requirement]]
+id = "E6.tools"
+statement = "A path the user designates for a program is used at once and recorded beside the recorded ones. A record that cannot be read or written, also one behind a link that leads nowhere, stays as it is, and the dialog says that the path is used until the app closes. A file that cannot run is refused before it replaces a recorded path. The Auto-Tuner's driver is given the paths the window uses, and a variable the user set for a program stays theirs."
+proof = "built"
+
+[[requirement]]
+id = "UI5.one_line"
+statement = "A table shows one line per row: a text too long for its cell ends in dots, none is cut in half, and every text sits on the middle of its row."
+proof = "built"
+
+[[requirement]]
+id = "RUN.unrecorded"
+statement = "A run started by hand that History could not take still runs, and the status bar says with the reason that it is not recorded, when it starts and when it ends."
+proof = "built"
+
+[[requirement]]
+id = "RUN.program"
+statement = "Each program a run starts is named by its file and the start of that file's SHA-256, or with the reason it cannot be: in a tuning session's setup, where a resume notes another one and proves nothing again for it, and in the first event of a run started by hand."
+proof = "built"
+
+[[requirement]]
+id = "UI4.setup.names"
+statement = "History shows each fact of a session's setup under the name a changed setup is told in, and every fact a setup records has one."
+proof = "built"
+
+[[requirement]]
+id = "YC.ceiling"
+statement = "For y-cruncher the instruction set is a ceiling on the binary: the strongest one the CPU runs that needs nothing beyond it, named in the form before a start, and a start is refused with the reason when none installed stays within it; which of its tests run is its own setting, every test when none is named, shown only for a program that has its own tests; a profile naming a test its program lacks is refused; no test of the tuner puts a ceiling on the binary"
+proof = "built"
+
+[[requirement]]
+id = "UI5.tjmax"
+statement = "The Configuration tab offers a model the Tjmax table names no temperature limit above its Tjmax and says that maximum beside the limit; a profile's limit above it is shown as the maximum; a model the table does not name keeps the whole range and is told no maximum"
+proof = "built"
+
+[[requirement]]
+id = "UI5.tells"
+statement = "Every session button of the Auto-Tuner says what it does in its tooltip and accessible description, from one table; a button without an entry fails the tab's build"
+proof = "built"
+
+[[requirement]]
+id = "UI5.rows"
+statement = "The Auto-Tuner's core table names its rows by core id alone: no row numbers and no corner button"
+proof = "built"
+
+[[requirement]]
+id = "UI5.words"
+statement = "The session log in the Auto-Tuner and in History names each line by its kind in words from one table, which holds a label for every kind the tuner writes and no other; a kind an older database holds is shown as stored. It words a pause reason as the status line does and shows every other message as written, and no stored message names a command-line flag. Every status a session or a run is stored with has a word of its own too"
+proof = "built"
+
+[[requirement]]
+id = "UI5.next_step"
+statement = "On the Auto-Tuner one button is green, the step that goes on: Resume while a session can be resumed, Start otherwise"
+proof = "built"
+
+[[requirement]]
+id = "UI5.compact"
+statement = "The Curve-Tuner's per-core table is as wide as its columns, so a core's value now on the CPU sits beside its value to set, and every button is as wide as its label"
+proof = "built"
+
+[[requirement]]
+id = "UI5.core_list"
+statement = "The core list on the left never stretches the window: it scrolls where the window has no room for every core, the scroll bar beside its text, a core has a second line only while it is tested and something was read, that line has its room at rest too, so a core's test neither brings the scroll bar nor takes it away, and what a core does, with its errors, its value and its time is shown whole"
+proof = "built"
+
+[[requirement]]
+id = "UI5.plain_memory"
+statement = "The Memory tab's headings are in sentence case, no text on it holds a dash or a chain of bars, its tools line names only what is missing and is hidden when nothing is, and Refresh is as wide as its label"
+proof = "built"
+
+[[requirement]]
+id = "UI5.start_line"
+statement = "The status bar names each device that could not be opened at start in plain words, in the status bar's own font, and keeps each path and error in its tooltip"
+proof = "built"
+
+[[requirement]]
+id = "UI5.status_bar"
+statement = "The status bar says that the Auto-Tuner or the memory test runs and that it ended, never the result of a run before it."
+proof = "built"
+
+[[requirement]]
+id = "UI5.no_history"
+statement = "Without an open history database the Auto-Tuner says that no session can be shown and why, and never that there is none."
+proof = "built"
+
+[[requirement]]
+id = "UI5.running_at_start"
+statement = "A window opened while the tuner runs locks the same controls and shows the same cores as one that was open when it started."
+proof = "built"
+
+[[requirement]]
+id = "UI5.greyed"
+statement = "A Curve Shaper field can be typed into only where the Shaper can be written: the generation has the command, the driver is open and no tuner runs; an offset field stays typeable, since its value can go to a file"
+proof = "built"
+
+[[requirement]]
+id = "UI5.keyboard"
+statement = "The Tab key goes through every control of a tab and back to the tab bar. It passes a table, whose cells the arrow keys reach, and in the Curve-Tuner it goes from core to core, each brought into view, before the buttons below. Each control it stops at has a name of its own for a screen reader, a drop-down through its label, since Qt on Linux gives a drop-down's choice as its name."
+proof = "built"
+
+[[requirement]]
+id = "UI5.wheel"
+statement = "The mouse wheel over a value field or a drop-down that is not in use scrolls the page behind it and changes nothing; it changes the one that is in use, which it never becomes by the wheel."
+proof = "built"
+
+[[requirement]]
+id = "UI5.copy"
+statement = "A line that gives a reason, a result or a command can be selected with the mouse and copied, so it is run or reported without typing it off."
+proof = "built"
+
+[[requirement]]
+id = "UI5.scheme"
+statement = "A window that is open while the desktop changes between light and dark looks like one opened after the change: what is painted reads the theme as it paints, and every style sheet, coloured text and coloured table cell is set again."
+proof = "built"
+
+[[requirement]]
+id = "UI5.changed"
+statement = "In the Curve-Tuner a value to set that differs from what the CPU was read to run stands out in the colour of what is active, until the CPU runs it; a Curve Shaper value stands out only against a Shaper that was read, and a locked field or one that only stands in does not; a value loaded for a core that gives no reading stands out at once. The button that writes the changed values says so."
+proof = "built"
+
+[[requirement]]
+id = "UI5.driver_words"
+statement = "The Auto-Tuner's driver line says in words what was asked of the tuner and how it ended; the driver's process id and flags go to the log."
+proof = "built"
+
+[[requirement]]
+id = "UI5.driver_line"
+statement = "A long line in the Auto-Tuner's driver line wraps and never widens the tab, so a refusal with its reason leaves the settings beside it as they were"
+proof = "built"
+
+[[requirement]]
 id = "E6.cli"
-statement = "cli.py tune and the session commands forward to the live driver, each session command taking its SESSION_ID first"
+statement = "cli.py tune and the session commands forward to the live driver, each session command taking its SESSION_ID first; tune gives the driver --write unless it is given --simulate"
+proof = "built"
+
+[[requirement]]
+id = "E6.unknown"
+statement = "A first argument that is neither an option nor a command is refused with exit code 5, naming it and the commands. The window opens without one, or with an option for Qt."
+proof = "built"
+
+[[requirement]]
+id = "E6.help"
+statement = "A command given -h or --help prints the one usage text and does nothing else."
+proof = "built"
+
+[[requirement]]
+id = "E6.extra"
+statement = "doctor and status take no further word: one given is refused by name and nothing is listed."
+proof = "built"
+
+[[requirement]]
+id = "E6.words"
+statement = "What the driver refuses before a session opens, an option included, is told under the command that was typed, in words for it, and never under the module that reads it. The app shows the reason alone."
 proof = "built"
 
 [[requirement]]
@@ -4980,7 +5485,7 @@ proof = "built"
 
 [[requirement]]
 id = "E6.B0"
-statement = "Start, Resume and Validate refuse a configuration outside its ranges: no or a repeated core, a knob under its floor, fine above coarse, an unknown CO range, max_offset outside, cool_min above cool_cap, stage_seconds not burst, warm and idle once each above 0"
+statement = "Start, Resume and Validate refuse a configuration outside its ranges: no or a repeated core, a value that is no finite number, a knob under its floor, fine above coarse, an unknown CO range, max_offset outside, cool_min above cool_cap, stage_seconds not burst, warm and idle once each above 0"
 proof = "built"
 
 [[requirement]]
@@ -5101,7 +5606,7 @@ task = "S1"
 
 [[requirement]]
 id = "GUI.SIGNAL_QUIT"
-statement = "A stop signal schedules the GUI's quit on the event loop and never closes the window inside the slot it interrupted."
+statement = "A stop signal schedules the GUI's quit on the event loop and never closes the window inside the slot it interrupted. The tests the window runs are stopped before that quit, and again whenever the program ends."
 proof = "built"
 
 [[requirement]]
@@ -5126,7 +5631,7 @@ proof = "built"
 
 [[requirement]]
 id = "S0.view"
-statement = "The Curve-Tuner tab shows the Curve Shaper now on the CPU, read whenever the tab is shown, or why it cannot; History shows each tuning session's recorded setup, the Curve Shaper included (owner 2026-10-13: the Shaper has no screen until it is built)."
+statement = "The Curve-Tuner tab shows the Curve Shaper now on the CPU, read whenever the tab is shown, also while the core map refuses every core's CO, or why it cannot; History shows each tuning session's recorded setup, the Curve Shaper included (owner 2026-10-13: the Shaper has no screen until it is built)."
 proof = "built"
 
 [[requirement]]
@@ -5135,13 +5640,43 @@ statement = "The Curve-Tuner tab shows the Curve Shaper as a table of five bands
 proof = "built"
 
 [[requirement]]
+id = "BUDGET.room"
+statement = "Of the memory limits on the lanes' cgroup and on those above it, the one with the least room left under it bounds the budget, not the one with the smallest number: a roomy 8 GB under a parent with 2 GB left gives 2 GB. File cache is room, since the kernel drops it when it is needed."
+proof = "built"
+
+[[requirement]]
+id = "O19.watts.sleep"
+statement = "Package and per-core power is energy counted between two reads over the time between them. A suspend can restart the counters, and the clock that times them stands still in it, so a reading whose interval holds a suspend is left out instead of showing kilowatts, and both readers start over, so a read that fails right after it leaves no later interval across it."
+proof = "built"
+
+[[requirement]]
+id = "L01.7.probe"
+statement = "The probe that proves a scope can hold a test on its CPUs asks for a CPU the app itself may use, so a session kept off CPU 0 is not told its systemd delegates no cpuset. Every start probes anew, so a systemd that was busy or has been set up since needs no restart of the app; the launches of that start go by its probe."
+proof = "built"
+
+[[requirement]]
+id = "K20.last"
+statement = "A program that checks its work once more after SIGTERM gets the time for it before the grace begins, but only when its run came to its end: stressapptest goes through all its memory again, so it is allowed a second per 1000 MB (4096 MB took one busy core 0.8 s). The load goes on in that check, so the thermal watch and the heartbeat go on too, and heat, a stop or a fault ends the wait. The run's own seconds do not count it."
+proof = "built"
+
+[[requirement]]
+id = "CCD.l3"
+statement = "A core's CCD comes from its L3 only where one L3 means one CCD, from Zen 3 on. A Zen, Zen+ or Zen 2 die holds two core complexes with an L3 each (AMD 56338, NUMA topology for family 17h models 30h-3Fh: 2 CCXs per CCD), so on family 17h with more than one L3 the CCD of a core and the number of CCDs are unread: no core is shown another CCD's temperature and no count is told."
+proof = "built"
+
+[[requirement]]
+id = "S1.load.shaper"
+statement = "Loading a completed session's values into the Curve-Tuner tab also fills in the Curve Shaper the session proved them with, a Both session's own table or the one a CO session's setup recorded, 0 included, and the banner names both buttons and stays until both have written, since the two hold only together; its table stays in the fields with it, also when the CPU refused it or Shaper to 0 was pressed first, which asks for a table the CPU was running to be written again, as writing any other table does. Values read from the CPU into the fields end both, and values loaded later take what is left of an earlier session out of the fields. A table the CPU already runs leaves only the values to write, and where no Curve Shaper can be written a table off 0 is only named."
+proof = "built"
+
+[[requirement]]
 id = "S1.read"
-statement = "The Curve-Tuner tab reads every core's CO and the Curve Shaper when it is shown and every 5 s while it stays shown, into Now on the CPU and the Shaper line, never over a value being edited, and stops reading when hidden; Fill from CPU copies them into the values to set; a written core shows the value read back (owner 2026-10-13: the GUI is automatic and shows what it reads)."
+statement = "The Curve-Tuner tab reads every core's CO and the Curve Shaper when it is shown and every 5 s while it stays shown, into Now on the CPU and the Shaper line, never over a value being edited, and stops reading when hidden; Fill from CPU copies them into the values to set, 0 for one that could not be read; a written core shows the value read back (owner 2026-10-13: the GUI is automatic and shows what it reads)."
 proof = "built"
 
 [[requirement]]
 id = "S1.setchanged"
-statement = "Set changed writes only the cores whose Value to set differs from the CO read at that moment, an unreadable core counting as different, after a confirmation naming each core with its read and its new value; with nothing different it writes nothing and says so; there is no per-core Set (owner card 2026-10-13)."
+statement = "Set changed writes only the cores whose Value to set differs from the CO read at that moment, an unreadable core counting as different once a value was typed or loaded into its field, after a confirmation naming each core with its read and its new value; with nothing different it writes nothing and says so; there is no per-core Set (owner card 2026-10-13)."
 proof = "built"
 
 [[requirement]]
@@ -5221,9 +5756,13 @@ proof = "built"
 
 [[requirement]]
 id = "T22.F18"
-statement = "Tctl is recorded only from the input labelled Tctl and the hottest temperature only over inputs that read; an unread label is named."
-proof = "not built"
-task = "T22"
+statement = "Tctl is recorded only from the input labelled Tctl and the hottest temperature only over inputs that read; an unread label is named. On a CPU whose driver labels no input Tctl the Monitor shows the hottest input as Hottest, in the label and the chart, and no input under Tctl's name."
+proof = "built"
+
+[[requirement]]
+id = "DB.adopt"
+statement = "A history an older version left under /root is copied into the user's in one transaction and renamed. A run or a session the user's history holds already, by its start and settings, is not copied again with what belongs to it, so a root history that could not be renamed, or that was copied by hand and has grown since, adds only what is new."
+proof = "built"
 
 [[requirement]]
 id = "T22.F19"
@@ -5261,13 +5800,18 @@ statement = "Every button of the Auto-Tuner tab is listed with its reaction, and
 proof = "built"
 
 [[requirement]]
+id = "UI5.settings_unread"
+statement = "Settings that cannot be read, also behind a link that leads nowhere or in a folder that may not be searched, or that hold a wrong type leave their file as it is: the defaults are in use, the status bar says so with the reason, nothing is saved over the file, and no old run is deleted. Settings that were read delete at start the runs older than they say, 0 none."
+proof = "built"
+
+[[requirement]]
 id = "T23.config.load"
-statement = "A profile, loaded from a file or the saved settings, is shown only when the Configuration tab holds every field as stored; otherwise nothing changes and each field is named with the stored value and what the form would show (a temperature limit of 40.0 would have shown 50.0, raising the thermal stop; scratch/design/t23-config-results.md C1)."
+statement = "A profile, loaded from a file or the saved settings, is shown only when the Configuration tab holds every field as stored; otherwise nothing changes, no ticked core staying none, and each field is named with the stored value and what the form would show (a temperature limit of 40.0 would have shown 50.0, raising the thermal stop; scratch/design/t23-config-results.md C1)."
 proof = "built"
 
 [[requirement]]
 id = "T23.history.delete"
-statement = "Deleting a setup in History deletes its stress runs only; a setup that tuner sessions name is refused, naming the sessions to delete first under Tuning sessions, where the mid-run and successor guards apply (scratch/design/t23-curve-history.md defect 1: a running session held by a live driver was deleted with its setup)."
+statement = "Deleting a setup in History deletes its stress runs only; Delete Selected means the selected setup while none of its runs is selected, and once that setup is gone no other is chosen in its place, also when History is read again; the question names the setups by BIOS and CO and the sessions by their numbers, those chosen when the button was pressed; a setup that tuner sessions name is refused, naming the sessions to delete first under Tuning sessions, where the mid-run and successor guards apply (scratch/design/t23-curve-history.md defect 1: a running session held by a live driver was deleted with its setup)."
 proof = "built"
 
 [[requirement]]
@@ -5277,7 +5821,42 @@ proof = "built"
 
 [[requirement]]
 id = "T23.history.uncapped"
-statement = "Every list History, corecycler resume --interrupted and corecycler status read holds every row, so no count shown as a total is a capped read: 501 runs show 501 and a setup's delete names all 501, 102 sessions show 102 rows, 101 setups 101, and an interrupted session older than the newest 50 still resumes (scratch/design/t23-curve-history.md defect 2)."
+statement = "Every list History, corecycler resume --interrupted and corecycler status read holds every row, so no count shown as a total is a capped read: 501 runs show 501 and a setup's delete names all 501, 102 sessions show 102 rows, 101 setups 101, and an interrupted session older than the newest 50 still resumes (scratch/design/t23-curve-history.md defect 2). A session's log holds every event from the first line to the last."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.kept"
+statement = "What is selected in History is known by its id, never by its row: when the list is read again, the selected setup, runs and sessions stay selected in whatever row they now stand, with their detail, its split and the place in its log, and so does the order the list was sorted in. Delete Selected, Compare Selected and each entry of the right-click menu act on what is selected when they are chosen. Another setup or another view starts with nothing of the old selection."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.fresh"
+statement = "History is read again each time its tab is opened, when a test started by hand ends, and when a tuning session starts or ends."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.order"
+statement = "A click on a column head of History's list sorts by what the column says, not by its letters: numbers and durations by size, dates by time, proven cores by their share, and results from the fewest failed and unjudged cores to a run without a result."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.named"
+statement = "History names a tuning session by the number that its messages and corecycler resume use, in the list and in the detail."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.recording"
+statement = "A stress run that a window still records cannot be deleted, by itself or with its setup, and the refusal names its start: the rest of it would be lost. A run that began before the test that runs now, left as running by a crash or a failed write, can."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.compared"
+statement = "Compare Selected heads each run's columns with its date and time, so two runs of one day are told apart, and shows every head and every core whole: the columns share the width, and where they have no room the table scrolls, the first core's row whole above the scroll bar at every window height. Comparing opens the detail where it was hidden, and what is shown, a comparison or one run among several chosen, follows its runs at every refresh where it was scrolled to."
+proof = "built"
+
+[[requirement]]
+id = "T23.history.quick"
+statement = "A run of many rounds opens in History at once: the columns are fitted once to all rows, not again for every cell. A run without a result and a session that cannot be read leave no empty table where an earlier choice had rows."
 proof = "built"
 
 [[requirement]]
@@ -5292,7 +5871,7 @@ proof = "built"
 
 [[requirement]]
 id = "T22.peaks"
-statement = "A core's peak clock or temperature that no tick read is shown as unread in the Results log and stored as nothing in history, never as 0; a core with no clock read still gets its line (scratch/design/t23-config-results.md R7)."
+statement = "A core's peak clock or temperature that no tick read is shown as unread in the Results log and stored as nothing in history, never as 0; a core with no clock read still gets its line (scratch/design/t23-config-results.md R7). A core's peaks are those of its own test, with none of a reading taken before it."
 proof = "built"
 
 [[requirement]]
@@ -5326,8 +5905,13 @@ statement = "In History, a core with no verdict reads as still running only whil
 proof = "built"
 
 [[requirement]]
+id = "T22.F19.used"
+statement = "The BIOS version is judged against that of the tuning context last tested under, by a manual run or a tuner test, so a context used again is the last one again; a context without a test counts from its creation. The purge of old runs keeps the newest one, so the context last tested under is still known when every other run is gone."
+proof = "built"
+
+[[requirement]]
 id = "T22.history.co"
-statement = "History shows a setup's stored CO as none only when none was recorded ({}); a stored value that does not parse as an object reads unreadable, in the setup table and the run detail (scratch/design/t23-curve-history.md defect 5)."
+statement = "History shows a setup's CO as not read, never as none or 0, when no core's was, and a run started without the SMU driver says so in its events; a stored value that does not parse as an object reads unreadable, in the setup table and the run detail (scratch/design/t23-curve-history.md defect 5)."
 proof = "built"
 
 [[requirement]]
@@ -5352,7 +5936,57 @@ proof = "built"
 
 [[requirement]]
 id = "T23.window.crash"
-statement = "A test worker that crashed still reads crashed, with its message, after the worker's finished signal, never Test complete (scratch/design/t23-monitor-memory-window.md D2)."
+statement = "A test worker that crashed still reads crashed, with its message, after the worker's finished signal, never Test complete (scratch/design/t23-monitor-memory-window.md D2), and the run's events in History name that message, also when the run was being stopped or the window closed."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.base"
+statement = "The Memory tab's SPD box says its timings are the base timings decoded from SPD and that the active timings are unknown, to the eye and to a screen reader, and claims nothing about where another profile is stored."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.faults"
+statement = "A memory stress run in the Memory tab reads what the kernel reported while the tool ran: a machine check, also one the kernel logs without its details, or a rise of an EDAC error counter fails the run naming it, kernel trouble or a program fault takes a pass away, a counter that was reset, appeared or could not be read is not compared, and the result names last which error sources were read and why one was not. A report that repeats is told once with its count, and of a flood the first five and the number of the rest."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.earlier"
+statement = "What the kernel reports before the tool of a memory stress run starts, in the wait the raised machine-check poll needs, is told as from before the run however the run ends, and judges nothing. A stopped run opens its result box only when the kernel reported something, and that is all it tells."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.late"
+statement = "After the tool of a memory stress run ended, the kernel log and the EDAC counters are read one machine-check poll later, unless the tool had found an error or the run was stopped, so an error the poller logs after the tool's end still counts. Stop ends that wait: a pass then reads Stopped, and anything else the tool or the kernel said stays."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.kept"
+statement = "A memory stress run that is cut short keeps its evidence: a run killed for overrunning shows what the tool printed and ends with the reason, and an error the tool had reported before it overran or before Stop was pressed still fails the run, naming the error and how the run ended. The result box shows the end of a long output and every reason whole."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.left"
+statement = "A memory stress run whose tool ends and leaves a process of its own running earns no pass: that process is killed and the result says so, and an error the tool reported still fails the run."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.launch"
+statement = "The Memory tab starts its stress tool only through the engine's one start function, which gives the process no input, its own session, no realtime priority and the kernel's kill on the death of the thread that started it."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.modules"
+statement = "The Memory tab's SPD box lists every SPD5118 module in address order, one row each: a module that was read shows its base speed and timings, one that was not shows its address and why across its row, a refresh shows only what the modules say now, and the table is as tall as its rows and is read, not worked."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.budget"
+statement = "The Memory tab sizes either stress tool from the one live memory budget, which respects the cgroup limit and keeps a reserve: stress-ng gets that many megabytes and never a share of the machine, a share of exactly the floor launches, and one under it launches nothing and names the tool and the numbers."
+proof = "built"
+
+[[requirement]]
+id = "T23.memory.decode"
+statement = "The SPD decoder says why an image is not decoded instead of showing a value it did not read: fewer bytes than the base timings need, a type that is not DDR5, or a shown base timing that reads 0, named by the first one in byte order. Each decoded module carries the state of its checksum, the CRC16 of bytes 0 to 509 stored low byte first at 510: ok, mismatch with the timings still shown, or not checked when the image is too short to hold it."
 proof = "built"
 
 [[requirement]]
@@ -5371,8 +6005,48 @@ statement = "Refresh in the Memory tab offers the stress tools found now, keepin
 proof = "built"
 
 [[requirement]]
+id = "M2.compare.records"
+statement = "A memory comparison record is one JSON object of schema 1, an inventory, a plan or a run, read whole or refused with the first thing wrong: a text that is not JSON or nested too deep, an unknown or missing field, a field given twice, a value of the wrong kind, a text that is empty, longer than 200 characters or not printable, a number beyond 1e12 or not finite, or more samples than the bound. The records the usage doc shows are read."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.inventory"
+statement = "An inventory is shown module by module with what is unknown named so, then its clocks, then how the highest configured speed stands to the CPU memory specification the record gives: above it with the specification's scope and source, within it, not given, or not compared when a configured speed is unknown. An inventory alone ranks nothing."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.credit"
+statement = "A run earns its profile no credit, each reason named, when it is synthetic, an SPD checksum is a mismatch, not checked or not given, its boot never returned, its active settings were not observed or differ from those requested, it did not complete, an error source was not read or none is given, or an error was reported. One such run of the candidate, in discovery or confirmation, leaves the candidate without credit and the baseline kept; one of the baseline leaves the comparison incomplete. A checksum mismatch names its slot and blames neither the read nor the module."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.context"
+statement = "Runs whose held-fixed context differs in any fact, a BIOS version or a CPU tuning among them, are not one comparison: the result is incomplete and names the first fact that differs with both values."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.contradiction"
+statement = "Records that cannot all hold decide nothing: one boot named by two runs, one profile, phase and block given twice, one profile name over two requested settings, two profiles that requested the same ones, no plan or more than one, or a file that was not read leave the result incomplete or unranked and name what clashed."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.gain"
+statement = "The candidate is credited only on confirmation blocks that each hold one boot of the baseline and one of the candidate, at least as many as the plan asks; samples of one boot are one block. A block's gain is the candidate's sample mean against that block's baseline mean. The candidate measured better only when the low end of the one-sided 95 % interval of the mean gain over blocks, by Student's t, lies above the gain the plan asks and no guardrail's loss can exceed its tolerance at the high end of its interval. Fewer blocks are insufficient evidence, an interval holding 0 is a tie, and each keeps the baseline. A credited result says best observed among the eligible profiles for this workload, in the scope the runs held fixed."
+proof = "built"
+
+[[requirement]]
+id = "M2.compare.command"
+statement = "corecycler compare FILE... reads each file as one record of at most 1 MiB, prints the report and ends completed when every file was read, whatever the result. A file that is not a regular file, is larger, is not UTF-8 or is not a record is named with its reason and the command ends refused. Without files or with an option it reads nothing and ends refused. It reads no hardware, and every result ends with No change applied."
+proof = "built"
+
+[[requirement]]
+id = "T22.curve.unread"
+statement = "A Curve-Tuner field filled while its core gave no reading holds 0 only to stand in: it takes the first value the core reads, unless a value was typed or loaded into it before, so Set changed writes no 0 that nobody chose. Every field stands in until its core is first read, also when no core gave a reading as the tab opened, and Set changed sends no field that only stands in, so a core that starts to read while its question is open gets no 0 either. A field of the Curve Shaper grid stands in the same way until the Curve Shaper is first read, so Write Shaper sends no 0 that nobody chose: it reads the Curve Shaper first, outside a tuning session, so a field that stood in is sent as read, and writes nothing while a field stands in and the Curve Shaper gives no reading. A whole number typed into a field is chosen, also a 0 over the 0 that stood in; erased again before its edit ends, by Return or by leaving the field, that 0 stands in as before, while a field that holds another typed value shows it again once it is left and sends it. Save values to file names the cores it left out as they stood when it was pressed. Save values to file leaves out a core whose field only stands in and says so, and saves nothing where every field does. A value typed for a core that gives no reading at the next Fill from CPU stands in again. Values are loaded over a read of the CPU at that moment, not over the tab's last one."
+proof = "built"
+
+[[requirement]]
 id = "T22.curve.banner"
-statement = "The Curve-Tuner banner naming loaded values goes once Fill from CPU replaces them with the CPU's, and stays when the fill read nothing (scratch/design/t23-curve-history.md defect 8)."
+statement = "The Curve-Tuner banner naming loaded values goes once Fill from CPU replaces them with the CPU's, and stays when the fill read nothing. Values loaded for some cores leave every other core at what the CPU runs, so Set changed writes the loaded ones alone, and the banner names a button only while it can be pressed, saying otherwise that the values cannot be written now (scratch/design/t23-curve-history.md defect 8)."
 proof = "built"
 
 [[requirement]]
@@ -5387,7 +6061,7 @@ proof = "built"
 
 [[requirement]]
 id = "T22.monitor.charts"
-statement = "A Monitor chart's heading shows no value until one is read and again after a missed read, never 0.0; Max Boost keeps the maximum the CPU reports (unread when it reports none), a higher observed clock only widening the chart (scratch/design/t23-monitor-memory-window.md, the facts list)."
+statement = "A Monitor chart's heading shows no value until one is read and again after a missed read, never 0.0; Max Boost keeps the highest clock any CPU reports it can reach, also while boost is off (unread when none does), and a higher observed clock leaves it. A value outside a chart's scale widens the scale while it is in view, so no line lies flat on the edge (scratch/design/t23-monitor-memory-window.md, the facts list)."
 proof = "built"
 
 [[requirement]]
@@ -5473,7 +6147,7 @@ proof = "built"
 
 [[requirement]]
 id = "EC.G9"
-statement = "The GUI memory test passes only on a clean run judged by the engine's own stressapptest and stress-ng findings; a silicon finding fails it; any other finding, an exit or signal it did not ask for (an out-of-memory kill included), an overrun it had to kill and a launch error give no verdict naming what was read; the user's Stop says Stopped (scratch/design/error-capture.md gap 9)."
+statement = "The GUI memory test passes only on a clean run judged by the engine's own stressapptest and stress-ng findings; a silicon finding fails it; any other finding, an exit or signal it did not ask for (an out-of-memory kill included), an overrun it had to kill, a clean run that ends before the time asked and a launch error give no verdict naming what was read; the user's Stop says Stopped (scratch/design/error-capture.md gap 9)."
 proof = "built"
 
 [[requirement]]
@@ -5482,8 +6156,13 @@ statement = "After a tuner test's payload stops, and after a soak, the kernel lo
 proof = "built"
 
 [[requirement]]
+id = "EC.G1.stop"
+statement = "A pass needs the whole log check after its load: stopped in it, a tuner test and a core of a stress run have no verdict, while a failure or any other result found by then stays. A program killed before it was given the time its last check takes was cut short like one that ended by itself, so its core keeps what its earlier rounds said; one that did not stop though it had that time gives no verdict, whatever is stopped after it."
+proof = "built"
+
+[[requirement]]
 id = "EC.G1.scheduler"
-statement = "After a core's last phase passes in the stress scheduler, its CPUs are watched one machine-check poll longer (check_interval plus the 1 s timer rounding, at most 6 s) and a record found there fails that core, so a corrected error logged after the test is not read during the next core's test, where it matches no lane (scratch/design/error-capture.md gap 1, the scheduler's half)."
+statement = "After a core's last load in the stress scheduler, unless it failed or was cut short, its CPUs are watched one machine-check poll longer (check_interval plus the 1 s timer rounding, at most 6 s), in any heat. The stronger of the load's result and what that watch shows decides and both are told, so a corrected error logged after the test fails that core and is not read during the next core's test, where it matches no lane (scratch/design/error-capture.md gap 1, the scheduler's half)."
 proof = "built"
 
 [[requirement]]
@@ -5499,6 +6178,71 @@ proof = "built"
 [[requirement]]
 id = "A2.margins"
 statement = "corecycler margins SESSION_ID prints, per core and per 100 MHz of its clock, the shallowest offset that failed in the session's single-core search tests and the deepest that passed above it, each with its seconds there, the values that passed at or below the failure, the temperature range, the tests with no verdict and those with no coverage record; a test is read stricter than the machine grades it, never as its load alone reported: a record on the tested core fails it whatever the load said, where the machine fails only a pass, and a corrected machine check no core is blamed for in an environment verdict fails it at its first occurrence, where the machine fails it only once it recurs at that core and value with no other core showing one (PLAN Next 102 stores the machine's own grade so the two agree); a session recorded with any Curve Shaper other than 0 on a CPU that has one is refused, since its offsets are not the whole offset, and a test whose evidence_json is in no shape a build of this tool writes is refused naming the test and the field (scratch/design/margin-walk.md; scratch/design/split-slice.md, Review round 1, rule 1)."
+proof = "built"
+
+[[requirement]]
+id = "A2.split"
+statement = "corecycler split SESSION_ID prints, from a completed session run with the Curve Shaper at 0, each core's CO as the session holds it after its all-core stages, its single-core limit, and the one value the Shaper's Max band takes at 50 C, minus the smallest gap between a core's CO and its limit and never above 0, so no core runs Max deeper than its own limit; a core's limit is its deepest one-core pass with covered seconds shallower than every failure charged to it in any test, unless that test's coverage shows the core ran only at clocks its passes never reached; a failure charges the cores its failure and its machine-check records name, a one-core test graded a failure its tested core, a failed many-core test naming no core every core it held off its baseline, and a test that never ended every such core and its tested core; a core whose CO lies past its limit holds the value at 0 and is named; every other cell stays 0 with its reason; a session not completed, holding no core, with a core that has no such pass, run on a CPU without a Shaper or with any other Shaper, or continuing another session is refused by name; nothing is written (scratch/design/split-slice.md, Review round 1 and round 3)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.start"
+statement = "A Both Start names its parent, a completed CO session, and is refused by name, touching nothing, while a session is held, when the parent is not stored, cannot be read, is not completed or is not a CO session, when the preflight or the parent's configuration refuses, when the CPU has no Curve Shaper, when the parent's split is refused (its reason), when the parent did not tune every core of the CPU (one Shaper write moves every core), when a core's CO cannot be read, when the Shaper read at Start is not 0 on every band, when the power or the setup differs from the parent's, and, as Validate refuses, when the boot the parent completed in crashed or ended unread while cores held unproven values; a Start from a configuration in Both mode is refused, and the driver takes --both SESSION_ID with --start alone (scratch/design/both-mode.md, rule 1). A Start that is taken sends every core that still holds the parent's CO to the baseline before it writes the Curve Shaper, so the table never stands on a CO it was not split for. A resume, a validation and a Continue of a Both session write the CO first in the same way, so a CO write the CPU refuses there never reached the Curve Shaper."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.session"
+statement = "A Both session is a new session linked to its parent with origin both, its configuration the parent's with mode both, its cores starting at the split's CO, and its Curve Shaper table the split's, stored with the session and read back from it, an older session file reading as no table; split refuses a session that ran in Both mode, since its tests ran with the Shaper (scratch/design/both-mode.md, rule 2)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.write"
+statement = "A Both session writes its Curve Shaper table through the SMU driver's own read-back before its first test at Start and at every resume, continue or validate, and a refused write pauses it as smu_write naming the Shaper, with every core and the Shaper sent back (scratch/design/both-mode.md, rule 3)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.base"
+statement = "Every path that sends a Both session's cores back to their baseline, an abort, a pause, a close, a database failure and a quarantine, writes the base Curve Shaper, 0 on every band, with them, except over a table another program wrote (A2.both.left), a Shaper it cannot put back said and recorded like a core's; an abort ends a Both session aborted even at the split's values, naming the Shaper (scratch/design/both-mode.md, rule 3)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.left"
+statement = "A revert the tuner issues by itself, at a pause, a close, a quarantine or a database failure, reads the Curve Shaper first and leaves a table that is neither the session's own nor 0, said and recorded as shaper_left with both tables, the rig's setup holding what it read; an unread Shaper, one that reads the session's table or 0, one that after a sleep reads the table the session recorded as the boot's, and one the CPU refused or stored otherwise at the tuner's last write are written back; an abort writes it whatever it reads. A resume pauses again while the other table stands, and a Continue writes the session's table again. The fake world applies the same rule."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.tab"
+statement = "The Auto-Tuner tab offers Both mode in its fixed set of buttons, first in a third row with no other button moved, enabled only for a completed CO session that can be read while nothing runs; a press shows that session's split, the CO per core with its single-core limit and failure and the Curve Shaper table, and starts Both mode on it, the driver's --start --both, only after Start, Cancel being the default; a refused split is said with its reason and starts nothing."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.setup"
+statement = "A running Both session expects the Curve Shaper it wrote: a read of its table is no change, and any other read, the base included, pauses it as setup_changed naming the Shaper as moved by another tool; before its write, at a resume, a continue or a validate, a read of its own table or of 0, which it writes at rest, counts as the base it recorded, so a driver killed in the same boot resumes and a session continued over another table does, and any other read pauses it as setup_changed; the rig reads the setup again after each Shaper write of its own; its setup pause offers Resume or Continue, and a Restart is refused naming the way on, since its split was found on the old setup (scratch/design/both-mode.md, rule 4)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.finalize"
+statement = "A Both session's FINALIZE reads every core's CO and the Curve Shaper back, and a Shaper that is not its table pauses it as setup_changed (scratch/design/both-mode.md, rule 5)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.flow"
+statement = "A Both session runs Validate's flow, LIVE1 with the Shaper applied, then the all-core stages past TIGHTEN, MEMORY, SOAK and FINALIZE, and a failure naming one core moves that core's CO one step (scratch/design/both-mode.md, rule 5)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.fixed"
+statement = "No failure moves a Both session's Curve Shaper: every Shaper it writes is its table or the base (scratch/design/both-mode.md, rule 6)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.result"
+statement = "A completed Both session's result is its CO per core and its Curve Shaper table, left in place as a completed CO session leaves its values, and an aborted validation of it puts both back; the completion event, the driver's final values, corecycler status and the History detail name the table (scratch/design/both-mode.md, rule 7)."
+proof = "built"
+
+[[requirement]]
+id = "A2.both.explorer"
+statement = "The explorer walks Both starts from a completed CO session, each refusal of one, and every future of a Both session under routine faults, a refused Shaper write, another tool moving the Shaper, a validation of its table, a new setup, three dead boots, its driver killed in the same boot and a start over it, with the fake world holding the Shaper a session writes, a reboot restoring the BIOS one and a one-core test running at the CO and the Shaper together: every future comes to rest, only a session owning every core writes the Shaper, a paused one leaves it at 0, a completed one at its table with no core past its edge, and no abort completes a Both session (scratch/design/both-mode.md, done when 2)."
 proof = "built"
 
 [[requirement]]
@@ -5563,7 +6307,7 @@ proof = "built"
 
 [[requirement]]
 id = "PROGRAM_FAULT.verdict"
-statement = "A program fault is never a verdict, whatever CPU it names or none, in a 1T, all-core or MEMORY test, in its settle read and in an idle watch: it is seen and kept as evidence, the payload's own crash staying the backend's one failure, until recorded data shows such lines predict a failure (scratch/design/segfault-evidence.md)."
+statement = "A program fault is never a verdict by itself, whatever CPU it names or none, in a 1T, all-core or MEMORY test, in its settle read and in an idle watch: it is seen and kept as evidence, the payload's own crash staying the backend's one failure; only the payload's own fault line on a lane CPU beside a suspect fails the core (SUSPECT.fault; scratch/design/segfault-evidence.md)."
 proof = "built"
 
 [[requirement]]
@@ -5607,6 +6351,11 @@ statement = "The tuner driver takes the shared lock as corecycler-tuner for star
 proof = "built"
 
 [[requirement]]
+id = "HEAVY.holder"
+statement = "A window that opens while another window's test holds the shared lock leaves that run running; with another holder or none, a run still marked running is marked crashed. Reading the holder, or since when a tool holds the lock, makes, takes and keeps nothing."
+proof = "built"
+
+[[requirement]]
 id = "HEAVY.gui"
 statement = "Start Test and the Memory tab's stress test each take the shared lock as corecycler-gui before their run begins and their worker lets it go when the run ends, however it ends: finished, stopped or crashed; while another tool holds it either refuses naming the holder's line and starts nothing (scratch/design/brief-shared-lock.md)."
 proof = "built"
@@ -5643,7 +6392,7 @@ proof = "built"
 
 [[requirement]]
 id = "EXPLORER.rest"
-statement = "A move that changes nothing but the budget left is not walked on, since every future after it is a future of the state before it; a state whose every move is an outside action that changes nothing, such as a resume refused for good, is at rest and is judged as one: it must be completed or quarantined, idle with nothing applied, or paused waiting for the user or aborted by the user, with every core at its BIOS value, or completed in an earlier run and sent to stock with a stock marker after its database failed; a session left held after its resumes are refused passes only with every core at its BIOS value. A rest where the program still waits for a test, a timer or a kept worker fails, since that program never ends, and every session a later run can read keeps each core value inside its range and above its fail bound."
+statement = "A move that changes nothing but the budget left is not walked on, since every future after it is a future of the state before it; a state whose every move is an outside action that changes nothing, such as a resume refused for good, is at rest and is judged as one: it must be completed or quarantined, idle with nothing applied, or paused waiting for the user or aborted by the user, with every core at its BIOS value, or completed in an earlier run and sent to stock with a stock marker after its database failed; a session left held after its resumes are refused passes only with every core at its BIOS value. A paused session alone may rest over a core another program wrote, which it leaves until its user takes it back (VERDICT.46, VERDICT.49); a value of its own left on a core, or any such core under an aborted session, is no rest. A rest where the program still waits for a test, a timer or a kept worker fails, since that program never ends, and every session a later run can read keeps each core value inside its range and above its fail bound."
 proof = "built"
 
 [[requirement]]
@@ -5654,4 +6403,84 @@ proof = "built"
 [[requirement]]
 id = "EXPLORER.resumes"
 statement = "Only a session a crash left running resumes by itself, as the boot service resumes it; a resume of a paused or aborted session is the user's, and a future holds at most three, after which a session still paused is at rest and judged as one, so a pause that comes back after every resume cannot run a walk without end."
+proof = "built"
+
+[[requirement]]
+id = "EXPLORER.budget"
+statement = "A walk refuses a budget that names a move it does not know, naming it, so no test passes by asking for a fault the walk never injects."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.abort"
+statement = "The payload's own death by SIGABRT or SIGTRAP, signals the engine never sends, is ABORTED, a suspect, whatever stop the engine sent, and it shows the payload's last output; an exit code above 128 that names either stays UNEXPLAINED, as every unknown exit code does."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.hang"
+statement = "A run that finishes no test within its progress window is HUNG, a suspect, when its payload used CPU in its last sample before any freeze, and the STALL apparatus outcome when it used none or its CPU time could not be read; the CPU-time stall stays STALL; the detail says which."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.lockup"
+statement = "The kernel reader reads the CPU a soft-lockup line names, and no CPU for any other kernel trouble; a soft lockup naming a CPU of the lane, in a test or an idle watch, is SOFT_LOCKUP, a suspect, and one naming another CPU or none stays KERNEL_TROUBLE."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.rank"
+statement = "Every silicon, environment and apparatus outcome outranks a suspect, a cut-short lane aside, so an outside or OOM kill, a stop the engine sent that did not end the payload, a containment or scheduling fault, an unread reading, a thermal stop and kernel trouble keep their class when a suspect comes in the same test, and a memory lane's suspect beside a lane it cut short is the test's suspect."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.fault"
+statement = "A suspect whose test logged a kernel fault line of the payload, a pid the engine launched or once saw among its scope's threads, on a CPU of the lane is CPU_SIGNAL, silicon, naming each such line; another program's line, the payload's on another CPU or on none, and the payload's line beside no suspect or beside any other outcome change nothing."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.mce"
+statement = "A machine check on the lane's core outranks a suspect: on a lane CPU the engine grades the test OWN_CORE_MCE, and on the tested core's other CPU the machine fails the core at once; a suspect with a record on another core only is left to that record, retried with no strike, and an all-core suspect with a record backs the named core off and strikes nothing."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.group"
+statement = "The rig reports a suspect outcome as the suspect group naming the outcome, from a one-core test, an all-core segment, which names no core, or the worst memory lane, and every other report names none."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.strike"
+statement = "The first suspect at a core and value in a one-core test is retried as a test with no verdict, the core's value, fail bound and count unmoved; the second in the session at that core and value, after any passes between and of any suspect outcome, fails the value as silicon in Search and LIVE1 alike, and a suspect at another core or value is a first of its own."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.allcore"
+statement = "A suspect at an all-core load or a Bisect slot names no core and strikes its vector: the first there is retried, and the second at the same vector is that vector's unnamed silicon failure, remembered as a failed vector and bisected with every core's value kept."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.stock"
+statement = "A suspect at the tested core's baseline value, or with every core at its baseline for an all-core load or a Bisect slot, with the Curve Shaper at 0, marks its outcome software for the session and is retried; from then on that outcome never strikes and its earlier strikes no longer count, while another outcome still strikes; under a Curve Shaper table such a suspect strikes and marks nothing."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.carry"
+statement = "A session's strikes and software marks outlive a close, a dead boot, a pause and a no-verdict pause, so the second suspect after a resume fails the value, and they carry on through a continue, a validation and a re-engage; a restart and a Both session start with none."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.stored"
+statement = "The stored session keeps its strikes and software marks; one stored before them loads with none, and a value the session could not have written refuses it naming strikes or software: not a list, an outcome that is no suspect or not a text, a place that is not one owned core with its value or every owned core in order, a core or value not an integer, a value above 0, or an entry named twice."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.split"
+statement = "A test row keeps the suspect its report named, empty for any other report; the margin map, the CLI's margins and the split read a suspect row as a failure at its first occurrence unless its session marked its outcome software, and refuse a row whose suspect is not a text."
+proof = "built"
+
+[[requirement]]
+id = "SUSPECT.explorer"
+statement = "The fake world delivers suspects and grades each as the session must, keeping its own strikes and software marks across the session's lineage as far as its stored state kept them; the session must move exactly as on a report of that grade, save its marks and a survival it never marks for a suspect, and a second strike's failure is held against later tests and the completed values; the world refuses a machine that grades every suspect one way or loses a strike across a close, and every future of two suspects on a CPU with a core at stock comes to rest."
+proof = "built"
+
+[[requirement]]
+id = "TEST.core"
+statement = "The test suite runs with a core size limit of 0 that every process it starts inherits, so a test that crashes a child on purpose leaves no core dump in the system's store."
 proof = "built"

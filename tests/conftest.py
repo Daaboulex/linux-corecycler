@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import resource
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,11 +28,26 @@ sys.modules[_cell_spec.name] = cell
 _cell_spec.loader.exec_module(cell)
 
 
+def _left_out(item, given: set[str]) -> bool:
+    mark = item.get_closest_marker("contract")
+    if mark is None:
+        return bool(given)
+    if not mark.args or not set(mark.args) <= {*cell.GRANTS, *cell.NEVER}:
+        raise pytest.UsageError(
+            f"{item.nodeid} is a contract test naming {mark.args}: it names the grants it needs,"
+            f" from {', '.join([*cell.GRANTS, *cell.NEVER])}"
+        )
+    return not (given and set(mark.args) <= given)
+
+
 def pytest_collection_modifyitems(config, items):
-    probes = [item for item in items if item.get_closest_marker("contract") is not None]
-    if probes:
-        config.hook.pytest_deselected(items=probes)
-        items[:] = [item for item in items if item.get_closest_marker("contract") is None]
+    given = set(cell.granted(os.environ))
+    kept, left = [], []
+    for item in items:
+        (left if _left_out(item, given) else kept).append(item)
+    if left:
+        config.hook.pytest_deselected(items=left)
+        items[:] = kept
 
 
 QT_INSTALLED = importlib.util.find_spec("PySide6") is not None
@@ -444,6 +462,11 @@ def mock_backend():
     return ControllableMockBackend()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def no_core_dumps():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+
 @pytest.fixture(autouse=True)
 def tool_search_roots(monkeypatch):
     """External-tool resolution must not depend on what the dev box installed.
@@ -487,6 +510,14 @@ def no_machine_check_settle(monkeypatch):
     from corecycler.engine import detector
 
     monkeypatch.setattr(detector, "mce_settle_s", lambda: 0.0)
+    monkeypatch.setattr(detector, "hand_run_mce_poll", lambda _say, _wait: nullcontext(()))
+
+
+@pytest.fixture(autouse=True)
+def no_cpu_busy_reading(monkeypatch):
+    from corecycler.engine import execution
+
+    monkeypatch.setattr(execution, "CPUUsageReader", lambda: SimpleNamespace(read=dict))
 
 
 @pytest.fixture(autouse=True)
@@ -497,17 +528,40 @@ def no_system_bus(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_signal_to_every_process(monkeypatch):
+    """A MagicMock's process number counts as 1, and a signal to group 1 or process -1 reaches every process the user
+    owns. Such a signal is not sent, and the test that asked for it fails."""
+    refused = []
+
+    def guarded(name, real):
+        def send(number, how):
+            if type(number) is int and number > 1:
+                return real(number, how)
+            refused.append((name, number))
+            raise ProcessLookupError(number)
+
+        return send
+
+    for name in ("kill", "killpg"):
+        monkeypatch.setattr(os, name, guarded(name, getattr(os, name)))
+    yield refused
+    assert refused == []
+
+
+@pytest.fixture(autouse=True)
 def no_widget_outlives_its_test():
     """Delete every top-level widget a test leaves, here on the main thread.
 
     A test double that records a widget (a MagicMock's call history, a bound slot) keeps its tree alive
     only through a reference cycle; garbage collection then frees it at an arbitrary moment, and a
     later test's PySide call that lists widgets crashes on the freed pointers (the theme segfault).
+
+    A key a test leaves held changes what a click or a selection does in every test after it, so that test fails.
     """
     yield
     if not hasattr(sys.modules.get("PySide6"), "__path__"):
         return
-    from PySide6.QtCore import QEvent
+    from PySide6.QtCore import QEvent, Qt
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance()
@@ -516,6 +570,7 @@ def no_widget_outlives_its_test():
     for widget in app.topLevelWidgets():
         widget.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert QApplication.keyboardModifiers() == Qt.KeyboardModifier.NoModifier
 
 
 @pytest.fixture(autouse=True)
@@ -614,7 +669,7 @@ def pytest_configure(config):
     )
     if hasattr(config, "workerinput"):
         return
-    found = cell.problem()
+    found = cell.problem(grants=cell.granted(os.environ))
     if found is not None:
         raise pytest.UsageError(f"the tests run only inside a cell, through scripts/fit.py: {found}")
 

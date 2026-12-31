@@ -34,41 +34,28 @@ class StressNgBackend(StressBackend):
     name = "stress-ng"
 
     def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
-        binary = self.require_binary()
-        method = _mode_to_method(config.mode)
-
-        cmd = [
-            binary,
+        workers = str(config.threads)
+        return [
+            self.require_binary(),
             "--cpu",
-            str(config.threads),
+            workers,
             "--cpu-method",
-            method,
+            "matrixprod",
             "--verify",
             "--abort",
             "--metrics-brief",
             "--temp-path",
             str(work_dir),
+            # why: --cpu-method matrixprod checks no result, --matrix computes the same product twice and compares
+            "--matrix",
+            workers,
+            "--matrix-method",
+            "prod",
         ]
 
-        # cpu-method matrixprod verifies nothing; the --matrix twin is the checked computation
-        if method == "matrixprod":
-            cmd += ["--matrix", str(config.threads), "--matrix-method", "prod"]
-
-        return cmd
-
     def get_supported_modes(self) -> list[StressMode]:
-        return [StressMode.SSE, StressMode.AVX, StressMode.AVX2]
+        return [StressMode.SSE]
 
     def findings(self, output: str, work_dir: Path) -> tuple[LaneSignal, ...]:
         signalled = scan(output, STRESSOR_SIGNAL)
         return (*scan(output, FINDINGS), *(signalled or scan(output, FAILURE_SUMMARY)))
-
-
-def _mode_to_method(mode: StressMode) -> str:
-    match mode:
-        case StressMode.SSE:
-            return "matrixprod"
-        case StressMode.AVX | StressMode.AVX2:
-            return "fft"
-        case _:
-            return "matrixprod"

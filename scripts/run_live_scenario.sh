@@ -11,21 +11,11 @@ if [ -z "$OUT" ]; then
   exit 1
 fi
 
-cleanup() {
-  pkill -9 -f "lib/y-cruncher" 2>/dev/null
-  pkill -9 -f "mprime -t" 2>/dev/null
-  pkill -9 -f "stressapptest -W" 2>/dev/null
-  pkill -9 -f "scripts/live_scenarios" 2>/dev/null
-  pkill -9 -f "Xvfb :" 2>/dev/null
-}
-
-if pgrep -x mprime >/dev/null || pgrep -f "lib/y-cruncher" >/dev/null; then
+if pgrep -x "mprime|stress-ng.*|stressapptest" >/dev/null || pgrep -f "lib/y-cruncher" >/dev/null; then
   echo '{"verdict":"ABORT","reason":"a stress process is already running"}' >"$RESULT"
   exit 0
 fi
 
-cleanup
-sleep 1
 rm -rf $RUNTIME/cc-live
 mkdir -p $RUNTIME/cc-live
 
@@ -41,7 +31,7 @@ export PATH="$sng/bin:$sat/bin:$PATH"
 
 cd "$REPO" || exit 1
 rm -f "$RESULT"
-timeout 260 nix run nixpkgs#xvfb-run -- -a \
+timeout --kill-after=30 260 nix run nixpkgs#xvfb-run -- -a \
   nix develop .#packages.x86_64-linux.full -c \
   python3 scripts/live_scenarios.py "$@" >"$RESULT" 2>$RUNTIME/cc-scenario.err
 rc=$?
@@ -49,5 +39,3 @@ FIRST_BYTE=$(head -c1 "$RESULT" || true)
 if [ ! -s "$RESULT" ] || ! grep -q '{' <<<"$FIRST_BYTE"; then
   echo "{\"verdict\":\"ERROR\",\"rc\":$rc,\"stderr_tail\":\"$(tail -c 300 $RUNTIME/cc-scenario.err | tr '\n' ' ' | sed 's/"/\x27/g')\"}" >"$RESULT"
 fi
-cleanup
-sleep 1

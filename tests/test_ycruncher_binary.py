@@ -15,7 +15,7 @@ from corecycler.engine.backends.ycruncher import ALL_TESTS, CONFIG_FILE, YCrunch
 from corecycler.engine.execution import exit_signal
 from tests._contract_hw import require
 
-pytestmark = [pytest.mark.slow, pytest.mark.contract]
+pytestmark = [pytest.mark.slow, pytest.mark.contract("tools")]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STARTUP_SECONDS = 6.0

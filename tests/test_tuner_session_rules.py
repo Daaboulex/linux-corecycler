@@ -694,7 +694,7 @@ def test_a_failing_commit_pauses_for_the_database_at_stock_and_resume_reloads_th
     _until(fake, _live1)
     kept = fake.db
     fake.faults.fail_commits = 1
-    fake.deliver()
+    fake.deliver(Report(Group.SILICON, 1.0))
     assert fake.state.pause.reason is PauseReason.DATABASE
     assert fake.co == {0: 0, 1: 0} and fake.db == kept
     tested = next(record for record in kept.cores if record.in_test)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import pytest
 
 from corecycler.config import paths
 from corecycler.engine import heavy_test_lock
-from corecycler.engine.heavy_test_lock import HeavyTestRefused, take_heavy_test_lock
+from corecycler.engine.heavy_test_lock import HeavyTestRefused, heavy_test_holder, held_since, take_heavy_test_lock
 from tests._heavy_lock import GPU_LINE, held_by_another_tool, holder_seen_by_another_tool, said_by
 
 
@@ -33,6 +34,41 @@ def test_a_taken_lock_names_its_tool_pid_and_time_in_a_private_file_and_holds_un
     assert heavy_lock.read_text() == seen and seen.count("\n") == 1 and seen.endswith("\n")
     assert heavy_lock.stat().st_mode & 0o777 == 0o600
     assert holder_seen_by_another_tool(heavy_lock) is None
+
+
+@pytest.mark.req("HEAVY.holder")
+def test_the_holder_is_read_without_making_taking_or_keeping_the_lock(heavy_lock):
+    assert heavy_test_holder() is None
+    assert not heavy_lock.exists()
+    with held_by_another_tool(heavy_lock, f"{GPU_LINE}\n".encode()):
+        assert heavy_test_holder() == GPU_LINE
+    with heavy_lock.open() as another_reader:
+        fcntl.flock(another_reader, fcntl.LOCK_SH)
+        assert heavy_test_holder() is None
+    assert heavy_lock.read_text() == f"{GPU_LINE}\n"
+    assert holder_seen_by_another_tool(heavy_lock) is None
+
+
+@pytest.mark.req("HEAVY.holder")
+def test_a_tool_that_holds_the_lock_is_known_to_hold_it_since_the_time_it_wrote(heavy_lock):
+    assert held_since("corecycler-gui") is None
+    before = datetime.now().astimezone().replace(microsecond=0)
+    with take_heavy_test_lock("corecycler-gui"):
+        since = held_since("corecycler-gui")
+        assert before <= since <= datetime.now().astimezone()
+        assert (held_since("corecycler"), held_since("corecycler-gui-2")) == (None, None)
+    assert held_since("corecycler-gui") is None
+
+
+@pytest.mark.req("HEAVY.holder")
+def test_a_lock_whose_state_cannot_be_read_shows_no_holder(heavy_lock, monkeypatch):
+    heavy_lock.write_text(f"{GPU_LINE}\n")
+
+    def broken(*_given):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(heavy_test_lock.fcntl, "flock", broken)
+    assert heavy_test_holder() is None
 
 
 @pytest.mark.req("HEAVY.take")

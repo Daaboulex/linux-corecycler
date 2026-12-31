@@ -2,8 +2,8 @@
 
 Constructing a real MainWindow would open/write the user's real history DB, so
 its slots are exercised bound to a SimpleNamespace mock -- the pattern already
-used in test_ui_consistency / test_memory_monitor. Focus: the fail-closed
-results parser and the mutual-exclusion handlers.
+used in test_ui_consistency / test_memory_monitor. Focus: a run's end and
+the mutual-exclusion handlers.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import pytest
 if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
+from corecycler.engine.backends.base import Outcome, StressResult
 from corecycler.gui.main_window import MainWindow
 
 
@@ -33,14 +34,19 @@ def _mw(**over):
     ns._stop_btn = MagicMock()
     ns._tuner_tab = MagicMock()
     ns._tuner_tab.is_running = False
-    ns._memory_tab = MagicMock()
+    ns._memory_tab = MagicMock(_stress_worker=None)
+    ns._worker = None
+    ns._own_test_running = MethodType(MainWindow._own_test_running, ns)
+    ns._grid_takes_the_tuner = MethodType(MainWindow._grid_takes_the_tuner, ns)
     ns._smu_tab = MagicMock()
+    ns._history_tab = MagicMock()
     ns._monitor_tab = MagicMock()
     ns._core_grid = MagicMock()
     ns._core_grid._cells = {0: None, 1: None}
+    ns._core_grid.holds_a_test_result.return_value = False
     ns._elapsed_timer = MagicMock()
     ns._core_status_cache = {0: MagicMock(state="passed")}
-    ns._run_cores = 2
+    ns._run_cores = {0, 1}
     ns._run_rounds = 2
     ns._run_round = 1
     ns._rounds_done = 0
@@ -49,6 +55,8 @@ def _mw(**over):
     ns._status_msg = MagicMock()
     ns._core_telemetry = {}
     ns._logger = None
+    ns._summarize = MethodType(MainWindow._summarize, ns)
+    ns._log_what_was_said = MethodType(MainWindow._log_what_was_said, ns)
     for k, v in over.items():
         setattr(ns, k, v)
     return ns
@@ -59,30 +67,19 @@ def _call(name, ns, *args):
 
 
 class TestOnTestCompleted:
-    def test_all_passed_reports_no_failed_cores(self):
+    @pytest.mark.req("RUN.verdict")
+    @pytest.mark.parametrize(
+        ("states", "retest"),
+        [
+            ({0: "passed", 1: "passed"}, []),
+            ({0: "passed", 1: "pending", 3: "failed", 4: "unjudged"}, [3, 4]),
+        ],
+        ids=["all passed", "one failed, one without a verdict, one not tested"],
+    )
+    def test_the_cores_that_were_tested_and_did_not_pass_are_offered_for_a_retest(self, states, retest):
         ns = _mw()
-        _call("_on_test_completed", ns, json.dumps({"0": [{"passed": True}], "1": [{"passed": True}]}))
-        ns._config_tab.set_failed_cores.assert_called_with([])
-
-    def test_failed_core_is_reported(self):
-        ns = _mw()
-        _call("_on_test_completed", ns, json.dumps({"0": [{"passed": True}], "3": [{"passed": False}]}))
-        ns._config_tab.set_failed_cores.assert_called_with([3])
-
-    def test_malformed_json_is_ignored(self):
-        ns = _mw()
-        _call("_on_test_completed", ns, "not json at all")
-        ns._results_tab.update_summary.assert_not_called()
-
-    def test_non_dict_json_is_ignored(self):
-        ns = _mw()
-        _call("_on_test_completed", ns, "[1, 2, 3]")
-        ns._results_tab.update_summary.assert_not_called()
-
-    def test_hostile_entries_do_not_crash(self):
-        ns = _mw()
-        _call("_on_test_completed", ns, json.dumps({"0": "notalist", "1": [], "2": [{"passed": False}]}))
-        ns._config_tab.set_failed_cores.assert_called_with([2])
+        _call("_on_test_completed", ns, json.dumps(states))
+        ns._config_tab.set_cores_to_retest.assert_called_with(retest)
 
 
 class TestMutualExclusion:
@@ -148,8 +145,20 @@ class TestGridAndCacheSlots:
         ns._core_grid.update_core_telemetry.assert_called()
         ns._smu_tab.read_core.assert_called_with(3)
 
-    def test_core_finished_failed_adds_error(self):
-        ns = _mw(_core_status_cache={4: MagicMock(state="failed")})
-        result = MagicMock(passed=False, detail="rounding")
-        _call("_on_core_finished", ns, 4, result)
-        ns._results_tab.add_error.assert_called_with(4, "rounding")
+    @pytest.mark.req("RUN.verdict", "VERDICT.42")
+    @pytest.mark.parametrize(
+        ("outcome", "detail", "errors", "lines"),
+        [
+            (Outcome.COMPUTATION, "why", [(4, "why")], []),
+            (Outcome.NOT_STARTED, "why", [], [(4, "No verdict: why")]),
+            (Outcome.PASS, "others took 18%", [], [(4, "others took 18%")]),
+            (Outcome.PASS, "", [], []),
+        ],
+    )
+    def test_the_log_tells_a_failure_a_test_without_a_verdict_and_the_note_of_a_pass(
+        self, outcome, detail, errors, lines
+    ):
+        ns = _mw()
+        _call("_on_core_finished", ns, 4, StressResult(core_id=4, outcome=outcome, detail=detail, duration_seconds=1.0))
+        assert [call.args for call in ns._results_tab.add_error.call_args_list] == errors
+        assert [call.args for call in ns._results_tab.add_log.call_args_list] == lines

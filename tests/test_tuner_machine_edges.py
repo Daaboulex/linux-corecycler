@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import copy
+import math
 from dataclasses import fields, replace
 
 import pytest
 
 from corecycler.tuner.machine import bisect, search
-from corecycler.tuner.machine.session import ALLCORE_LOADS, config_problem, stored, transition
+from corecycler.tuner.machine.resume import expected_on
+from corecycler.tuner.machine.session import ALLCORE_LOADS, ASK_ON, config_problem, reconstruct, stored, transition
 from corecycler.tuner.machine.types import (
     KNOB_FLOOR,
     Announce,
+    CloseDb,
     Commit,
+    CoNotHeld,
     ContinuationDue,
     ContinueOnSetup,
     CoreRecord,
@@ -21,8 +26,10 @@ from corecycler.tuner.machine.types import (
     Incident,
     InFlight,
     InternalError,
+    KernelLogRead,
     Klass,
     Lifecycle,
+    Live1,
     Load,
     MachineConfig,
     MarkSurvived,
@@ -33,6 +40,7 @@ from corecycler.tuner.machine.types import (
     ReadCrashEvidence,
     Report,
     RestartOnSetup,
+    RevertAll,
     SessionState,
     SmuRefused,
     Stage,
@@ -43,14 +51,20 @@ from corecycler.tuner.machine.types import (
     Waiting,
     WorkerReported,
     World,
+    WriteCO,
+    WriteShaper,
 )
 from corecycler.tuner.machine.types import (
     TestSpec as Spec,
 )
 from corecycler.tuner.orders import Method
+from tests import _tuner_world
 from tests._tuner_world import (
+    SHAPER_SET,
     Abort,
+    Broken,
     Close,
+    Fake,
     Group,
     PauseRequest,
     Resume,
@@ -58,6 +72,7 @@ from tests._tuner_world import (
     run_to_rest,
     start,
 )
+from tests.test_tuner_futures import act, false_failure, tiny, user_resume
 
 CFG = MachineConfig(Mode.CO, Method.SEQUENTIAL, (0, 1), max_offset=-20, k_1t=2)
 LAYOUT = World(
@@ -203,9 +218,18 @@ def test_a_cut_all_core_test_s_report_naming_no_failing_core_or_carrying_a_recor
     assert (result.state, result.effects) == (paused, ())
 
 
+@pytest.mark.req("G12.row", "U22.named")
+def test_a_core_a_cut_all_core_test_names_is_not_judged_under_a_setup_another_tool_moved():
+    fake, cut, paused, core = cut_by_a_pause()
+    report = Report(Group.SILICON, 3.0, named=(core,), detail="computation")
+    fake.setup = tuple(sorted((*fake.setup, SHAPED_NOW)))
+    result = transition(paused, WorkerReported(cut.token, report), fake.world())
+    assert (result.state, result.effects) == (paused, ())
+
+
 def _lose_the_verdict(fake) -> None:
     fake.faults.fail_commits = 1
-    fake.deliver()
+    fake.deliver(Report(Group.SILICON, 1.0))
     fake.post(Resume(1))
 
 
@@ -216,7 +240,7 @@ def _dead_boot(fake) -> None:
 
 def _lose_the_verdict_to_a_dead_boot(fake) -> None:
     fake.faults.fail_commits = 1
-    fake.deliver()
+    fake.deliver(Report(Group.SILICON, 1.0))
     _dead_boot(fake)
 
 
@@ -230,6 +254,160 @@ UNNAMED_SOAK_FAILURES = {
     "a dead boot": _dead_boot,
     "a lost verdict at a dead boot": _lose_the_verdict_to_a_dead_boot,
 }
+
+
+def _judged_lines(fake) -> list[str]:
+    return [line.removeprefix("judged: ") for line in fake.log if line.startswith("judged: ")]
+
+
+JUDGED_WITHOUT_A_VERDICT = [
+    (Stage.SEARCH, 1, _dead_boot, "core 1 at {value}, last boot crashed, now at {now}"),
+    (Stage.LIVE1, 1, _dead_boot, "core 1 live1 test at {value}, last boot crashed, no core named"),
+    (Stage.STEADY, 0, _dead_boot, "steady test, last boot crashed, no core named"),
+    (Stage.SEARCH, 1, _lose_the_verdict, "core 1 search test at {value}, result lost with the database, failed"),
+    (Stage.LIVE1, 1, _lose_the_verdict, "core 1 live1 test at {value}, result lost with the database, failed"),
+    (Stage.STEADY, 0, _lose_the_verdict, "steady test, result lost with the database, failed"),
+]
+
+
+@pytest.mark.req("EVENTS.judged")
+@pytest.mark.parametrize(
+    ("stage", "core", "ends", "says"),
+    JUDGED_WITHOUT_A_VERDICT,
+    ids=[f"{stage.value}{ends.__name__}" for stage, _, ends, _ in JUDGED_WITHOUT_A_VERDICT],
+)
+def test_a_crash_or_a_lost_result_says_in_one_line_what_it_failed(stage, core, ends, says):
+    fake = running_fake()
+    while fake.worker is None or (fake.worker.spec.stage, fake.worker.spec.core) != (stage, core):
+        assert fake.progress()
+    tested = fake.worker.spec
+    assert tested.value != 0
+    assert _judged_lines(fake) == []
+    ends(fake)
+    now = fake.state.core(core).value
+    assert _judged_lines(fake) == [says.format(value=tested.value, now=now)]
+    assert (now != tested.value) is (stage is not Stage.STEADY and "no core named" not in says)
+
+
+UNFAILED = {
+    "a pass": Report(Group.PASS, 60.0),
+    "a first hang": Report(Group.SUSPECT, 60.0, suspect="hung"),
+    "kernel trouble": Report(Group.ENVIRONMENT, 60.0, detail="soft lockup on CPU 3"),
+    "a refused program": Report(Group.APPARATUS, 1.0, detail="injected"),
+}
+
+
+@pytest.mark.req("VERDICT.47")
+@pytest.mark.parametrize("comes", ["by a resume", "by a dead boot"])
+@pytest.mark.parametrize("report", list(UNFAILED))
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1, Stage.STEADY, Stage.MEMORY])
+def test_a_result_that_failed_nothing_and_was_lost_with_the_database_moves_nothing_and_its_test_runs_again(
+    stage, report, comes
+):
+    fake = running_fake()
+    while fake.worker is None or fake.worker.spec.stage is not stage or fake.worker.spec.value == 0:
+        assert fake.progress()
+    tested, before = fake.worker.spec, [(r.value, r.fb, r.crash_count) for r in fake.db.cores]
+    fake.faults.fail_commits = 1
+    fake.deliver(UNFAILED[report])
+    assert fake.state.pause.reason is PauseReason.DATABASE
+    if comes == "by a dead boot":
+        fake.crash()
+    fake.post(Resume(1))
+    assert [(r.value, r.fb, r.crash_count) for r in fake.state.cores] == before
+    assert _judged_lines(fake) == (["last boot crashed, no core named, incidents 1 of 2"] if fake.boot else [])
+    while fake.worker is None:
+        assert fake.progress()
+    again = fake.worker.spec
+    assert (again.stage, again.core, again.value, again.load) == (tested.stage, tested.core, tested.value, tested.load)
+
+
+@pytest.mark.req("VERDICT.47")
+def test_a_second_hang_at_the_same_value_and_a_repeated_unblamed_error_are_failures_when_they_are_lost_too():
+    for report in (
+        Report(Group.SUSPECT, 60.0, suspect="hung"),
+        Report(Group.ENVIRONMENT, 60.0, unblamed_corrected=True),
+    ):
+        fake = running_fake()
+        while fake.worker is None or fake.worker.spec.value == 0:
+            assert fake.progress()
+        tested = fake.worker.spec
+        fake.deliver(report)
+        while fake.worker is None or fake.worker.spec.core != tested.core:
+            assert fake.progress()
+        assert fake.worker.spec.value == tested.value
+        fake.faults.fail_commits = 1
+        fake.deliver(report)
+        fake.post(Resume(1))
+        assert fake.state.core(tested.core).fb == tested.value
+
+
+@pytest.mark.req("EVENTS.judged", "VERDICT.47", "L05.G2")
+def test_a_result_lost_at_stock_moves_no_value_and_pauses_as_stock_unstable_with_no_judged_line():
+    fake = fresh(2, [0, -2], 1, max_offset=-5, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.value != 0:
+        assert fake.progress()
+    tested = fake.worker.spec
+    assert tested.stage is Stage.SEARCH
+    cores = fake.db.cores
+    _lose_the_verdict(fake)
+    assert [(r.value, r.fb) for r in fake.state.cores] == [(r.value, r.fb) for r in cores]
+    pause = fake.state.pause
+    assert pause is not None and (pause.reason, pause.detail, pause.cores) == (
+        PauseReason.STOCK_UNSTABLE,
+        f"core {tested.core} failed at its stock value",
+        (tested.core,),
+    )
+    assert _judged_lines(fake) == []
+
+
+@pytest.mark.req("EVENTS.judged")
+@pytest.mark.parametrize(
+    ("stage", "names"), [(Stage.SEARCH, "core 0 crashed at 0"), (Stage.STEADY, "with every owned core at 0")]
+)
+def test_a_crash_at_stock_is_named_by_its_pause_alone(stage, names):
+    fake = fresh(2, [0, 0], 1, max_offset=-5, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not stage or fake.worker.spec.value != 0:
+        assert fake.progress()
+    _dead_boot(fake)
+    assert (fake.state.pause.reason, names in fake.state.pause.detail) == (PauseReason.STOCK_UNSTABLE, True)
+    assert _judged_lines(fake) == []
+
+
+@pytest.mark.req("EVENTS.judged")
+def test_a_crash_that_names_no_core_says_how_many_incidents_the_session_counts():
+    fake = running_fake()
+    fake.crash(shared=True)
+    fake.post(Resume(1))
+    assert fake.state.incidents == (Incident.CRASH,)
+    assert _judged_lines(fake) == ["last boot crashed, no core named, incidents 1 of 2"]
+
+
+@pytest.mark.req("EVENTS.judged")
+@pytest.mark.parametrize("corrected", [True, False])
+def test_a_machine_check_between_tests_says_where_it_failed_its_core_and_where_the_core_is_now(corrected):
+    fake = running_fake()
+    while fake.state.flow.stage is not Stage.LIVE1 or fake.worker is not None:
+        assert fake.progress()
+    was = fake.state.core(1).value
+    fake.post(KernelLogRead(fake.state.slot.token, (Evidence(1, corrected, was),)))
+    now = fake.state.core(1).value
+    record = "corrected machine check" if corrected else "uncorrected machine check"
+    assert now > was
+    assert _judged_lines(fake) == [f"core 1 at {was}, {record}, now at {now}"]
+
+
+@pytest.mark.req("EVENTS.judged")
+def test_a_machine_check_on_a_core_at_stock_says_how_many_incidents_the_session_counts():
+    fake = fresh(2, [-12, 0], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not Stage.LIVE1:
+        assert fake.progress()
+    fake.deliver(Report(Group.PASS, 1.0, evidence=(Evidence(1, True),)))
+    assert fake.state.incidents == (Incident.STOCK_MACHINE_CHECK,)
+    assert _judged_lines(fake) == ["core 1 at its stock value, corrected machine check, incidents 1 of 2"]
 
 
 def _next_spec(fake) -> Spec:
@@ -299,6 +477,56 @@ def test_an_unnamed_soak_failure_with_every_owned_core_at_0_pauses_as_stock_unst
     UNNAMED_SOAK_FAILURES[fails](fake)
     assert (fake.state.lifecycle, fake.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.STOCK_UNSTABLE)
     assert fake.state.flow.bisect is None
+
+
+@pytest.mark.req("L18.d.4.4.memory", "TERMS.stock_unstable")
+@pytest.mark.parametrize("fails", sorted(set(UNNAMED_SOAK_FAILURES) - {"an unblamed record"}))
+@pytest.mark.parametrize("value", [-6, 0])
+def test_an_unnamed_memory_failure_bisects_and_with_every_owned_core_at_0_pauses_as_stock_unstable(value, fails):
+    fake = fresh(2, [value, value], 2, max_offset=-8, k_1t=1, k_2t=1, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.load is not Load.MEMORY:
+        assert fake.progress()
+    before = {r.core: r.value for r in fake.state.cores}
+    UNNAMED_SOAK_FAILURES[fails](fake)
+    lifecycle, flow, pause = fake.state.lifecycle, fake.state.flow, fake.state.pause
+    assert {r.core: r.value for r in fake.state.cores} == before
+    if value == 0:
+        assert (lifecycle, flow.stage, flow.bisect) == (Lifecycle.PAUSED, Stage.MEMORY, None)
+        said = "the memory load fails with every owned core at 0"
+        assert (pause.reason, pause.detail) == (PauseReason.STOCK_UNSTABLE, said)
+    else:
+        assert (lifecycle, flow.stage, flow.bisect.entry) == (Lifecycle.RUNNING, Stage.BISECT, Stage.MEMORY)
+        assert dict(flow.bisect.values) == before
+
+
+@pytest.mark.req("TERMS.stock_unstable")
+def test_a_crash_while_a_bisect_holds_every_owned_core_at_0_pauses_as_stock_unstable():
+    fake = fresh(2, [-6, -6], 2, max_offset=-8, k_1t=1, k_2t=1, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not Stage.STEADY:
+        assert fake.progress()
+    fake.deliver(Report(Group.SILICON, 1.0))
+    while fake.worker is None:
+        assert fake.progress()
+    assert dict(fake.worker.spec.vector) == {0: 0, 1: 0}
+    before = {r.core: r.value for r in fake.state.cores}
+    _dead_boot(fake)
+    said = "the held values with every owned core at 0 crashed the machine"
+    assert (fake.state.pause.reason, fake.state.pause.detail) == (PauseReason.STOCK_UNSTABLE, said)
+    assert {r.core: r.value for r in fake.state.cores} == before
+
+
+@pytest.mark.req("TERMS.stock_unstable")
+def test_a_search_test_that_fails_at_0_pauses_as_stock_unstable_naming_its_core():
+    fake = fresh(2, [0, -2], 1, max_offset=-5, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.value != 0:
+        assert fake.progress()
+    assert (fake.worker.spec.stage, fake.worker.spec.core) == (Stage.SEARCH, 0)
+    fake.deliver(Report(Group.SILICON, 1.0))
+    assert fake.state.pause == Pause(PauseReason.STOCK_UNSTABLE, "core 0 failed at its stock value", (0,))
+    assert fake.state.core(0).value == 0
 
 
 @pytest.mark.req("SOAK.bisect.one_off")
@@ -547,7 +775,7 @@ def test_the_lost_verdict_of_an_all_core_test_is_one_fail_of_that_test_bisected_
     failed = fake.worker.spec
     before = {r.core: r.value for r in fake.state.cores}
     fake.faults.fail_commits = 1
-    fake.deliver()
+    fake.deliver(Report(Group.SILICON, 1.0))
     assert fake.state.pause.reason is PauseReason.DATABASE
     fake.crash()
     fake.post(Resume(1))
@@ -614,6 +842,26 @@ def test_start_is_refused_naming_the_first_gate_that_fails(config, world, acknow
     assert says in refusal(SessionState(), Start(config, 1, 0, acknowledged), world)
 
 
+NUMBERS = [name for name, floor in KNOB_FLOOR.items() if type(floor) is float]
+
+
+@pytest.mark.req("E6.B0")
+@pytest.mark.parametrize("value", [math.nan, math.inf])
+def test_a_setting_that_is_no_finite_number_is_refused_whichever_it_is(value):
+    def problem(**given):
+        return config_problem(replace(CFG, **given), (-50, 10))
+
+    assert "thermal_limit_c" in NUMBERS
+    assert {name: problem(**{name: value}) for name in NUMBERS} == {
+        name: f"{name} {value} is no finite number" for name in NUMBERS
+    }
+    assert problem(thermal_limit_c=value, soak_seconds=value) == (
+        f"soak_seconds {value} is no finite number; thermal_limit_c {value} is no finite number"
+    )
+    loads = (("burst", 1.0), ("warm", value), ("idle", 1.0))
+    assert problem(stage_seconds=loads) == f"warm {value} is no finite number"
+
+
 def test_every_numeric_knob_but_the_offset_has_a_floor_and_the_defaults_pass_it():
     numeric = {f.name for f in fields(MachineConfig) if f.type in ("int", "float")}
     assert set(KNOB_FLOOR) == numeric - {"max_offset"}
@@ -658,12 +906,14 @@ def test_start_is_refused_while_a_session_is_held():
 @pytest.mark.req("EVENTS.user.resume_running")
 def test_resume_is_refused_while_running_and_for_another_session_while_paused():
     fake = running_fake()
+    by_the_user = Pause(PauseReason.USER, "user")
+    pausing = replace(fake.state, lifecycle=Lifecycle.PAUSING, slot=InFlight(2, SPEC), pause=by_the_user)
     assert "running" in refusal(fake.state, Resume(1))
+    assert "running" in refusal(pausing, Resume(1))
     fake.post(PauseRequest())
     assert fake.state.lifecycle is Lifecycle.PAUSED
     assert "abort it" in refusal(fake.state, Resume(9))
-    resuming = replace(fake.state, pause=Pause(PauseReason.RESUMING, "reading"))
-    assert "already" in refusal(resuming, Resume(1))
+    assert "abort it" in refusal(replace(fake.state, pause=Pause(PauseReason.DATABASE, "disk full")), Resume(9))
 
 
 @pytest.mark.parametrize(
@@ -692,6 +942,15 @@ def test_resume_is_refused_for_a_session_that_is_not_stored_or_fails_a_gate_or_i
     assert "abort session 1" in refusal(SessionState(), Resume(1), replace(LAYOUT, stored=alternate))
 
 
+@pytest.mark.req("L23.a")
+def test_a_close_journals_what_it_sends_back_only_while_the_database_takes_it():
+    fake = running_fake()
+    fake.post(PauseRequest())
+    refused = replace(fake.state, pause=Pause(PauseReason.DATABASE, "disk full"))
+    ends = [transition(paused, Close(), fake.world()).effects for paused in (fake.state, refused)]
+    assert [effect.journal for effects in ends for effect in effects if isinstance(effect, RevertAll)] == [True, False]
+
+
 @pytest.mark.req("L19.G8")
 def test_pause_and_abort_are_refused_when_there_is_nothing_to_act_on():
     assert "nothing is running" in refusal(SessionState(), PauseRequest())
@@ -704,16 +963,55 @@ def test_pause_and_abort_are_refused_when_there_is_nothing_to_act_on():
 @pytest.mark.req("D21", "EVENTS.machine.paused_smu", "EVENTS.machine.tokens", "L23.G1_G7")
 def test_late_or_stale_machine_events_are_dropped_without_effects():
     fake = running_fake()
+    dropped(fake.state, WorkerReported(fake.state.slot.token, Report(Group.PASS, 1.0)))
     dropped(fake.state, ContinuationDue(999))
     dropped(SessionState(), ContinuationDue(1))
     dropped(SessionState(), WorkerReported(1, Report(Group.PASS, 1.0)))
     fake.fire()
     dropped(fake.state, WorkerReported(999, Report(Group.PASS, 1.0)))
-    dropped(fake.state, CrashEvidenceRead(dirty_end=True, same_boot=False, was_running=True))
+    late = CrashEvidenceRead(Resume(1), dirty_end=True, same_boot=False, was_running=True)
+    assert refusal(fake.state, late, fake.world()) == "the session is running"
     dropped(SessionState(), SmuRefused(0, -5, "late"))
     fake.post(PauseRequest())
     fake.deliver()
     dropped(fake.state, SmuRefused(0, -5, "late"))
+
+
+@pytest.mark.req("VERDICT.45")
+def test_a_co_that_did_not_hold_is_taken_only_for_the_test_in_flight_and_pauses_owing_it():
+    refused = CoNotHeld(1, PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", (0,), ())
+    dropped(SessionState(), refused)
+    fake = running_fake()
+    fake.fire()
+    in_flight = fake.state.slot
+    assert isinstance(in_flight, InFlight)
+    dropped(fake.state, replace(refused, token=in_flight.token + 1))
+    result = transition(fake.state, replace(refused, token=in_flight.token), LAYOUT)
+    assert (result.state.lifecycle, result.state.slot) == (Lifecycle.PAUSED, None)
+    assert result.state.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", (0,))
+    assert result.state.flow.owed == in_flight.spec.core
+    assert not any(record.in_test for record in result.state.cores)
+    assert [type(effect).__name__ for effect in result.effects if type(effect).__name__ == "StartWorker"] == []
+    assert not any(effect.kind == "record_unjudged" for effect in result.effects if isinstance(effect, Announce))
+
+
+@pytest.mark.req("VERDICT.44")
+def test_a_machine_check_of_a_test_whose_co_did_not_hold_is_noted_unjudged_and_moves_no_bound():
+    fake = running_fake()
+    fake.fire()
+    in_flight = fake.state.slot
+    seen = (Evidence(0, False), Evidence(1, True, -3))
+    result = transition(
+        fake.state, CoNotHeld(in_flight.token, PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", (0,), seen), LAYOUT
+    )
+    assert [effect.text for effect in result.effects if isinstance(effect, Announce) and effect.kind != "paused"] == [
+        "core 0's uncorrected machine check with no charge is not judged: the CO did not hold while its test ran",
+        "core 1's corrected machine check charged to -3 is not judged: the CO did not hold while its test ran",
+    ]
+    assert [(record.fb, record.crash_count) for record in result.state.cores] == [
+        (record.fb, record.crash_count) for record in fake.state.cores
+    ]
+    assert result.state.incidents == fake.state.incidents
 
 
 def test_an_unknown_event_is_a_programming_error():
@@ -734,6 +1032,18 @@ def test_a_database_failure_while_already_failed_or_idle_changes_nothing():
     assert after.state == fake.state and after.effects[0].kind == "internal_error"
 
 
+@pytest.mark.req("L23.a", "L23.unstored")
+def test_a_database_failure_sends_a_running_session_back_and_one_at_rest_only_when_its_end_was_not_stored():
+    fake = running_fake()
+    failed = transition(fake.state, DatabaseFailed("disk full"), fake.world())
+    assert failed.state.pause == Pause(PauseReason.DATABASE, "disk full")
+    known, unstored = (
+        transition(failed.state, DatabaseFailed("still full", unstored=end), fake.world()) for end in (False, True)
+    )
+    reverts = [[e.journal for e in result.effects if isinstance(e, RevertAll)] for result in (failed, known, unstored)]
+    assert reverts == [[False], [], [False]]
+
+
 @pytest.mark.req("G13", "L01.G13", "VERDICT.38")
 def test_an_internal_error_pauses_a_held_session_and_is_only_announced_when_idle():
     fake = running_fake()
@@ -742,6 +1052,18 @@ def test_an_internal_error_pauses_a_held_session_and_is_only_announced_when_idle
     assert fake.co == {0: 0, 1: 0}
     result = transition(SessionState(), InternalError("bug"), LAYOUT)
     assert result.state == SessionState() and result.effects[0].kind == "internal_error"
+
+
+@pytest.mark.parametrize("ran", [False, True])
+def test_a_close_with_no_session_held_closes_the_database_and_nothing_else(ran):
+    fake = running_fake()
+    state = SessionState(next_token=7)
+    if ran:
+        run_to_rest(fake, 4000)
+        assert fake.state.lifecycle is Lifecycle.COMPLETED
+        state = fake.state
+    result = transition(state, Close(), LAYOUT)
+    assert (result.state, result.effects) == (SessionState(next_token=state.next_token), (CloseDb(),))
 
 
 def test_only_a_session_can_be_stored():
@@ -780,8 +1102,8 @@ def test_a_machine_check_on_a_core_the_session_does_not_own_pauses_naming_it():
 def test_a_machine_check_found_at_resume_and_charged_to_stock_pauses_as_stock_unstable():
     fake = running_fake()
     fake.post(PauseRequest())
-    resuming = replace(fake.state, pause=Pause(PauseReason.RESUMING, "reading"))
-    read = CrashEvidenceRead(False, True, False, evidence=(Evidence(1, True, 0),), co_now=((0, 0), (1, 0)))
+    resuming = replace(fake.state, pause=Pause(PauseReason.USER, "paused by the user"))
+    read = CrashEvidenceRead(Resume(1), False, True, False, evidence=(Evidence(1, True, 0),), co_now=((0, 0), (1, 0)))
     result = transition(resuming, read, LAYOUT)
     assert result.state.pause.reason is PauseReason.STOCK_UNSTABLE
 
@@ -806,7 +1128,7 @@ def test_a_power_state_change_between_tests_pauses_naming_it_and_restoring_it_le
     fake.power = (("platform profile", "power-saver"),)
     fake.fire()
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
-    assert "platform profile was balanced, is now power-saver" in fake.state.pause.detail
+    assert fake.state.pause.detail == "power profile balanced to power-saver. Put it back and Resume."
     assert fake.worker is None
     fake.post(Resume(1))
     while fake.worker is None and fake.progress():
@@ -853,9 +1175,31 @@ def test_a_resume_over_a_changed_power_state_pauses_before_any_test_and_keeps_th
     while fake.progress():
         pass
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
-    assert "the power state changed since the session started" in fake.state.pause.detail
+    assert fake.state.pause.detail.endswith(" to power-saver. Put it back and Resume.")
     assert fake.state.flow == paused.flow
     assert fake.worker is None
+
+
+@pytest.mark.req("L24.l24a.unread")
+@pytest.mark.parametrize(
+    ("now", "said"),
+    [
+        ({"memory_clocks": "fclk 2000 MHz"}, "memory clocks (unreadable until now). Continue or Restart."),
+        (
+            {"memory_clocks": "fclk 2000 MHz", "bios": "B"},
+            "BIOS A to B, memory clocks (unreadable until now). Put it back and Resume, or Continue or Restart.",
+        ),
+    ],
+    ids=["alone", "beside another change"],
+)
+def test_a_fact_that_reads_for_the_first_time_is_named_so_and_nothing_is_to_be_put_back(now, said):
+    fake = running_fake()
+    fake.state = replace(
+        fake.state, setup=(("bios", "A"), ("memory_clocks", "unreadable: the PM table gave no values"))
+    )
+    fake.setup = tuple(sorted({"bios": "A", **now}.items()))
+    fake.fire()
+    assert (fake.state.pause.reason, fake.state.pause.detail) == (PauseReason.SETUP_CHANGED, said)
 
 
 @pytest.mark.req("INV.L24", "L18.d.8.setup", "L24.a", "L24.l24a.read", "VERDICT.35")
@@ -871,7 +1215,7 @@ def test_a_setup_changed_while_paused_pauses_the_resume_and_putting_it_back_lets
     while fake.worker is None and fake.progress():
         pass
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
-    assert "bios was A, is now B" in fake.state.pause.detail
+    assert fake.state.pause.detail == "BIOS A to B. Put it back and Resume, or Continue or Restart."
     assert fake.worker is None
     fake.setup = recorded
     fake.post(Resume(1))
@@ -887,10 +1231,20 @@ def paused_on_a_new_setup():
         assert fake.progress()
     fake.setup = (("bios", "B"),)
     fake.post(Resume(1))
-    while fake.state.pause.reason is PauseReason.RESUMING:
-        assert fake.progress()
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
     return fake
+
+
+@pytest.mark.req("VERDICT.46", "L24.l24b.continue")
+def test_a_continue_over_a_value_another_program_wrote_asks_and_goes_on_only_once_acknowledged():
+    fake = paused_on_a_new_setup()
+    world = replace(fake.world(), outside=((0, -12, -3),))
+    asked = transition(fake.state, ContinueOnSetup(2), world)
+    question = "Another program wrote core 0 (-3, was -12); the tuner writes its own value again."
+    assert (asked.refused, asked.asks, asked.state) == (ASK_ON, (question,), fake.state)
+    told = transition(fake.state, ContinueOnSetup(2, acknowledged=True), world)
+    assert (told.refused, told.state.session_id) == (None, 2)
+    assert f"acknowledged: {question}" in [f"{e.kind}: {e.text}" for e in told.effects if isinstance(e, Announce)]
 
 
 @pytest.mark.req("G12", "L24.d.continue", "L24.l24b.continue")
@@ -900,34 +1254,33 @@ def test_continue_carries_the_session_into_a_child_under_the_new_setup_and_super
     result = transition(parent, ContinueOnSetup(2), fake.world())
     child = result.state
     assert (child.session_id, child.lifecycle, child.setup) == (2, Lifecycle.RUNNING, (("bios", "B"),))
-    assert (child.cores, child.flow.stage, child.baseline) == (parent.cores, parent.flow.stage, parent.baseline)
+    assert (child.flow.stage, child.baseline) == (Stage.SEARCH, parent.baseline)
     [supersede] = [effect for effect in result.effects if isinstance(effect, Supersede)]
     assert (supersede.parent.session_id, supersede.parent.status, supersede.origin) == (1, "superseded", "continue")
     assert supersede.child.session_id == 2
     assert result.effects[0] is supersede
 
 
-def paused_on_a_new_setup_in(stage, **world):
+def paused_on_a_new_setup_in(stage, start_setup=(("bios", "A"),), setup=(("bios", "B"),), **world):
     fake = fresh(2, [-6, -3], 2, max_offset=-8, k_1t=1, k_2t=1, wait_between_cores_s=0.0, transient_window_s=600.0)
     for name, value in world.items():
         setattr(fake, name, value)
+    fake.setup = start_setup
     start(fake)
     while fake.worker is None or fake.worker.spec.stage is not stage:
         assert fake.progress()
     fake.post(PauseRequest())
     while fake.state.lifecycle is not Lifecycle.PAUSED:
         assert fake.progress()
-    fake.setup = (("bios", "B"),)
+    fake.setup = setup
     fake.post(Resume(1))
-    while fake.state.pause.reason is PauseReason.RESUMING:
-        assert fake.progress()
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
     return fake
 
 
 @pytest.mark.req("ALLCORE.continue")
 def test_a_child_continued_from_the_all_core_stages_re_enters_steady_with_the_margin_over_its_floors():
-    fake = paused_on_a_new_setup_in(Stage.TRANSIENT)
+    fake = paused_on_a_new_setup_in(Stage.TRANSIENT, KERNEL_K1, KERNEL_K2)
     floors = dict(fake.state.flow.allcore.floors)
     parent = fake.state.with_core(replace(fake.state.core(0), value=floors[0] + 1))
     parent = parent.with_core(replace(parent.core(1), value=0))
@@ -952,15 +1305,12 @@ def test_a_child_continued_from_the_all_core_stages_re_enters_steady_with_the_ma
         for effect in transition(parent, ContinueOnSetup(2), fake.world()).effects
         if type(effect).__name__ == "Announce"
     ]
-    assert said[0].endswith(
-        "it re-enters the all-core stages from steady with the margin, "
-        "and every core is tested alone on the new setup before the session completes"
-    )
+    assert said[0] == "Continues as session 2 under the new setup and retests every core."
 
 
 @pytest.mark.req("ALLCORE.continue")
 def test_a_child_continued_from_a_bisect_of_steady_re_enters_steady_without_the_bisect():
-    fake = paused_on_a_new_setup_in(Stage.BISECT, edges_hot={0: -2, 1: -2})
+    fake = paused_on_a_new_setup_in(Stage.BISECT, KERNEL_K1, KERNEL_K2, edges_hot={0: -2, 1: -2})
     assert fake.state.flow.bisect.entry is Stage.STEADY
     child = transition(fake.state, ContinueOnSetup(2), fake.world()).state
     assert (child.flow.stage, child.flow.bisect) == (Stage.STEADY, None)
@@ -970,7 +1320,7 @@ def test_a_child_continued_from_a_bisect_of_steady_re_enters_steady_without_the_
 @pytest.mark.parametrize("validating", [False, True])
 def test_a_child_continued_from_memory_or_a_validation_keeps_its_stage(validating):
     stage = Stage.TRANSIENT if validating else Stage.MEMORY
-    fake = paused_on_a_new_setup_in(stage)
+    fake = paused_on_a_new_setup_in(stage, KERNEL_K1, KERNEL_K2)
     parent = fake.state
     if validating:
         profile = tuple((r.core, r.value) for r in parent.cores)
@@ -979,6 +1329,257 @@ def test_a_child_continued_from_memory_or_a_validation_keeps_its_stage(validatin
     assert (result.state.flow.stage, result.state.cores) == (parent.flow.stage, parent.cores)
     said = [effect.text for effect in result.effects if type(effect).__name__ == "Announce"]
     assert "re-enters" not in said[0]
+
+
+PBO_FACT = "ppt 200.0 tdc 160.0 edc 225.0 scalar 1.0 boost 200.0"
+SETUP = (
+    ("app", "0.0.1"),
+    ("bios", "A"),
+    ("kernel", "K1"),
+    ("memory_clocks", "fclk 2000 uclk 2000 mclk 3000 MHz"),
+    ("microcode", "0xa"),
+    ("pbo", PBO_FACT),
+    ("ryzen_smu", "0.1.7 a1"),
+    ("topology", "online 0-3"),
+)
+
+
+def moved(**facts: str) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted({**dict(SETUP), **facts}.items()))
+
+
+def pbo(**parts: str) -> str:
+    words = PBO_FACT.split()
+    return " ".join(f"{name} {parts.get(name, value)}" for name, value in zip(words[::2], words[1::2], strict=True))
+
+
+def paused_after(stage: Stage, setup: tuple[tuple[str, str], ...], **world) -> Fake:
+    fake = paused_on_a_new_setup_in(stage, start_setup=SETUP, setup=setup, **world)
+    assert fake.state.setup == SETUP
+    return fake
+
+
+def continued(parent: SessionState, fake: Fake) -> tuple[SessionState, str]:
+    result = transition(parent, ContinueOnSetup(2), fake.world())
+    said = next(effect.text for effect in result.effects if isinstance(effect, Announce) and effect.kind == "continued")
+    return result.state, said
+
+
+@pytest.mark.req("L24.d.reproof.full")
+@pytest.mark.parametrize(
+    "setup",
+    [
+        moved(bios="B"),
+        moved(microcode="0xb"),
+        moved(curve_shaper=SHAPER_SET),
+        moved(smu_firmware="85.1"),
+        moved(pbo=f"{PBO_FACT} fmax 5700.0"),
+    ],
+    ids=["BIOS", "microcode", "Curve Shaper", "a fact the rule does not name", "a PBO part the rule does not name"],
+)
+def test_a_continue_after_a_move_that_voids_all_proof_proves_every_core_again_from_its_value_as_a_start(setup):
+    fake = paused_after(Stage.TRANSIENT, setup)
+    parent = fake.state
+    child, said = continued(parent, fake)
+    assert [(r.phase, r.value, r.start, r.fb, r.count) for r in child.cores] == [
+        (Phase.NOT_STARTED, 0, r.value, r.fb, 0) for r in parent.cores
+    ]
+    assert child.flow == Flow(Stage.SEARCH, Klass.T1, last_core=parent.flow.last_core)
+    assert (
+        said
+        == "Continues as session 2 under the new setup and proves every core again in full, its value only a start."
+    )
+
+
+@pytest.mark.req("L24.d.reproof.full", "KC.1")
+def test_a_continue_after_a_held_core_s_co_moved_proves_every_core_again_in_full():
+    paused = transition(resuming_with_a_held_core(), evidence(False, {0: 0, 1: 0, 2: -9}), HELD).state
+    child = transition(paused, ContinueOnSetup(2), replace(HELD, bios_co=((0, 0), (1, 0), (2, -9)))).state
+    assert (child.flow.stage, child.flow.klass) == (Stage.SEARCH, Klass.T1)
+    assert {r.phase for r in child.cores} == {Phase.NOT_STARTED}
+
+
+@pytest.mark.req("L24.d.reproof.full")
+def test_a_continue_after_a_held_core_s_co_moved_voids_the_proof_the_session_already_had():
+    paused = transition(resuming_with_a_held_core(), evidence(False, {0: 0, 1: 0, 2: -9}), HELD).state
+    proven = paused.with_core(CoreRecord(0, Phase.PROVEN, value=-3, count=1))
+    child = transition(proven, ContinueOnSetup(2), replace(HELD, bios_co=((0, 0), (1, 0), (2, -9)))).state
+    assert child.core(0) == CoreRecord(0, start=-3)
+
+
+@pytest.mark.req("L24.d.reproof.full")
+def test_a_continue_that_voids_all_proof_starts_a_proving_core_from_the_value_it_was_proving():
+    fake = paused_after(Stage.SEARCH, moved(bios="B"))
+    proving = CoreRecord(0, Phase.PROVE, value=-5, fb=-7, start=-2, count=1, crash_count=1)
+    child, _ = continued(fake.state.with_core(proving), fake)
+    assert child.core(0) == CoreRecord(0, start=-5, fb=-7, crash_count=1)
+
+
+@pytest.mark.req("L24.d.reproof.full")
+def test_a_continue_that_voids_all_proof_starts_a_walking_core_from_its_own_start_and_ends_a_validation():
+    fake = paused_after(Stage.TRANSIENT, moved(bios="B"))
+    walking = CoreRecord(0, Phase.COARSE, -5, fb=-7, best=-2, start=-2, walk_seconds=60.0, walk_tests=1, crash_count=1)
+    profile = tuple((r.core, r.value) for r in fake.state.cores)
+    parent = replace(fake.state.with_core(walking), flow=replace(fake.state.flow, validating=profile))
+    child, _ = continued(parent, fake)
+    assert child.core(0) == CoreRecord(0, start=-2, fb=-7, crash_count=1)
+    assert child.flow.validating is None
+
+
+@pytest.mark.req("L24.d.reproof.single")
+@pytest.mark.parametrize(
+    ("start_setup", "setup"),
+    [
+        (SETUP, moved(pbo=pbo(scalar="2.0"))),
+        (SETUP, moved(pbo=pbo(boost="150.0"))),
+        (tuple(item for item in SETUP if item[0] != "pbo"), SETUP),
+    ],
+    ids=["scalar", "boost", "a PBO fact that appeared"],
+)
+def test_a_continue_after_the_pbo_scalar_or_boost_moved_proves_every_value_again_from_the_single_core_class(
+    start_setup, setup
+):
+    fake = paused_on_a_new_setup_in(Stage.TRANSIENT, start_setup=start_setup, setup=setup)
+    parent = fake.state
+    child, said = continued(parent, fake)
+    assert [(r.phase, r.value, r.count, r.fb) for r in child.cores] == [
+        (Phase.PROVE if r.value else Phase.PROVEN, r.value, 0, r.fb) for r in parent.cores
+    ]
+    assert child.flow == Flow(Stage.SEARCH, Klass.T1, last_core=parent.flow.last_core)
+    assert said == "Continues as session 2 under the new setup and proves every core again from the single-core class."
+
+
+@pytest.mark.req("L24.d.reproof.single")
+def test_a_continue_in_the_first_class_after_the_scalar_moved_keeps_a_walk_going_and_proves_a_proven_core_again():
+    fake = paused_after(Stage.SEARCH, moved(pbo=pbo(scalar="2.0")))
+    walking = CoreRecord(0, Phase.COARSE, value=-5, best=-2, walk_tests=1)
+    parent = fake.state.with_core(walking).with_core(CoreRecord(1, Phase.PROVEN, value=-3, count=1))
+    child, _ = continued(parent, fake)
+    assert child.cores == (walking, CoreRecord(1, Phase.PROVE, value=-3))
+
+
+@pytest.mark.req("L24.d.reproof.single")
+def test_a_continue_in_the_two_thread_class_after_the_scalar_moved_proves_a_proving_core_again_from_count_0():
+    fake = paused_after(Stage.SEARCH, moved(pbo=pbo(scalar="2.0")))
+    proving = CoreRecord(0, Phase.PROVE, value=-5, fb=-7, count=1)
+    parent = replace(fake.state.with_core(proving), flow=replace(fake.state.flow, klass=Klass.T2))
+    child, _ = continued(parent, fake)
+    assert (child.core(0), child.flow.klass) == (CoreRecord(0, Phase.PROVE, value=-5, fb=-7), Klass.T1)
+
+
+@pytest.mark.req("L24.d.reproof.two")
+def test_a_continue_after_the_core_layout_moved_proves_the_two_thread_class_again_once_it_ran():
+    fake = paused_after(Stage.SEARCH, moved(topology="online 0-2"))
+    parent = fake.state
+    assert parent.flow.klass is Klass.T1
+    child, said = continued(parent, fake)
+    assert (child.cores, child.flow) == (parent.cores, parent.flow)
+    assert said == "Continues as session 2 under the new setup and proves the two-thread class again."
+    proving = replace(parent, flow=replace(parent.flow, klass=Klass.T2))
+    proving = proving.with_core(CoreRecord(0, Phase.PROVE, value=-5, count=1))
+    child, _ = continued(proving, fake)
+    assert (child.core(0).phase, child.core(0).value, child.flow.klass) == (Phase.PROVEN, -5, Klass.T1)
+
+
+@pytest.mark.req("L24.d.reproof.two")
+def test_a_continue_past_the_search_after_the_core_layout_moved_runs_the_two_thread_class_next():
+    fake = paused_after(Stage.TRANSIENT, moved(topology="online 0-2"))
+    held = {r.core: r.value for r in fake.state.cores}
+    fake.post(ContinueOnSetup(2))
+    while fake.worker is None:
+        assert fake.progress()
+    spec = fake.worker.spec
+    assert (spec.stage, spec.klass, fake.state.core(spec.core).count) == (Stage.SEARCH, Klass.T2, 0)
+    assert {r.core: r.value for r in fake.state.cores} == held
+
+
+@pytest.mark.req("L24.d.reproof.allcore", "ALLCORE.continue")
+@pytest.mark.parametrize(
+    "setup",
+    [
+        moved(pbo=pbo(ppt="180.0")),
+        moved(pbo=pbo(tdc="140.0")),
+        moved(pbo=pbo(edc="200.0")),
+        moved(memory_clocks="fclk 2100 uclk 2100 mclk 3100 MHz"),
+    ],
+    ids=["PPT", "TDC", "EDC", "memory clocks"],
+)
+def test_a_continue_after_a_power_limit_or_the_memory_clocks_moved_runs_the_all_core_stages_again(setup):
+    fake = paused_after(Stage.MEMORY, setup)
+    parent = fake.state
+    floors = dict(parent.flow.allcore.floors)
+    child, said = continued(parent, fake)
+    assert child.flow.stage is Stage.STEADY
+    assert {r.core: r.value for r in child.cores} == {core: min(0, floor + 3) for core, floor in floors.items()}
+    assert said == "Continues as session 2 under the new setup and runs the all-core stages again."
+    for standing in (Stage.FINALIZE, Stage.LIVE1):
+        back = Live1(index=1, back=Stage.FINALIZE) if standing is Stage.LIVE1 else None
+        late = replace(parent, flow=replace(parent.flow, stage=standing, live1=back))
+        child, _ = continued(late, fake)
+        assert (child.flow.stage, child.flow.live1) == (Stage.STEADY, None)
+    early = paused_after(Stage.LIVE1, setup)
+    child, _ = continued(early.state, early)
+    assert (child.cores, child.flow) == (early.state.cores, early.state.flow)
+
+
+@pytest.mark.req("L24.d.reproof.allcore")
+@pytest.mark.parametrize("stage", [Stage.LIVE1, Stage.MEMORY])
+def test_a_continue_of_a_validation_after_a_power_limit_moved_proves_it_as_a_tuning_pass(stage):
+    fake = paused_after(stage, moved(pbo=pbo(ppt="180.0")))
+    profile = tuple((r.core, r.value) for r in fake.state.cores)
+    owed = (Stage.LIVE1,) if stage is Stage.LIVE1 else ()
+    parent = replace(fake.state, flow=replace(fake.state.flow, validating=profile, unreplayed=owed))
+    child, _ = continued(parent, fake)
+    assert (child.flow.validating, child.flow.unreplayed) == (None, ())
+    assert child.flow.stage is (Stage.LIVE1 if stage is Stage.LIVE1 else Stage.STEADY)
+
+
+@pytest.mark.req("L24.d.reproof.none")
+@pytest.mark.parametrize(
+    "setup",
+    [moved(app="0.0.2"), moved(ryzen_smu="0.1.8 b2"), moved(pbo=PBO_FACT.replace(" ", "  "))],
+    ids=["the tuner version", "ryzen_smu", "a PBO fact that reads the same parts"],
+)
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.TRANSIENT, Stage.MEMORY])
+def test_a_continue_after_the_tuner_version_or_ryzen_smu_moved_goes_on_where_the_parent_stood(setup, stage):
+    fake = paused_after(stage, setup)
+    parent = fake.state
+    child, said = continued(parent, fake)
+    assert (child.cores, child.flow) == (parent.cores, parent.flow)
+    assert said == "Continues as session 2 under the new setup and proves nothing again."
+
+
+@pytest.mark.req("L24.d.reproof.widest")
+def test_a_continue_after_several_moves_takes_the_widest_re_proof_and_the_kernel_s_last_pass():
+    fake = paused_after(Stage.MEMORY, moved(pbo=pbo(ppt="180.0", scalar="2.0")))
+    child, said = continued(fake.state, fake)
+    assert (child.flow.stage, child.flow.klass, child.flow.carried) == (Stage.SEARCH, Klass.T1, False)
+    assert said.endswith("proves every core again from the single-core class.")
+    fake = paused_after(Stage.MEMORY, moved(pbo=pbo(ppt="180.0"), kernel="K2"))
+    child, said = continued(fake.state, fake)
+    assert (child.flow.stage, child.flow.carried) == (Stage.STEADY, True)
+    assert (
+        said == "Continues as session 2 under the new setup and runs the all-core stages again and retests every core."
+    )
+
+
+@pytest.mark.req("L24.reproof.explorer", "L05.explorer")
+@pytest.mark.parametrize(
+    ("stage", "setup"),
+    [
+        (Stage.TRANSIENT, moved(bios="B")),
+        (Stage.TRANSIENT, moved(pbo=pbo(scalar="2.0"))),
+        (Stage.TRANSIENT, moved(topology="online 0-2")),
+        (Stage.MEMORY, moved(pbo=pbo(ppt="180.0"))),
+        (Stage.MEMORY, moved(memory_clocks="fclk 2100 uclk 2100 mclk 3100 MHz")),
+    ],
+    ids=["BIOS", "scalar", "core layout", "PPT", "memory clocks"],
+)
+def test_a_continued_session_completes_only_on_proof_its_new_setup_still_holds(stage, setup):
+    fake = paused_after(stage, setup)
+    fake.post(ContinueOnSetup(2))
+    run_to_rest(fake, 20_000)
+    assert (fake.state.session_id, fake.state.lifecycle) == (2, Lifecycle.COMPLETED)
 
 
 @pytest.mark.req("L01.2.stored")
@@ -1013,15 +1614,11 @@ def test_restart_begins_a_fresh_session_from_the_parent_s_config_and_supersedes_
 def test_a_choice_is_refused_unless_the_session_paused_on_a_setup_that_still_differs(choice):
     fake = paused_on_a_new_setup()
     fake.setup = (("bios", "A"),)
-    checked = (
-        "the setup a verdict depends on, the power state and the CO of the cores session 1 does not own"
-        " read as at its start"
-    )
     unchanged = transition(fake.state, choice, fake.world())
-    assert unchanged.refused == f"{checked}; resume it"
+    assert unchanged.refused == "Nothing changed: Resume."
     fake.setup = (("bios", "A"), ("python", "3.14.7"), ("zenpower", "0.4.0"))
     recorded_only = transition(fake.state, choice, fake.world())
-    assert recorded_only.refused == f"{checked}; resume it"
+    assert recorded_only.refused == "Nothing changed: Resume."
     running = running_fake()
     assert "only a session paused as setup_changed" in transition(running.state, choice, running.world()).refused
 
@@ -1035,10 +1632,8 @@ def test_a_choice_after_only_the_power_state_moved_names_that_move_and_asks_for_
     fake.fire()
     assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
     result = transition(fake.state, choice, fake.world())
-    assert result.refused == (
-        f"only the power state changed since session 1 started: platform profile was {recorded}, "
-        "is now power-saver; restore it and resume"
-    )
+    assert recorded != "power-saver"
+    assert result.refused == "Only the power changed: put it back and Resume."
     assert result.state == fake.state
 
 
@@ -1077,8 +1672,10 @@ def test_resume_continue_and_restart_never_take_a_hint(choice, kinds):
     fake = paused_on_a_new_setup()
     world = replace(fake.world(), completed=(completed(7, ((0, -12), (1, -6)), fake.setup, fake.power),))
     result = transition(fake.state, choice, world)
+    said = [effect for effect in result.effects if type(effect).__name__ == "Announce"]
     assert {r.core: r.start for r in result.state.cores} == {0: 0, 1: 0}
-    assert [effect.kind for effect in result.effects if type(effect).__name__ == "Announce"] == kinds
+    assert [effect.kind for effect in said] == kinds
+    assert [effect.text for effect in said if "session 7" in effect.text] == []
 
 
 HELD = World(
@@ -1091,23 +1688,34 @@ HELD = World(
 
 def resuming_with_a_held_core():
     started = transition(SessionState(), Start(CFG, 1, 0, True), HELD).state
-    paused = replace(started, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.RESUMING, "reading"))
+    paused = replace(
+        started, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
     return paused
 
 
-def evidence(same_boot: bool, reads: dict, written: dict | None = None, marked: bool = False) -> CrashEvidenceRead:
+def evidence(
+    same_boot: bool, reads: dict, written: dict | None = None, marked: bool = False, written_now: tuple[int, ...] = ()
+) -> CrashEvidenceRead:
+    stood = written or ({0: 0, 1: 0} if marked else {})
     return CrashEvidenceRead(
+        Resume(1),
         dirty_end=not same_boot,
         same_boot=same_boot,
         was_running=False,
         co_now=tuple(sorted(reads.items())),
-        last_written=tuple(sorted((written or {}).items())),
+        expected=tuple(sorted(expected_on(resuming_with_a_held_core(), {}, stood, same_boot).items())),
         marked_now=marked,
+        booted=tuple(
+            (core, value)
+            for core, value in sorted(reads.items())
+            if not (same_boot or marked or value is None or core in written_now)
+        ),
     )
 
 
-def first_test_of_a_session_with_a_held_core(**world):
-    started = transition(SessionState(), Start(CFG, 1, 0, True), HELD).state
+def first_test_of_a_session_with_a_held_core(base=((0, 0), (1, 0), (2, -5)), **world):
+    started = transition(SessionState(), Start(CFG, 1, 0, True), replace(HELD, bios_co=base)).state
     reads = {0: 0, 1: 0, 2: -5}
     seen = replace(HELD, co_now=tuple(sorted(reads.items())), resident=((0, 0), (1, 0)))
     return transition(started, ContinuationDue(started.slot.token), replace(seen, **world))
@@ -1121,8 +1729,8 @@ def test_a_test_with_every_co_as_left_starts():
 @pytest.mark.parametrize(
     ("reads", "reason", "cores", "says"),
     [
-        ({0: 0, 1: 0, 2: -9}, PauseReason.OUTSIDE_WRITE, (2,), "core 2 reads -9, the session left it at -5"),
-        ({0: -4, 1: 0, 2: -5}, PauseReason.OUTSIDE_WRITE, (0,), "core 0 reads -4, the session left it at 0"),
+        ({0: 0, 1: 0, 2: -9}, PauseReason.OUTSIDE_WRITE, (2,), "core 2 -5 to -9"),
+        ({0: -4, 1: 0, 2: -5}, PauseReason.OUTSIDE_WRITE, (0,), "core 0 0 to -4"),
         ({0: 0, 1: None, 2: -5}, PauseReason.SMU_READ, (1,), "the CO of core 1 could not be read"),
         (None, PauseReason.SMU_READ, (0, 1, 2), "the CO of core 0, 1, 2 could not be read"),
     ],
@@ -1143,11 +1751,25 @@ def test_an_owned_core_the_rig_forgot_is_not_compared():
     assert isinstance(result.state.slot, InFlight)
 
 
-def test_after_a_sleep_gap_only_the_held_cores_are_compared():
-    owned_moved = first_test_of_a_session_with_a_held_core(co_now=((0, -4), (1, 0), (2, -5)), gap_grew=True)
-    assert isinstance(owned_moved.state.slot, InFlight)
-    held_moved = first_test_of_a_session_with_a_held_core(co_now=((0, 0), (1, 0), (2, -9)), gap_grew=True)
-    assert held_moved.state.pause.reason is PauseReason.OUTSIDE_WRITE
+@pytest.mark.req("VERDICT.sleep")
+def test_after_a_sleep_gap_an_owned_core_may_read_its_boot_value_or_0_and_a_held_core_only_its_base():
+    wrote = ((0, -4), (1, -4))
+    for left in (0, -3):
+        woken = first_test_of_a_session_with_a_held_core(
+            co_now=((0, left), (1, -4), (2, -5)), resident=wrote, gap_grew=True, base=((0, -3), (1, 0), (2, -5))
+        )
+        assert isinstance(woken.state.slot, InFlight)
+        asleep = first_test_of_a_session_with_a_held_core(
+            co_now=((0, left), (1, -4), (2, -5)), resident=wrote, base=((0, -3), (1, 0), (2, -5))
+        )
+        assert (asleep.state.pause.reason, asleep.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, (0,))
+    foreign = first_test_of_a_session_with_a_held_core(
+        co_now=((0, -9), (1, -4), (2, -5)), resident=wrote, gap_grew=True, base=((0, -3), (1, 0), (2, -5))
+    )
+    assert (foreign.state.pause.reason, foreign.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, (0,))
+    for reads in (-9, 0):
+        held_moved = first_test_of_a_session_with_a_held_core(co_now=((0, 0), (1, 0), (2, reads)), gap_grew=True)
+        assert (held_moved.state.pause.reason, held_moved.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, (2,))
 
 
 @pytest.mark.req("L31.b", "ENTRY_READS.1")
@@ -1181,11 +1803,12 @@ def completed_with_a_held_core():
         (replace(HELD, bios_co=((0, 0), (1, 0))), "the CO of core 2 could not be read"),
         (
             replace(HELD, power=(("platform profile", "power-saver"),)),
-            "the power state changed since session 1 started: platform profile was absent, is now power-saver",
+            "Power profile absent to power-saver. Put the power back, then Validate.",
         ),
+        (replace(HELD, held_session=(4, "paused")), "Session 4 is paused: Resume or Abort it first."),
     ],
 )
-@pytest.mark.req("KC.7")
+@pytest.mark.req("KC.7", "L01.2.stored")
 def test_validate_refuses_a_moved_held_core_an_unread_co_or_a_moved_power_state(world, says):
     done = completed_with_a_held_core()
     assert says in refusal(SessionState(), ValidateProfile(1), replace(world, stored=done))
@@ -1197,8 +1820,7 @@ def test_validate_on_a_moved_held_core_pauses_as_setup_changed_naming_it():
     moved = replace(HELD, bios_co=((0, 0), (1, 0), (2, -9)), stored=done)
     result = transition(SessionState(), ValidateProfile(1), moved)
     assert (result.state.pause.reason, result.state.pause.cores) == (PauseReason.SETUP_CHANGED, (2,))
-    assert "core 2 reads -9, the CO read at Start was -5" in result.state.pause.detail
-    assert "BIOS" not in result.state.pause.detail
+    assert result.state.pause.detail == "CO on core 2 -5 to -9. Put it back and Resume, or Continue or Restart."
 
 
 @pytest.mark.req("D86", "T22.F6")
@@ -1207,13 +1829,51 @@ def test_a_held_core_unread_at_start_that_reads_now_is_named_as_unread_at_start(
     done = replace(stored(started.state), status="completed")
     result = transition(SessionState(), ValidateProfile(1), replace(HELD, stored=done))
     assert (result.state.pause.reason, result.state.pause.cores) == (PauseReason.SETUP_CHANGED, (2,))
-    assert "core 2 reads -5, with no CO read at Start" in result.state.pause.detail
+    assert result.state.pause.detail.startswith("CO on core 2 unread to -5. ")
 
 
 def test_validate_starts_when_the_held_cores_and_the_power_state_are_as_recorded():
     done = completed_with_a_held_core()
-    owned_moved = replace(HELD, bios_co=((0, -7), (1, 0), (2, -5)), stored=done)
-    assert transition(SessionState(), ValidateProfile(1), owned_moved).state.lifecycle is Lifecycle.RUNNING
+    as_recorded = replace(HELD, bios_co=((0, 0), (1, 0), (2, -5)), stored=done)
+    assert transition(SessionState(), ValidateProfile(1), as_recorded).state.lifecycle is Lifecycle.RUNNING
+
+
+def completed_at(value: int, boot_set: int, baseline: int = 0):
+    done = completed_with_a_held_core()
+    cores = tuple(replace(r, value=value) for r in done.cores)
+    rests_at = tuple((core, baseline) for core, _ in done.baseline)
+    return replace(done, cores=cores, baseline=rests_at, base_co=((0, boot_set), (1, boot_set), (2, -5)))
+
+
+@pytest.mark.req("KC.7")
+def test_validate_asks_before_it_writes_over_a_co_its_session_did_not_leave_and_starts_once_acknowledged():
+    world = replace(HELD, bios_co=((0, -7), (1, -3), (2, -5)), stored=completed_at(-4, -2, baseline=-1))
+    question = "CO this session did not leave on core 0 (-7), core 1 (-3); Validate replaces it with its own values."
+    assert refusal(SessionState(), ValidateProfile(1), world) == ASK_ON
+    assert transition(SessionState(), ValidateProfile(1), world).asks == (question,)
+    told = transition(SessionState(), ValidateProfile(1, acknowledged=True), world)
+    assert (told.refused, told.state.lifecycle) == (None, Lifecycle.RUNNING)
+    assert f"acknowledged: {question}" in [f"{e.kind}: {e.text}" for e in told.effects if isinstance(e, Announce)]
+
+
+@pytest.mark.req("KC.7")
+def test_validate_asks_before_a_pause_for_a_changed_setup_sends_a_co_its_session_did_not_leave_back():
+    world = replace(HELD, bios_co=((0, -7), (1, 0), (2, -9)), stored=completed_at(-4, -2, baseline=-1))
+    question = "CO this session did not leave on core 0 (-7); Validate replaces it with its own values."
+    asked = transition(SessionState(), ValidateProfile(1), world)
+    assert (asked.refused, asked.asks, asked.effects, asked.state) == (ASK_ON, (question,), (), SessionState())
+    told = transition(SessionState(), ValidateProfile(1, acknowledged=True), world)
+    assert (told.refused, told.state.pause.reason) == (None, PauseReason.SETUP_CHANGED)
+    assert f"acknowledged: {question}" in [f"{e.kind}: {e.text}" for e in told.effects if isinstance(e, Announce)]
+
+
+@pytest.mark.req("KC.7")
+@pytest.mark.parametrize("reads", [-4, 0, -2, -1], ids=["its own value", "0", "the value the boot set", "its baseline"])
+def test_validate_asks_nothing_over_a_value_its_session_left_on_a_core(reads):
+    world = replace(HELD, bios_co=((0, reads), (1, 0), (2, -5)), stored=completed_at(-4, -2, baseline=-1))
+    result = transition(SessionState(), ValidateProfile(1), world)
+    assert (result.refused, result.asks, result.state.lifecycle) == (None, (), Lifecycle.RUNNING)
+    assert not [e for e in result.effects if isinstance(e, Announce) and e.kind == "acknowledged"]
 
 
 @pytest.mark.req("D48", "D7", "G10.read", "KC.4", "L18.d.8.read", "TERMS.pause_reasons", "VERDICT.40")
@@ -1224,18 +1884,19 @@ def test_a_core_whose_co_cannot_be_read_pauses_as_smu_read_naming_it():
     missing = transition(resuming_with_a_held_core(), evidence(True, {0: 0, 1: 0}), HELD)
     assert missing.state.pause.reason is PauseReason.SMU_READ
     assert missing.state.pause.cores == (2,)
+    for core, reads in enumerate(({0: None, 1: 0, 2: -5}, {0: 0, 1: None, 2: -5}, {0: 0, 1: 0, 2: None})):
+        rebooted = transition(resuming_with_a_held_core(), evidence(False, reads), HELD)
+        assert (rebooted.state.pause.reason, rebooted.state.pause.cores) == (PauseReason.SMU_READ, (core,))
 
 
 @pytest.mark.req("L18.d.8.reboot", "T22.F6", "TM.I_M5", "VERDICT.36")
 def test_after_a_reboot_only_a_held_core_s_bios_change_pauses_as_setup_changed():
     owned_moved = transition(resuming_with_a_held_core(), evidence(False, {0: -7, 1: 0, 2: -5}), HELD)
     assert owned_moved.state.lifecycle is Lifecycle.RUNNING
+    assert NAMED_ONCE in owned_moved.effects
     held_moved = transition(resuming_with_a_held_core(), evidence(False, {0: 0, 1: 0, 2: -9}), HELD)
     assert held_moved.state.pause.reason is PauseReason.SETUP_CHANGED
-    assert held_moved.state.pause.detail == (
-        "the CO of a core the session does not own differs from its read at Start: "
-        "core 2 reads -9, the CO read at Start was -5"
-    )
+    assert held_moved.state.pause.detail == "CO on core 2 -5 to -9. Put it back and Resume, or Continue or Restart."
     assert held_moved.state.pause.cores == (2,)
 
 
@@ -1245,19 +1906,39 @@ def test_a_held_core_s_bios_change_can_be_continued_and_the_child_takes_the_co_r
     now = replace(HELD, bios_co=((0, 0), (1, 0), (2, -9)))
     child = transition(paused, ContinueOnSetup(2), now).state
     assert (child.session_id, child.lifecycle, child.base_co) == (2, Lifecycle.RUNNING, now.bios_co)
-    assert transition(paused, ContinueOnSetup(2), HELD).refused.endswith("read as at its start; resume it")
+    assert transition(paused, ContinueOnSetup(2), HELD).refused == "Nothing changed: Resume."
 
 
 @pytest.mark.req("G10.outside", "KC.2", "L18.d.8.sameboot")
 def test_in_the_same_boot_a_core_off_its_last_write_or_its_base_pauses_as_an_outside_write():
     owned = transition(resuming_with_a_held_core(), evidence(True, {0: -4, 1: 0, 2: -5}, {0: -3, 1: 0}), HELD)
     assert owned.state.pause.reason is PauseReason.OUTSIDE_WRITE
-    assert "core 0 reads -4, the session left it at -3" in owned.state.pause.detail
+    assert owned.state.pause.detail == "core 0 -3 to -4"
     held = transition(resuming_with_a_held_core(), evidence(True, {0: -3, 1: 0, 2: -6}, {0: -3, 1: 0}), HELD)
     assert held.state.pause.reason is PauseReason.OUTSIDE_WRITE
     assert held.state.pause.cores == (2,)
     left = transition(resuming_with_a_held_core(), evidence(True, {0: -3, 1: 0, 2: -5}, {0: -3, 1: 0}), HELD)
     assert left.state.lifecycle is Lifecycle.RUNNING
+    assert (NAMED_ONCE in left.effects, left.state.base_co) == (False, ((0, 0), (1, 0), (2, -5)))
+
+
+@pytest.mark.req("VERDICT.sleep", "KC.2", "L18.d.8.sameboot")
+@pytest.mark.parametrize("marked", [False, True], ids=["as journaled", "as the stock marker names"])
+def test_a_resume_after_a_sleep_goes_on_only_where_the_sleep_can_have_put_the_value(marked):
+    booted = replace(HELD, bios_co=((0, -7), (1, 0), (2, -5)))
+    started = transition(SessionState(), Start(CFG, 1, 0, True), booted).state
+    paused = replace(
+        started, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
+
+    def resumed(reads: dict, slept: bool = True) -> SessionState:
+        found = evidence(True, {0: -3, 1: 0, 2: -5, **reads}, {0: -3, 1: 0}, marked=marked)
+        return transition(paused, found, replace(booted, gap_grew=slept)).state
+
+    assert [resumed({0: value}).lifecycle for value in (-3, -7, 0)] == [Lifecycle.RUNNING] * 3
+    for reads, slept, cores in (({0: -4}, True, (0,)), ({2: 0}, True, (2,)), ({0: -7}, False, (0,))):
+        left = resumed(reads, slept)
+        assert (left.pause.reason, left.pause.cores) == (PauseReason.OUTSIDE_WRITE, cores), reads
 
 
 @pytest.mark.req("KC.3")
@@ -1282,6 +1963,8 @@ def test_a_test_value_at_or_past_its_fail_bound_pauses_as_internal_instead_of_ru
 def test_a_sleep_between_tests_rewrites_every_owned_core():
     fake = running_fake()
     fake.gap_grew = True
+    fake.bios = {0: -3, 1: -3}
+    fake.state = replace(fake.state, base_co=((0, -3), (1, -3)))
     fake.co = {0: -3, 1: -3}
     fake.fire()
     assert fake.co[1] == 0
@@ -1378,6 +2061,13 @@ def test_the_legal_pausing_and_paused_shapes_can_be_built():
     assert replace(GOOD, lifecycle=Lifecycle.PAUSED, slot=None, pause=pause).pause == pause
 
 
+def test_a_session_on_its_way_to_a_pause_is_stored_as_running_and_any_other_under_its_own_name():
+    pause = Pause(PauseReason.USER, "user")
+    pausing = replace(GOOD, lifecycle=Lifecycle.PAUSING, slot=InFlight(2, SPEC), pause=pause)
+    paused = replace(GOOD, lifecycle=Lifecycle.PAUSED, slot=None, pause=pause)
+    assert [stored(s).status for s in (GOOD, pausing, paused)] == ["running", "running", "paused"]
+
+
 def test_a_core_the_session_does_not_own_has_no_record():
     with pytest.raises(KeyError):
         GOOD.core(7)
@@ -1418,6 +2108,23 @@ def test_a_search_pass_with_a_record_from_the_tested_core_fails_that_value(evide
     core = fake.worker.spec.core
     value = dict(fake.worker.spec.vector)[core]
     fake.deliver(Report(Group.PASS, 1.0, evidence=(Evidence(core, True),) if evidence else ()))
+    assert (fake.state.core(core).fb == value) is failed
+
+
+@pytest.mark.req("EC.G5", "SUSPECT.mce")
+@pytest.mark.parametrize(
+    ("group", "failed"),
+    [(Group.SUSPECT, True), (Group.THERMAL, False), (Group.APPARATUS, False)],
+)
+def test_a_record_from_the_tested_core_fails_a_search_suspect_as_it_fails_a_pass_and_no_other_verdict(group, failed):
+    fake = fresh(2, [-12, -6], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not Stage.SEARCH:
+        assert fake.progress()
+    core = fake.worker.spec.core
+    value = dict(fake.worker.spec.vector)[core]
+    suspect = "hung" if group is Group.SUSPECT else ""
+    fake.deliver(Report(group, 1.0, evidence=(Evidence(core, True),), suspect=suspect))
     assert (fake.state.core(core).fb == value) is failed
 
 
@@ -1598,12 +2305,61 @@ def test_without_a_sleep_a_final_value_the_core_already_holds_is_not_written_aga
         fake.deliver() if fake.worker is not None else fake.fire()
     final = {r.core: r.value for r in fake.state.cores}
     fake.resident = {**final, 1: 0}
+    fake.co.update(fake.resident)
     applied = transition(fake.state, ContinuationDue(fake.timer[0]), fake.world())
     assert [(e.core, e.value) for e in applied.effects if type(e).__name__ == "WriteCO"] == [(1, final[1])]
 
 
-@pytest.mark.parametrize("slept", [False, True])
-@pytest.mark.req("L17.d.readback")
+@pytest.mark.parametrize(
+    ("slept", "theirs"),
+    [(False, -9), (True, -9), (False, -4)],
+    ids=["awake", "asleep", "awake, the value the boot set"],
+)
+@pytest.mark.req("L17.d.clean", "ENTRY_READS.3", "VERDICT.sleep")
+def test_a_co_another_tool_writes_in_any_wait_of_a_session_is_found_before_the_tuner_writes(slept, theirs):
+    fake = fresh(2, [-3, -2], 1, bios=-4, max_offset=-5, k_1t=1)
+    start(fake)
+    waits = []
+    while fake.state.lifecycle is Lifecycle.RUNNING:
+        if fake.timer is not None:
+            then = copy.deepcopy(fake)
+            then.co[0] = theirs
+            then.outside.add(0)
+            while then.state.lifecycle is Lifecycle.RUNNING:
+                then.gap_grew = slept
+                then.fire()
+            assert (then.state.pause.reason, then.state.pause.cores, then.co[0]) == (
+                PauseReason.OUTSIDE_WRITE,
+                (0,),
+                theirs,
+            )
+            waits.append(fake.state.flow.stage)
+        fake.progress()
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert {Stage.SEARCH, Stage.LIVE1, Stage.TIGHTEN, Stage.FINALIZE} <= set(waits)
+
+
+@pytest.mark.parametrize("core", [0, 1])
+@pytest.mark.req("ENTRY_READS.3", "VERDICT.sleep", "G7.slept")
+def test_a_co_another_tool_writes_after_a_test_the_machine_slept_through_is_found_before_the_next_test_writes(core):
+    fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
+    start(fake)
+    while fake.worker is None:
+        fake.fire()
+    fake.deliver(Report(Group.SLEPT, 1.0))
+    then = copy.deepcopy(fake)
+    then.gap_grew = True
+    then.fire()
+    assert (then.state.lifecycle, then.worker is None) == (Lifecycle.RUNNING, False)
+    fake.co[core] = -9
+    fake.outside.add(core)
+    fake.gap_grew = True
+    fake.fire()
+    assert (fake.state.pause.reason, fake.state.pause.cores, fake.co[core]) == (PauseReason.OUTSIDE_WRITE, (core,), -9)
+
+
+@pytest.mark.parametrize("slept", [False, True, "taken back"])
+@pytest.mark.req("L17.d.readback", "VERDICT.49", "VERDICT.sleep")
 def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_instead_of_completing_it(slept):
     fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
     start(fake)
@@ -1612,6 +2368,7 @@ def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_inst
     final = {r.core: r.value for r in fake.state.cores}
     fake.co[0] = -9
     fake.outside.add(0)
+    taken_back, slept = slept == "taken back", slept is True
     fake.gap_grew = slept
     fake.fire()
     assert (fake.state.lifecycle, fake.state.pause.reason, fake.state.pause.cores) == (
@@ -1619,12 +2376,41 @@ def test_a_co_another_tool_writes_after_the_final_values_pauses_the_session_inst
         PauseReason.OUTSIDE_WRITE,
         (0,),
     )
-    assert "core 0 reads -9" in fake.state.pause.detail
+    assert fake.state.pause.detail.endswith(" to -9")
+    assert fake.co[0] == -9
     fake.post(Resume(fake.state.session_id))
+    assert (fake.state.lifecycle, fake.state.pause.reason, fake.co[0]) == (
+        Lifecycle.PAUSED,
+        PauseReason.OUTSIDE_WRITE,
+        -9,
+    )
+    if not taken_back:
+        fake.co[0] = final[0]
+        fake.outside.discard(0)
+    fake.post(Resume(fake.state.session_id, take_back=taken_back))
+    assert ("taken_back: " in "".join(fake.log)) is taken_back
     while fake.state.lifecycle is Lifecycle.RUNNING:
         fake.fire()
     assert fake.state.lifecycle is Lifecycle.COMPLETED
     assert {core: fake.co[core] for core in final} == final
+
+
+@pytest.mark.req("L17.d.readback", "VERDICT.sleep")
+def test_final_values_a_sleep_reset_pause_the_session_and_a_plain_resume_writes_them_again_and_completes():
+    fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
+    start(fake)
+    while not (fake.state.flow.stage is Stage.FINALIZE and fake.state.flow.applied):
+        fake.deliver() if fake.worker is not None else fake.fire()
+    final = {r.core: r.value for r in fake.state.cores}
+    fake.co, fake.gap_grew = dict(fake.bios), True
+    fake.fire()
+    assert (fake.state.lifecycle, fake.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.OUTSIDE_WRITE)
+    fake.post(Resume(fake.state.session_id))
+    while fake.state.lifecycle is Lifecycle.RUNNING:
+        fake.fire()
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert ({core: fake.co[core] for core in final}, "taken_back: " in "".join(fake.log)) == (final, False)
+    assert fake.log[-1] == f"completed: final values 0: {final[0]}, 1: {final[1]}"
 
 
 @pytest.mark.req("L01.G11")
@@ -1649,30 +2435,100 @@ def test_start_names_a_one_core_selection_as_not_interleaved(selected, named):
     ]
 
 
-@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage")
-def test_a_quarantined_session_reengages_each_core_from_its_newest_proven_value_inside_its_bound():
+def quarantined(cores: tuple[CoreRecord, ...], proven: tuple[tuple[int, tuple[int, ...]], ...]) -> World:
     fake = running_fake()
-    cores = (
-        replace(fake.state.cores[0], value=-9, fb=-12, phase=Phase.PROVE),
-        replace(fake.state.cores[1], value=-3, fb=-5, phase=Phase.PROVE),
-    )
-    cores = tuple(replace(rec, count=1, in_test=True) for rec in cores)
-    row = replace(stored(replace(fake.state, cores=cores, resume_streak=3)), status="quarantined", flow=None)
-    world = replace(LAYOUT, stored=row, proven=((0, (-14, -10, -8)), (1, (0, -6))))
-    assert refusal(SessionState(), Resume(1, reengage=True), replace(world, preflight_refusal="no kmsg")) == "no kmsg"
-    result = transition(SessionState(), Resume(1, reengage=True), world)
+    held = tuple(replace(rec, core=core, in_test=True) for core, rec in zip((0, 1), cores, strict=True))
+    row = replace(stored(replace(fake.state, cores=held, resume_streak=3)), status="quarantined", flow=None)
+    return replace(LAYOUT, stored=row, proven=proven)
+
+
+def re_engaged(world: World):
+    asked = Resume(1, reengage=True)
+    assert transition(SessionState(), asked, world).effects == (ReadCrashEvidence(asked),)
+    reads = tuple((core, 0) for core, _ in world.cpus_of)
+    return transition(SessionState(), CrashEvidenceRead(asked, False, True, False, co_now=reads), world)
+
+
+STOCK_CORE = CoreRecord(1, Phase.COARSE, value=-5, fb=-10)
+
+
+@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage", "L18.d.8.reengage.proof")
+@pytest.mark.parametrize(
+    ("record", "survived", "after"),
+    [
+        pytest.param(
+            CoreRecord(0, Phase.PROVEN, value=-9, fb=-12, count=2), (-8, -9), (Phase.PROVEN, -9, None), id="proven"
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.PROVEN, value=-9, fb=-12, count=2),
+            (-8, -6),
+            (Phase.PROVE, -5, None),
+            id="proven at a value that never survived",
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.PROVEN, value=-12, fb=-12, count=2),
+            (-12, -10),
+            (Phase.PROVE, -7, None),
+            id="proven at its fail bound",
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.PROVE, value=-9, fb=-12, count=1),
+            (-14, -9, -10),
+            (Phase.PROVE, -6, None),
+            id="still proving",
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.COARSE, value=-10, best=-5, walk_tests=1), (-5,), (Phase.PROVE, -2, None), id="walking"
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.FINE, value=-3, fb=-4, best=-2, walk_tests=2),
+            (-2,),
+            (Phase.PROVE, -1, 0),
+            id="landing at stock",
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.PROVE, value=-9, fb=-12, count=1),
+            (-14, 0),
+            (Phase.NOT_STARTED, 0, None),
+            id="nothing survived above its bound",
+        ),
+        pytest.param(
+            CoreRecord(0, Phase.PROVEN, value=0, fb=-3, count=2), (0,), (Phase.PROVEN, 0, None), id="proven at stock"
+        ),
+    ],
+)
+def test_a_reengage_keeps_only_a_proven_core_at_a_survived_value_and_proves_every_other_one_again(
+    record, survived, after
+):
+    world = quarantined((record, STOCK_CORE), ((0, survived), (1, ())))
+    result = re_engaged(world)
     first, second = result.state.cores
-    assert (first.phase, first.value, first.count, first.in_test) == (Phase.PROVEN, -10, 0, False)
-    assert (second.phase, second.value, second.start, second.count, second.in_test) == (
-        Phase.NOT_STARTED,
-        0,
-        0,
-        0,
-        False,
+    assert (first.phase, first.value, first.reclaim_floor) == after
+    assert (first.count, first.in_test, first.skipped, first.fb) == (0, False, None, record.fb)
+    assert (second.phase, second.value, second.start, second.count) == (Phase.NOT_STARTED, 0, 0, 0)
+    assert (result.state.flow.stage, result.state.flow.klass) == (Stage.SEARCH, Klass.T1)
+
+
+@pytest.mark.req("L18.d.8.reengage.proof")
+def test_a_crash_one_step_below_stock_lands_at_stock_since_its_new_fail_bound_bars_the_step_below():
+    landed = search.on_crash(CoreRecord(0, Phase.PROVE, value=-1, count=1), CFG).record
+    assert (landed.phase, landed.value, landed.fb, landed.reclaim_floor) == (Phase.PROVEN, 0, -1, None)
+    deeper = search.on_crash(CoreRecord(0, Phase.PROVE, value=-2, count=1), CFG).record
+    assert (deeper.value, deeper.fb, deeper.reclaim_floor) == (-1, -2, 0)
+
+
+@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage", "L18.d.8.reengage.proof")
+def test_a_reengage_names_the_value_each_core_goes_on_from():
+    proven = CoreRecord(0, Phase.PROVEN, value=-9, fb=-12, count=2)
+    world = quarantined((proven, replace(proven, phase=Phase.PROVE)), ((0, (-9,)), (1, (-8, -9))))
+    assert refusal(SessionState(), Resume(1, reengage=True), replace(world, preflight_refusal="no kmsg")) == "no kmsg"
+    result = re_engaged(world)
+    store, notice = first_and_first_said(result)
+    assert (result.state.resume_streak, type(store)) == (0, Commit)
+    assert (notice.kind, notice.text) == (
+        "reengaged",
+        "session 1 re-engaged on proven ground: core 0 at -9 (proven), core 1 proves -5 (backed off from -8)",
     )
-    assert result.state.resume_streak == 0
-    assert result.effects[0].text == "session 1 re-engaged on proven ground: core 0 at -10 (proven), core 1 from stock"
-    assert isinstance(result.effects[-1], ReadCrashEvidence)
 
 
 @pytest.mark.req("K12.reclaim.reengage")
@@ -1682,14 +2538,14 @@ def test_a_reengage_drops_a_reclaim_in_progress_with_the_rest_of_the_search_posi
     cores = tuple(replace(rec, **reclaiming) for rec in fake.state.cores)
     row = replace(stored(replace(fake.state, cores=cores, resume_streak=3)), status="quarantined", flow=None)
     world = replace(LAYOUT, stored=row, proven=((0, (-8, -9)), (1, ())))
-    first, second = transition(SessionState(), Resume(1, reengage=True), world).state.cores
-    assert (first.phase, first.value) == (Phase.PROVEN, -8)
+    first, second = re_engaged(world).state.cores
+    assert (first.phase, first.value, first.skipped, first.reclaim_floor) == (Phase.PROVE, -5, None, None)
     failed = search.on_fail(first, CFG, Klass.T1, 60.0).record
-    assert (failed.phase, failed.value, failed.fb) == (Phase.PROVE, -7, -8)
+    assert (failed.phase, failed.value, failed.fb) == (Phase.PROVE, -4, -5)
     hung = search.on_crash(search.resolve_start(second, CFG), CFG).record
     assert (hung.phase, hung.value, hung.fb) == (Phase.PROVE, -2, -5)
     plain = replace(row, cores=tuple(replace(rec, skipped=None, reclaim_floor=None) for rec in row.cores))
-    none_in_progress = transition(SessionState(), Resume(1, reengage=True), replace(world, stored=plain))
+    none_in_progress = re_engaged(replace(world, stored=plain))
     assert none_in_progress.state.cores == (first, second)
 
 
@@ -1709,6 +2565,29 @@ def test_a_session_quarantined_by_three_crashes_runs_again_only_when_reengaged()
         assert fake.progress()
     assert fake.state.lifecycle is Lifecycle.RUNNING
     assert fake.state.resume_streak == 0
+
+
+@pytest.mark.req("L18.d.8.reengage.proof", "L05.explorer")
+def test_a_walk_value_that_only_survived_is_proven_alone_before_a_reengaged_session_completes():
+    fake = fresh(2, [-12, -6], 1, max_offset=-20, k_1t=3, k_2t=1, wait_between_cores_s=0.0)
+    start(fake)
+    while not any(value for values in fake.proven.values() for value in values):
+        assert fake.progress()
+    walked = {core: value for core, values in fake.proven.items() for value in values if value}
+    for _ in range(3):
+        while fake.worker is None:
+            assert fake.progress()
+        fake.crash()
+        fake.post(Resume(1))
+    assert fake.state.lifecycle is Lifecycle.QUARANTINED
+    passed = [
+        n for (klass, _, core, value), n in fake.passes.items() if klass is Klass.T1 and walked.get(core) == value
+    ]
+    assert passed == [1]
+    fake.new_process()
+    fake.post(Resume(1, reengage=True))
+    run_to_rest(fake, 50_000)
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
 
 
 KERNEL_K1 = (("bios", "A"), ("kernel", "K1"), ("microcode", "M1"))
@@ -1816,6 +2695,80 @@ def paused_by_the_owner_on_k1():
     return fake
 
 
+@pytest.mark.req("VERDICT.49")
+@pytest.mark.parametrize("way", ["held in this program", "stored", "quarantined"])
+def test_every_way_into_a_resume_only_asks_for_what_the_last_boot_left(way):
+    fake = quarantined_by_three_crashes_of_one_value() if way == "quarantined" else paused_by_the_owner_on_k1()
+    held = fake.state if way == "held in this program" else SessionState()
+    resume = Resume(1, reengage=way == "quarantined", take_back=True)
+    asked = transition(held, resume, fake.world())
+    assert (asked.state, asked.effects) == (held, (ReadCrashEvidence(resume),))
+
+
+def quarantined_by_three_crashes_of_one_value():
+    fake = fresh(2, [-40, -6], 1, max_offset=-40, k_1t=2, wait_between_cores_s=0.0, starts=((0, -30),))
+    start(fake)
+    while fake.state.lifecycle is not Lifecycle.QUARANTINED:
+        while fake.worker is None:
+            assert fake.progress()
+        fake.crash()
+        fake.post(Resume(1))
+    return fake
+
+
+@pytest.mark.req("L18.c.resume")
+@pytest.mark.parametrize("flag", [False, True], ids=["plain", "told to re-engage"])
+@pytest.mark.parametrize("abort", [False, True], ids=["a resume", "the resume of an abort"])
+@pytest.mark.parametrize("way", ["held in this program", "stored", "quarantined"])
+def test_every_resume_stores_first_and_the_one_of_an_abort_writes_back_first_where_it_pauses(way, abort, flag):
+    fake = quarantined_by_three_crashes_of_one_value() if way == "quarantined" else paused_by_the_owner_on_k1()
+    held = fake.state if way == "held in this program" else SessionState()
+    resume = Resume(1, reengage=flag, abort=abort)
+    asked = transition(held, resume, fake.world())
+    if way == "quarantined" and not flag:
+        assert (asked.refused is not None, asked.effects) == (True, ())
+        return
+    unread = CrashEvidenceRead(resume, False, True, False, co_now=tuple((core, None) for core in fake.co))
+    paused = transition(held, unread, fake.world())
+    kinds = [type(effect) for effect in paused.effects]
+    assert paused.state.pause.reason is PauseReason.SMU_READ
+    assert (kinds.index(Commit) == 0, kinds.index(Commit) < kinds.index(RevertAll)) == (not abort, not abort)
+
+
+@pytest.mark.req("VERDICT.49")
+@pytest.mark.parametrize(
+    ("setup", "where"),
+    [
+        (KERNEL_K2, {"asked": Resume(1, child_id=2, take_back=True), "same_boot": True}),
+        (KERNEL_K1, {"asked": Resume(1, take_back=True), "same_boot": False, "marked_now": True}),
+    ],
+    ids=["into a child session under a new kernel", "in a boot whose writes the stored session never saw"],
+)
+def test_an_order_to_take_back_outside_the_boot_and_session_that_wrote_the_values_pauses_as_without_it(setup, where):
+    fake = paused_by_the_owner_on_k1()
+    owned = dict(fake.state.baseline)
+    reads = {**dict(fake.state.base_co), **{core: value - 3 for core, value in owned.items()}}
+    read = CrashEvidenceRead(
+        dirty_end=False,
+        was_running=False,
+        co_now=tuple(sorted(reads.items())),
+        expected=tuple(sorted(owned.items())),
+        **where,
+    )
+    fake.setup = setup
+    paused = transition(SessionState(), read, fake.world())
+    assert (paused.state.session_id, paused.state.lifecycle) == (1, Lifecycle.PAUSED)
+    assert (paused.state.pause.reason, paused.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, tuple(sorted(owned)))
+    assert not [effect for effect in paused.effects if isinstance(effect, (WriteCO, Supersede))]
+    fake.setup = KERNEL_K1
+    told = replace(read, asked=Resume(1, take_back=True), same_boot=True, marked_now=False)
+    taken = transition(SessionState(), told, fake.world())
+    assert taken.state.lifecycle is Lifecycle.RUNNING
+    assert [effect for effect in taken.effects if isinstance(effect, WriteCO)] == [
+        WriteCO(core, value) for core, value in fake.state.baseline
+    ]
+
+
 @pytest.mark.req("KERNEL.continue")
 def test_a_resume_that_finds_only_the_kernel_changed_continues_under_it_and_supersedes_the_parent():
     fake = paused_by_the_owner_on_k1()
@@ -1827,10 +2780,7 @@ def test_a_resume_that_finds_only_the_kernel_changed_continues_under_it_and_supe
     assert (child.cores, child.flow.allcore.floors) == (parent.cores, parent.flow.allcore.floors)
     assert (set(fake.superseded), fake.db.session_id) == ({1}, 2)
     [said] = [line for line in fake.log if line.startswith("continued: ")]
-    assert said.startswith(
-        "continued: the kernel changed (K1 to K2): session 2 continues session 1 under it by itself; "
-    )
-    assert "it re-enters the all-core stages from steady with the margin" in said
+    assert said == "continued: Kernel K1 to K2: continues as session 2 and retests every core."
     run_to_rest(fake, 10_000)
     assert fake.state.lifecycle is Lifecycle.COMPLETED
 
@@ -1858,6 +2808,10 @@ def test_any_other_change_with_or_without_the_kernel_still_pauses_as_setup_chang
     assert (set(fake.superseded), fake.db.session_id) == (set(), 1)
 
 
+def first_and_first_said(result):
+    return result.effects[0], next(effect for effect in result.effects if isinstance(effect, Announce))
+
+
 @pytest.mark.req("KERNEL.boot")
 def test_after_a_crash_the_dead_boot_is_attributed_before_the_session_continues_on_the_new_kernel():
     fake = on_kernel_k1()
@@ -1866,25 +2820,125 @@ def test_after_a_crash_the_dead_boot_is_attributed_before_the_session_continues_
     tested = fake.worker.spec.core
     fake.crash()
     fake.setup = KERNEL_K2
-    resuming = transition(SessionState(), Resume(1, child_id=2), fake.world()).state
+    idle = SessionState()
     read = CrashEvidenceRead(
+        Resume(1, child_id=2),
         dirty_end=True,
         same_boot=False,
         was_running=True,
         end_unread="journalctl -b exited 1",
         co_now=((0, 0), (1, 0)),
-        child_id=2,
     )
-    result = transition(resuming, read, fake.world())
-    supersede, unread = result.effects[:2]
+    result = transition(idle, read, fake.world())
+    supersede, unread = first_and_first_said(result)
     assert isinstance(supersede, Supersede)
     assert (supersede.parent.session_id, supersede.child.session_id, supersede.origin) == (1, 2, "continue")
     convicted = [next(r for r in st.cores if r.core == tested) for st in (supersede.parent, supersede.child)]
     assert [r.crash_count for r in convicted] == [1, 1]
     assert unread.kind == "boot_end_unread"
     assert result.state.session_id == 2
-    paused = transition(resuming, replace(read, child_id=None), fake.world())
-    assert (paused.state.pause.reason, paused.effects[0]) == (PauseReason.SETUP_CHANGED, unread)
+    paused = transition(idle, replace(read, asked=Resume(1)), fake.world())
+    first, said = first_and_first_said(paused)
+    assert (paused.state.pause.reason, type(first), said) == (PauseReason.SETUP_CHANGED, Commit, unread)
+    aborting = transition(idle, replace(read, asked=Resume(1, abort=True)), fake.world())
+    kinds = [type(effect) for effect in aborting.effects]
+    assert (aborting.state, first_and_first_said(aborting)[1]) == (paused.state, unread)
+    assert kinds.index(RevertAll) < kinds.index(Commit)
+
+
+STOCK_FAILED = (PauseReason.STOCK_UNSTABLE, "core 0 failed at its stock value", (0,))
+
+
+def in_a_search_test_at_stock() -> Fake:
+    fake = tiny(1, [-3])
+    for move in ("fire", "deliver", "crash_writing", "resume", "fire"):
+        act(fake, move)
+    assert (fake.worker.spec.stage, fake.worker.spec.core, fake.worker.spec.value) == (Stage.SEARCH, 0, 0)
+    return fake
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_the_world_tells_a_resume_in_a_new_boot_which_cores_any_session_wrote_in_it():
+    fake = in_a_search_test_at_stock()
+    act(fake, "crash")
+    asks = ReadCrashEvidence(Resume(1))
+    untouched = fake.apply(fake.state, asks)
+    fake = in_a_search_test_at_stock()
+    act(fake, "crash")
+    fake.journaled(2, 0, -3, True)
+    written = fake.apply(fake.state, asks)
+    whole = tuple(sorted(fake.co.items()))
+    assert (untouched.same_boot, untouched.booted, written.booted) == (False, whole, whole[1:])
+
+
+@pytest.mark.req("L18.d.4.unstored", "L05.G2")
+@pytest.mark.parametrize("ended", ["the machine died", "the process was killed"])
+def test_a_failure_at_stock_its_test_row_holds_pauses_the_resume_as_stock_unstable(ended):
+    fake = in_a_search_test_at_stock()
+    fake.result_unstored(false_failure(fake.worker.spec))
+    fake.crash() if ended == "the machine died" else fake.new_process()
+    fake.post(Resume(1))
+    pause = fake.state.pause
+    assert pause is not None and (pause.reason, pause.detail, pause.cores) == STOCK_FAILED
+
+
+@pytest.mark.req("VERDICT.47", "L05.G2")
+def test_a_failure_at_stock_the_database_lost_pauses_the_resume_as_stock_unstable():
+    fake = in_a_search_test_at_stock()
+    fake.faults.fail_commits = 1
+    fake.deliver(false_failure(fake.worker.spec))
+    assert fake.state.pause.reason is PauseReason.DATABASE
+    fake.post(Resume(1))
+    pause = fake.state.pause
+    assert pause is not None and (pause.reason, pause.detail, pause.cores) == STOCK_FAILED
+
+
+@pytest.mark.req("L05.G2")
+def test_the_harness_holds_a_stock_failure_owed_until_its_pause_is_stored():
+    fake = in_a_search_test_at_stock()
+    fake.faults.fail_commits = 1
+    fake.deliver(false_failure(fake.worker.spec))
+    assert fake.stock_fail_owed == {0}
+    fake.post(Resume(1))
+    assert fake.stock_fail_owed == set()
+
+
+@pytest.mark.req("L05.G2")
+def test_the_harness_catches_a_machine_that_stores_on_and_tests_a_core_again_whose_stock_failure_it_lost(monkeypatch):
+    fake = in_a_search_test_at_stock()
+    fake.faults.fail_commits = 1
+    fake.deliver(false_failure(fake.worker.spec))
+    monkeypatch.setattr("corecycler.tuner.machine.session._failed", lambda state, spec, report, world: (state, None))
+    with pytest.raises(Broken, match="core 0 retested at stock after a stock FAIL with no STOCK_UNSTABLE pause"):
+        fake.post(Resume(1))
+        for _ in range(20):
+            fake.progress()
+
+
+@pytest.mark.req("L05.G2", "L18.c.resume")
+def test_the_harness_catches_an_abort_whose_stored_resume_never_told_of_the_stock_failure(monkeypatch):
+    fake = in_a_search_test_at_stock()
+    act(fake, "dbfail")
+    act(fake, "false_fail")
+    assert (fake.state.pause.reason, fake.stock_fail_owed) == (PauseReason.DATABASE, {0})
+    monkeypatch.setattr("corecycler.tuner.machine.session._failed", lambda state, spec, report, world: (state, None))
+    with pytest.raises(Broken, match="retested at stock after a stock FAIL"):
+        act(fake, "abort")
+        act(fake, "resume")
+        for _ in range(20):
+            fake.progress()
+
+
+@pytest.mark.req("L05.G2", "L18.c.resume")
+def test_the_harness_lets_an_abort_whose_resume_could_not_store_forget_the_stock_failure_the_database_lost():
+    fake = in_a_search_test_at_stock()
+    for move in ("dbfail", "false_fail", "dbfail", "abort"):
+        act(fake, move)
+    assert (fake.db.status, fake.stock_fail_owed) == ("aborted", set())
+    act(fake, "resume")
+    while fake.worker is None:
+        assert fake.progress()
+    assert (fake.worker.spec.core, fake.worker.spec.value) == (0, 0)
 
 
 ABORTED_WHERE = {
@@ -1916,6 +2970,65 @@ def test_a_validation_continued_onto_a_new_setup_stays_completed_on_abort_only_o
     progress_until(fake, ABORTED_WHERE[where])
     fake.post(Abort())
     assert (fake.db.session_id, fake.db.status) == (2, status)
+
+
+def kernel_moved_while_away(fake) -> None:
+    fake.reboot()
+    fake.setup = KERNEL_K2
+    fake.post(ValidateProfile(1))
+    assert fake.state.pause.reason is PauseReason.SETUP_CHANGED
+
+
+def microcode_unread_while_away(fake) -> None:
+    fake.reboot()
+    fake.setup = (("bios", "A"), ("kernel", "K1"), ("microcode", "unreadable: gone"))
+    fake.post(ValidateProfile(1))
+    assert fake.state.lifecycle is Lifecycle.PAUSED
+
+
+def power_moved_while_running(fake) -> None:
+    fake.post(ValidateProfile(1))
+    progress_until(fake, lambda f: f.worker is not None)
+    fake.power = (("platform profile", "power-saver"),)
+
+
+@pytest.mark.req("L30.e.moved")
+@pytest.mark.parametrize(
+    ("away", "moved"),
+    [
+        pytest.param(kernel_moved_while_away, "since kernel K1 to K2", id="the kernel moved before the validation"),
+        pytest.param(
+            microcode_unread_while_away, "since the microcode could not be read", id="a fact became unreadable"
+        ),
+        pytest.param(power_moved_while_running, "power-saver", id="the power moved while it ran"),
+        pytest.param(None, None, id="nothing moved"),
+    ],
+)
+def test_an_abort_of_an_unmoved_validation_sends_its_values_back_only_onto_the_setup_it_was_proven_on(away, moved):
+    fake = on_kernel_k1()
+    run_to_rest(fake, 10_000)
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    finals = {r.core: r.value for r in fake.state.cores}
+    if away is None:
+        fake.post(ValidateProfile(1))
+    else:
+        away(fake)
+    if moved is not None:
+        fake.co[0] -= 1
+    journaled = fake.journal_seq
+    fake.post(Abort())
+    assert (fake.state.lifecycle, fake.db.status) == (Lifecycle.COMPLETED, "completed")
+    assert {r.core: r.value for r in fake.db.cores} == finals
+    assert fake.journal_seq == journaled + len(finals)
+    said = fake.log[-1]
+    if moved is None:
+        assert fake.co == finals
+        assert said == "completed: validation aborted; the session stays completed and its values are sent back"
+    else:
+        assert fake.co == fake.bios
+        stays = "completed: validation aborted; the session stays completed and its values stay off the cores, "
+        assert said.startswith(stays)
+        assert moved in said
 
 
 @pytest.mark.req("KERNEL.final")
@@ -2059,6 +3172,22 @@ def test_a_crash_bisection_begun_in_the_final_pass_is_kept_across_a_continue_and
     assert [fake.state.core(core).value > at_the_crash[core] for core in group] == [True] * len(group)
 
 
+def paused_lines(fake) -> list[str]:
+    effects = transition(fake.state, Close(), fake.world()).effects
+    return [effect.text for effect in effects if isinstance(effect, Announce) and effect.kind == "paused"]
+
+
+@pytest.mark.req("EVENTS.paused")
+def test_a_stop_says_it_paused_the_session_and_leaves_the_reason_of_one_that_was_paused_already():
+    fake = tiny(2, [-3, -3])
+    progress_until(fake, lambda f: f.worker is not None)
+    assert (fake.state.lifecycle, paused_lines(fake)) == (Lifecycle.RUNNING, ["user: stopped"])
+    fake.post(PauseRequest())
+    assert (fake.state.lifecycle, paused_lines(fake)) == (Lifecycle.PAUSING, ["user: stopped"])
+    fake.deliver()
+    assert (fake.state.lifecycle, paused_lines(fake)) == (Lifecycle.PAUSED, [])
+
+
 @pytest.mark.req("KERNEL.final")
 @pytest.mark.parametrize("left", ["by a crash in a pair", "closed"])
 def test_a_child_continued_in_a_crash_bisection_of_the_final_pass_tests_every_core_alone(left):
@@ -2089,3 +3218,408 @@ def test_a_child_continued_in_a_crash_bisection_of_the_final_pass_tests_every_co
         core for session, stage, core, value in ran if (session, stage) == (3, Stage.LIVE1) and value == final[core]
     }
     assert alone == set(final)
+
+
+@pytest.mark.req("L24.power", "T22.F13")
+def test_a_setup_and_a_power_change_found_together_pause_once_and_a_choice_waits_for_the_power():
+    fake = running_fake()
+    fake.post(PauseRequest())
+    while fake.state.lifecycle is not Lifecycle.PAUSED:
+        assert fake.progress()
+    fake.setup = (("bios", "B"),)
+    fake.power = (("platform profile", "power-saver"),)
+    fake.post(Resume(1))
+    assert fake.state.pause.detail == ("BIOS A to B, power profile balanced to power-saver. Put the power back first.")
+    for choice in (ContinueOnSetup(2), RestartOnSetup(2, acknowledged=True)):
+        assert transition(fake.state, choice, fake.world()).refused == "Put the power back first."
+    fake.power = BALANCED
+    assert transition(fake.state, ContinueOnSetup(2), fake.world()).refused is None
+
+
+@pytest.mark.req("G12.live")
+@pytest.mark.parametrize(
+    ("name", "value", "named"),
+    [("curve_shaper", "Min 0/0/0, Low -3/-2/-1", "Curve Shaper"), ("pbo", "ppt 230.0", "PBO")],
+)
+def test_a_setup_fact_moved_while_the_session_runs_pauses_before_the_next_test_starts(name, value, named):
+    fake = running_fake()
+    first = fake.worker
+    fake.setup = tuple(sorted({**dict(fake.setup), name: value}.items()))
+    while fake.state.lifecycle is Lifecycle.RUNNING and fake.worker in (None, first):
+        assert fake.progress()
+    assert (fake.state.pause.reason, fake.state.pause.detail) == (
+        PauseReason.SETUP_CHANGED,
+        f"{named}. Put it back and Resume, or Continue or Restart.",
+    )
+
+
+SHAPED_NOW = ("curve_shaper", "Min 0/0/0, Low -30/-27/-12")
+SHAPER_UNREAD = ("curve_shaper", "unreadable: the SMU refused the read or its band check failed")
+
+
+@pytest.mark.req("G12.live")
+def test_a_setup_another_tool_changes_before_the_final_values_complete_pauses_instead_of_completing():
+    fake = fresh(2, [-3, -2], 1, max_offset=-5, k_1t=1)
+    start(fake)
+    while not (fake.state.flow.stage is Stage.FINALIZE and fake.state.flow.applied):
+        fake.deliver() if fake.worker is not None else fake.fire()
+    recorded = fake.setup
+    fake.setup = tuple(sorted((*recorded, SHAPED_NOW)))
+    fake.fire()
+    assert (fake.state.lifecycle, fake.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.SETUP_CHANGED)
+    assert fake.state.pause.detail == "Curve Shaper. Put it back and Resume, or Continue or Restart."
+    fake.setup = recorded
+    fake.post(Resume(fake.state.session_id))
+    while fake.state.lifecycle is Lifecycle.RUNNING:
+        assert fake.progress()
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+
+
+@pytest.mark.req("G12.live")
+def test_a_setup_changed_while_a_test_runs_pauses_when_it_reports_and_keeps_no_verdict_from_it():
+    fake = running_fake()
+    fake.fire()
+    running = fake.state
+    assert isinstance(running.slot, InFlight)
+    fake.setup = tuple(sorted((*fake.setup, SHAPED_NOW)))
+    fake.deliver(Report(Group.SILICON, 1.0))
+    assert (fake.state.pause.reason, fake.state.pause.detail) == (
+        PauseReason.SETUP_CHANGED,
+        "Curve Shaper. Put it back and Resume, or Continue or Restart.",
+    )
+    assert fake.state.cores == tuple(replace(r, in_test=False) for r in running.cores)
+    assert fake.state.flow == replace(running.flow, applied=False, owed=running.slot.spec.core)
+
+
+@pytest.mark.req("G12.live")
+def test_a_setup_fact_that_cannot_be_read_pauses_as_a_read_failure_and_is_never_taken_as_the_new_setup():
+    fake = running_fake()
+    fake.setup = tuple(sorted((*fake.setup, SHAPER_UNREAD)))
+    fake.fire()
+    assert (fake.state.pause.reason, fake.state.pause.detail) == (
+        PauseReason.SMU_READ,
+        "the Curve Shaper could not be read",
+    )
+    moved = paused_on_a_new_setup()
+    moved.setup = tuple(sorted((*moved.setup, SHAPER_UNREAD)))
+    for choice in (ContinueOnSetup(2), RestartOnSetup(2, acknowledged=True)):
+        refused = transition(moved.state, choice, moved.world()).refused
+        assert refused == "the Curve Shaper could not be read: Resume once it reads"
+
+
+@pytest.mark.req("G12.live", "L24.power")
+def test_a_held_core_written_beside_a_setup_change_is_named_in_the_same_pause():
+    reads = {0: 0, 1: 0, 2: -9}
+    result = first_test_of_a_session_with_a_held_core(setup=(("bios", "B"),), co_now=tuple(sorted(reads.items())))
+    assert (result.state.pause.reason, result.state.pause.cores) == (PauseReason.SETUP_CHANGED, (2,))
+    assert result.state.pause.detail == (
+        "BIOS absent to B, CO on core 2 -5 to -9. Put it back and Resume, or Continue or Restart."
+    )
+
+
+NAMED_ONCE = Announce(
+    "bios_co",
+    "The first CO read on tuned core 0 in this boot is not the recorded one; the tuner wrote its values again.",
+)
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_tuned_core_s_moved_bios_co_is_named_at_the_first_resume_and_not_at_the_next():
+    reads = {0: -7, 1: 0, 2: -5}
+    first = transition(resuming_with_a_held_core(), evidence(False, reads), HELD)
+    again = replace(
+        first.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
+    second = transition(again, evidence(False, reads), HELD)
+    assert (NAMED_ONCE in first.effects, NAMED_ONCE in second.effects) == (True, False)
+    assert second.state.lifecycle is Lifecycle.RUNNING
+
+
+NAMED_AT_A_PAUSE = Announce("bios_co", "The first CO read on tuned core 0 in this boot is not the recorded one.")
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_tuned_core_s_moved_bios_co_is_recorded_and_named_by_a_first_resume_that_pauses_and_not_at_the_next():
+    reads = {0: -7, 1: 0, 2: -5}
+    first = transition(resuming_with_a_held_core(), evidence(False, reads), replace(HELD, setup=(("bios", "B"),)))
+    assert (first.state.pause.reason, first.state.base_co) == (PauseReason.SETUP_CHANGED, ((0, -7), (1, 0), (2, -5)))
+    assert (NAMED_AT_A_PAUSE in first.effects, NAMED_ONCE in first.effects) == (True, False)
+    again = replace(first.state, pause=Pause(PauseReason.USER, "paused by the user"))
+    second = transition(again, evidence(True, {0: 0, 1: 0, 2: -5}, {0: 0, 1: 0}), HELD)
+    assert second.state.lifecycle is Lifecycle.RUNNING
+    assert not any(isinstance(effect, Announce) and effect.kind == "bios_co" for effect in second.effects)
+
+
+def named_as_booted_anew(result) -> list[str]:
+    return [effect.text for effect in result.effects if isinstance(effect, Announce) and effect.kind == "bios_co"]
+
+
+@pytest.mark.req("L24.tuned_bios")
+@pytest.mark.parametrize(
+    ("new_boot", "marked", "reads", "reason", "recorded", "named"),
+    [
+        (True, False, {0: -7, 1: 0, 2: None}, PauseReason.SMU_READ, ((0, -7), (1, 0), (2, -5)), ["core 0"]),
+        (True, False, {0: None, 1: -3, 2: -5}, PauseReason.SMU_READ, ((0, 0), (1, -3), (2, -5)), ["core 1"]),
+        (True, False, {0: -7, 1: -3, 2: -9}, PauseReason.SETUP_CHANGED, ((0, -7), (1, -3), (2, -5)), ["cores 0, 1"]),
+        (True, False, {0: 0, 1: 0, 2: None}, PauseReason.SMU_READ, ((0, 0), (1, 0), (2, -5)), []),
+        (False, False, {0: -7, 1: 0, 2: -5}, PauseReason.OUTSIDE_WRITE, ((0, 0), (1, 0), (2, -5)), []),
+        (True, True, {0: -3, 1: 0, 2: -5}, PauseReason.OUTSIDE_WRITE, ((0, 0), (1, 0), (2, -5)), []),
+    ],
+    ids=[
+        "a held core unread",
+        "a tuned core unread",
+        "a held core moved too",
+        "no tuned core moved",
+        "the same boot",
+        "a boot whose stock marker says the tuner wrote the cores",
+    ],
+)
+def test_a_first_resume_that_pauses_records_only_the_co_a_tuned_core_booted_with(
+    new_boot, marked, reads, reason, recorded, named
+):
+    result = transition(resuming_with_a_held_core(), evidence(not new_boot, reads, marked=marked), HELD)
+    assert (result.state.pause.reason, result.state.base_co) == (reason, recorded)
+    said = [f"The first CO read on tuned {cores} in this boot is not the recorded one." for cores in named]
+    assert named_as_booted_anew(result) == said
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_tuned_core_the_stock_marker_s_boot_left_at_0_is_not_read_as_booted_with_another_co():
+    bios = ((0, -7), (1, -7), (2, -5))
+    started = transition(SessionState(), Start(CFG, 1, 0, True), replace(HELD, bios_co=bios)).state
+    resuming = replace(
+        started, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
+    result = transition(resuming, evidence(False, {0: 0, 1: 0, 2: -5}, marked=True), replace(HELD, bios_co=bios))
+    assert (result.state.lifecycle, result.state.base_co) == (Lifecycle.RUNNING, bios)
+    assert named_as_booted_anew(result) == []
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_tuned_core_the_journal_shows_the_tuner_wrote_in_this_boot_is_not_read_as_booted_with_another_co():
+    reads = {0: -7, 1: -4, 2: -5}
+    result = transition(resuming_with_a_held_core(), evidence(False, reads, written_now=(0,)), HELD)
+    assert result.state.base_co == ((0, 0), (1, -4), (2, -5))
+    assert [line.split(" in this boot")[0] for line in named_as_booted_anew(result)] == [
+        "The first CO read on tuned core 1"
+    ]
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_resume_that_quarantines_in_a_new_boot_records_no_bios_co_and_names_none():
+    fake = fresh(2, [-40, -6], 1, max_offset=-40, k_1t=2, wait_between_cores_s=0.0, starts=((0, -30),))
+    start(fake)
+    recorded = dict(fake.state.base_co)[0]
+    crashes = 0
+    while fake.state.lifecycle is not Lifecycle.QUARANTINED:
+        while fake.worker is None:
+            assert fake.progress()
+        crashes += 1
+        if crashes == 3:
+            fake.bios = {**fake.bios, 0: -7}
+        fake.crash()
+        fake.post(Resume(1))
+    assert (crashes, dict(fake.state.base_co)[0], recorded) == (3, recorded, 0)
+    assert [line for line in fake.log if line.startswith("bios_co: ")] == []
+
+
+@pytest.mark.req("L24.tuned_bios")
+@pytest.mark.parametrize("choice", [ContinueOnSetup(2), RestartOnSetup(2, acknowledged=True)])
+def test_a_child_keeps_the_bios_co_its_parent_read_of_the_cores_it_tuned_not_what_the_tuner_left_there(choice):
+    bios = ((0, -7), (1, -7), (2, -5))
+    started = transition(SessionState(), Start(CFG, 1, 0, True), replace(HELD, bios_co=bios)).state
+    paused = replace(started, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.SETUP_CHANGED, "BIOS"))
+    now = replace(HELD, bios_co=((0, 0), (1, 0), (2, -5)), setup=(("bios", "B"),))
+    child = transition(paused, choice, now)
+    assert child.refused is None
+    assert child.state.base_co == bios
+
+
+@pytest.mark.req("G12.live")
+def test_a_fact_kept_only_for_the_record_that_changes_while_the_session_runs_pauses_nothing():
+    fake = running_fake()
+    kept = (
+        ("pm_table", "0x00620205"),
+        ("python", "3.14.7"),
+        ("qt", "6.10.1"),
+        ("stress_tools", "stressapptest 3c4d"),
+        ("zenpower", "0.4.0"),
+    )
+    fake.setup = tuple(sorted((*fake.setup, *kept)))
+    fake.fire()
+    assert (fake.state.pause, isinstance(fake.state.slot, InFlight)) == (None, True)
+    fake.deliver(Report(Group.PASS, 1.0))
+    assert fake.state.pause is None
+
+
+@pytest.mark.req("L18.d.4.3clean")
+def test_a_fail_verdict_the_database_lost_is_not_tested_again_after_a_clean_reboot():
+    fake = tiny(3, [-4, 0, -2], 2)
+    fake.fire()
+    failing = fake.worker.spec
+    assert (failing.core, failing.value) == (0, -5)
+    fake.faults.fail_commits = 1
+    fake.deliver()
+    assert (fake.state.pause.reason, fake.state.core(0).fb) == (PauseReason.DATABASE, -5)
+    fake.reboot()
+    fake.post(Resume(1))
+    assert (fake.state.lifecycle, fake.state.incidents) == (Lifecycle.RUNNING, ())
+    fake.fire()
+    assert fake.worker.spec.value > failing.value
+
+
+KILLED = pytest.mark.parametrize("how", ["a restart of the tuner", "a crash"])
+
+
+def killed_in_a_test(how: str):
+    fake = running_fake()
+    while fake.worker is None:
+        fake.fire()
+    fake.crash() if how == "a crash" else fake.new_process()
+    return fake
+
+
+@pytest.mark.req("L18.c.resume")
+@KILLED
+def test_a_resume_whose_store_fails_leaves_the_fake_world_as_it_was_and_the_next_one_resumes(how):
+    fake = killed_in_a_test(how)
+    before = fake.asked_from()
+    fake.faults.fail_commits = 1
+    assert fake.post(Resume(1)) == "session 1 is not resumed, nothing was changed: injected database failure"
+    assert (fake.asked_from(), fake.faults.fail_commits) == (before, 0)
+    assert (fake.post(Resume(1)), fake.state.lifecycle) == (None, Lifecycle.RUNNING)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_re_engage_whose_store_fails_is_refused_in_the_fake_world_as_any_resume():
+    fake = quarantined_by_three_crashes_of_one_value()
+    fake.new_process()
+    before = fake.asked_from()
+    fake.faults.fail_commits = 1
+    refused = fake.post(Resume(1, reengage=True))
+    assert refused == "session 1 is not resumed, nothing was changed: injected database failure"
+    assert fake.asked_from() == before
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_resume_that_would_quarantine_and_cannot_be_stored_is_refused_and_quarantines_once_it_can():
+    fake = fresh(2, [-40, -6], 1, max_offset=-40, k_1t=2, wait_between_cores_s=0.0, starts=((0, -30),))
+    start(fake)
+    for crash in range(3):
+        while fake.worker is None:
+            assert fake.progress()
+        fake.crash()
+        if crash < 2:
+            fake.post(Resume(1))
+    before = fake.asked_from()
+    fake.faults.fail_commits = 1
+    assert fake.post(Resume(1)) == "session 1 is not resumed, nothing was changed: injected database failure"
+    assert fake.asked_from() == before
+    assert (fake.post(Resume(1)), fake.state.lifecycle) == (None, Lifecycle.QUARANTINED)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_the_resume_of_an_abort_whose_store_fails_is_not_refused_in_the_fake_world():
+    fake = killed_in_a_test("a restart of the tuner")
+    fake.faults.fail_commits = 1
+    assert fake.post(Resume(1, abort=True)) is None
+    assert fake.state.pause.reason is PauseReason.DATABASE
+
+
+@pytest.mark.req("L18.c.resume")
+@KILLED
+def test_a_resume_told_to_re_engage_a_session_that_is_not_quarantined_is_refused_in_the_fake_world_as_any(how):
+    fake = killed_in_a_test(how)
+    before = fake.asked_from()
+    fake.faults.fail_commits = 1
+    refused = fake.post(Resume(1, reengage=True))
+    assert refused == "session 1 is not resumed, nothing was changed: injected database failure"
+    assert fake.asked_from() == before
+
+
+@pytest.mark.req("L18.c.resume")
+def test_an_abort_whose_resume_pauses_with_the_store_down_ends_aborted_with_every_core_at_stock():
+    fake = tiny(1, [-3])
+    while fake.worker is None or not any(fake.co.values()):
+        assert fake.progress()
+    for move in ("killed", "scalar", "dbfail", "abort"):
+        act(fake, move)
+    assert (fake.state.lifecycle, fake.co) == (Lifecycle.ABORTED, {0: 0})
+
+
+RECORDS_A_READ_TAKES = {
+    "a machine check with the crash": ("crash_mce",),
+    "a shared machine check with the crash": ("crash_shared",),
+    "a machine check logged at rest": ("pause", "deliver", "mce_logged"),
+    "a core another program held at the crash": ("outside", "deliver", "crash"),
+    "a machine check on another program's value": ("outside", "deliver", "mce_theirs"),
+}
+
+
+@pytest.mark.req("L18.c.resume")
+@pytest.mark.parametrize("record", RECORDS_A_READ_TAKES)
+def test_a_refused_resume_puts_back_every_record_its_read_took_from_the_fake_world(record):
+    fake = tiny(2, [-3, -2], 2)
+    while fake.worker is None:
+        assert fake.progress()
+    for move in RECORDS_A_READ_TAKES[record]:
+        act(fake, move)
+    resume = user_resume(fake)
+    fake.new_process()
+    asked = fake.asked_from()
+    fake.faults.fail_commits = 1
+    assert fake.post(resume) == "session 1 is not resumed, nothing was changed: injected database failure"
+    assert (fake.faults.fail_commits, fake.asked_from()) == (0, asked)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_the_harness_catches_a_machine_that_moves_the_session_before_the_last_boot_was_read(monkeypatch):
+    fake = killed_in_a_test("a restart of the tuner")
+
+    def early(state, event, world):
+        result = transition(state, event, world)
+        return replace(result, state=reconstruct(fake.db)) if isinstance(event, Resume) else result
+
+    monkeypatch.setattr(_tuner_world, "transition", early)
+    with pytest.raises(Broken, match="a resume moved the session before the last boot was read"):
+        fake.post(Resume(1))
+
+
+BEFORE_ITS_STORE = {
+    "an event row": lambda state: (Announce("resumed", "written before the store"),),
+    "the Curve Shaper": lambda state: (WriteShaper(state.shaper),),
+    "a CO write": lambda state: tuple(WriteCO(core, value) for core, value in state.baseline),
+}
+
+
+@pytest.mark.req("L18.c.resume")
+@KILLED
+@pytest.mark.parametrize("what", BEFORE_ITS_STORE)
+def test_the_harness_catches_a_machine_whose_resume_writes_before_its_store(monkeypatch, how, what):
+    fake = killed_in_a_test(how)
+
+    def early(state, event, world):
+        result = transition(state, event, world)
+        if not isinstance(event, CrashEvidenceRead):
+            return result
+        return replace(result, effects=(*BEFORE_ITS_STORE[what](result.state), *result.effects))
+
+    monkeypatch.setattr(_tuner_world, "transition", early)
+    with pytest.raises(Broken, match="a resume ran [A-Za-z]+ before its store"):
+        fake.post(Resume(1))
+
+
+@pytest.mark.req("L18.c.resume")
+def test_the_harness_catches_a_read_that_moves_what_a_refused_resume_leaves(monkeypatch):
+    fake = killed_in_a_test("a crash")
+    apply = Fake.apply
+
+    def moving(self, state, effect):
+        if isinstance(effect, ReadCrashEvidence):
+            self.marked_no_failure = not self.marked_no_failure
+        return apply(self, state, effect)
+
+    monkeypatch.setattr(Fake, "apply", moving)
+    fake.faults.fail_commits = 1
+    with pytest.raises(Broken, match="a resume whose read or store failed had already moved marked_no_failure"):
+        fake.post(Resume(1))

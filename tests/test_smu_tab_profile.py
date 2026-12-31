@@ -11,6 +11,7 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
 from corecycler.engine.topology import CPUTopology, PhysicalCore
+from corecycler.gui import style
 
 
 def _qapp():
@@ -47,22 +48,47 @@ def _file_dialog(monkeypatch, *, save=None, load=None):
     return fd
 
 
+def a_mailbox_that_answers(monkeypatch, driver_class) -> None:
+    from corecycler.smu.driver import SMUResponse
+
+    read = SMUResponse(success=True, args=(0,) * 6, raw=b"")
+    monkeypatch.setattr(driver_class, "check_writable", lambda self: (True, "OK"))
+    monkeypatch.setattr(driver_class, "_send_command", lambda self, cmd, args=(0,) * 6: read)
+    monkeypatch.setattr(driver_class, "_send_rsmu_command", lambda self, cmd, args=(0,) * 6: read)
+
+
+def _driver_line(tab) -> tuple[str, str]:
+    return tab._status_label.text(), tab._status_label.property(style.SHEET)
+
+
 class TestSetTopologyStates:
     def test_connected_with_co_enables_writes(self, tab, monkeypatch):
         import corecycler.gui.smu_tab as st
 
         monkeypatch.setattr(st.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+        a_mailbox_that_answers(monkeypatch, st.RyzenSMU)
         tab.set_topology(_topo())
-        assert tab._status_label.text() == "ryzen_smu driver connected"
+        assert _driver_line(tab) == ("ryzen_smu driver connected", "color: $COLOR_PASS;")
         assert tab._gen_label.text() == "CPU generation Zen 5 Granite Ridge"
         assert tab._set_changed_btn.isEnabled()
         assert tab._range_label.text().startswith("Allowed values -")
+
+    @pytest.mark.req("SMU.read_first")
+    def test_connected_without_a_mailbox_it_may_use_says_per_core_values_are_unavailable(self, tab, monkeypatch):
+        import corecycler.gui.smu_tab as st
+
+        monkeypatch.setattr(st.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+        tab.set_topology(_topo())
+        unavailable = "ryzen_smu driver connected, per-core values unavailable"
+        assert _driver_line(tab) == (unavailable, "color: $COLOR_ORANGE;")
+        assert not tab._set_changed_btn.isEnabled()
 
     def test_connected_without_co_support(self, tab, monkeypatch):
         import corecycler.gui.smu_tab as st
 
         monkeypatch.setattr(st.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
         tab.set_topology(_topo(model_name="AMD Ryzen 9 3950X", family=23, model=0x71))
+        assert _driver_line(tab) == ("ryzen_smu driver connected", "color: $COLOR_ORANGE;")
         assert tab._range_label.text() == "This CPU generation has no Curve Optimizer"
         assert tab._gen_label.text() == "CPU generation Zen 2 Matisse"
         assert tab._set_changed_btn.isEnabled() is False
@@ -72,22 +98,24 @@ class TestSetTopologyStates:
 
         monkeypatch.setattr(st.RyzenSMU, "is_available", staticmethod(lambda *a, **k: False))
         tab.set_topology(_topo())
-        assert tab._status_label.text() == "ryzen_smu driver not loaded"
+        assert _driver_line(tab) == ("ryzen_smu driver not loaded", "color: $COLOR_FAIL;")
         assert tab._gen_label.text() == "CPU generation Zen 5 Granite Ridge"
 
     def test_unsupported_generation(self, tab):
         tab.set_topology(_topo(model_name="Intel Core i9", family=6, model=0xA7))
-        assert tab._status_label.text() == "This CPU generation is not supported (Unknown)"
+        assert _driver_line(tab) == ("This CPU generation is not supported (Unknown)", "color: $COLOR_ORANGE;")
 
 
 class TestSaveCoProfile:
     def test_cancelled_dialog_writes_nothing(self, tab, monkeypatch):
         from corecycler.config import settings as settings_mod
 
-        _file_dialog(monkeypatch, save="")
+        dialog = _file_dialog(monkeypatch, save="")
+        tab._spinboxes[0].setValue(-21)
         called = []
         monkeypatch.setattr(settings_mod, "save_co_profile", lambda *a, **k: called.append(a))
         tab._save_co_profile()
+        dialog.getSaveFileName.assert_called_once()
         assert called == []
 
     def test_saves_current_spinbox_values(self, tab, monkeypatch, tmp_path):
@@ -110,13 +138,15 @@ class TestSaveCoProfile:
         from corecycler.config import settings as settings_mod
 
         _file_dialog(monkeypatch, save=str(tmp_path / "co.json"))
+        tab._spinboxes[0].setValue(-21)
 
         def boom(*a, **k):
             raise OSError("disk full")
 
         monkeypatch.setattr(settings_mod, "save_co_profile", boom)
         tab._save_co_profile()
-        st.QMessageBox.warning.assert_called()
+        [said] = st.QMessageBox.warning.call_args_list
+        assert said.args[1:] == ("Not saved", "The values could not be saved: disk full")
 
 
 class TestLoadCoProfile:

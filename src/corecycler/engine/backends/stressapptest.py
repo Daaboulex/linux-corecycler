@@ -9,6 +9,7 @@ import re
 from typing import TYPE_CHECKING
 
 from corecycler.engine.backends import register_backend
+from corecycler.engine.memory_budget import memory_budget
 
 from .base import LaneSignal, Outcome, StressBackend, StressConfig, StressMode, scan
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 _PAGE_MB = 1
 _EMPTY_PAGES_NUMERATOR = 2
 _EMPTY_PAGES_DENOMINATOR = 5
+_SLOWEST_CHECK_MB_PER_S = 1000
 
 ALLOCATION_REFUSALS: tuple[str, ...] = (
     "freepages < neededpages",
@@ -50,10 +52,20 @@ class StressapptestBackend(StressBackend):
         return empty_pages_needed * _EMPTY_PAGES_DENOMINATOR * _PAGE_MB
 
     def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
-        cmd = [self.require_binary(), "-W", "-s", "86400", "-m", str(max(1, config.threads))]
-        if config.memory_mb is not None:
-            cmd += ["-M", str(config.memory_mb)]
-        return cmd
+        threads = max(1, config.threads)
+        megabytes = self._room_for(threads) if config.memory_mb is None else config.memory_mb
+        return [self.require_binary(), "-W", "-s", "86400", "-m", str(threads), "-M", str(megabytes)]
+
+    def _room_for(self, copy_threads: int) -> int:
+        """The size of a run nobody sized. Without one the tool asks for 94 % of all memory, in use or not."""
+        budget = memory_budget(1, self.minimum_memory_mb(copy_threads))
+        if not budget.fits:
+            raise RuntimeError(f"Not enough free memory for {self.name}: {budget.describe()}")
+        return budget.per_instance_mb
+
+    def last_check_s(self, command: list[str]) -> float:
+        """Told to stop, it goes through all its memory once more."""
+        return int(command[command.index("-M") + 1]) / _SLOWEST_CHECK_MB_PER_S
 
     def findings(self, output: str, work_dir: Path) -> tuple[LaneSignal, ...]:
         return scan(output, FINDINGS)

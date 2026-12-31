@@ -8,6 +8,7 @@ from pathlib import Path
 
 CPUINFO = Path("/proc/cpuinfo")
 SYSFS_CPU = Path("/sys/devices/system/cpu")
+ZEN_TO_ZEN_2 = 0x17
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +199,7 @@ def _parse_sysfs(topo: CPUTopology) -> None:
 
 
 def _detect_ccd_layout(topo: CPUTopology) -> None:
-    """Detect CCD assignment for each core using L3 cache topology."""
+    """Each core's CCD by its L3. Up to Zen 2 a die holds two of them, so there several L3 leave the CCDs unread."""
     l3_groups: dict[str, list[int]] = {}
 
     for core_id in sorted(topo.logical_map.keys()):
@@ -219,12 +220,14 @@ def _detect_ccd_layout(topo: CPUTopology) -> None:
                     l3_groups.setdefault(l3_id, []).append(lcpu.physical_core)
                 break
 
+    dies_unread = topo.family == ZEN_TO_ZEN_2 and len(l3_groups) > 1
     ccd_map: dict[int, int] = {}
-    for ccd_idx, (_l3_id, core_ids) in enumerate(sorted(l3_groups.items(), key=_l3_id_sort_key)):
-        for cid in core_ids:
-            ccd_map[cid] = ccd_idx
+    if not dies_unread:
+        for ccd_idx, (_l3_id, core_ids) in enumerate(sorted(l3_groups.items(), key=_l3_id_sort_key)):
+            for cid in core_ids:
+                ccd_map[cid] = ccd_idx
 
-    topo.ccds = len(l3_groups) if l3_groups else 1
+    topo.ccds = 0 if dies_unread else len(l3_groups) or 1
 
     seen_cores: set[int] = set()
     for lcpu in topo.logical_map.values():

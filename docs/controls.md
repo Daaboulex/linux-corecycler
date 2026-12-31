@@ -14,7 +14,8 @@ registries the tab tests check each control against.
 
 - Preset: sets Time per core, Rounds, Changing load, Idle watch and Pause between cores to the preset's values
 - Program: offers only the program's instruction sets and shows FFT size only where the program has one
-- Instruction set: read by Start as the instruction set
+- Instruction set: read by Start as the instruction set; names the binary a program picks by it; shown only for a program that lets it be chosen
+- Tests: read by Start as the program's own tests to run; shown only where the program has its own
 - Threads per core: read by Start as the threads per core
 - FFT size: shows Smallest and Largest FFT only for Your own range
 - Smallest FFT: raises Largest FFT to match when it goes above it
@@ -26,7 +27,7 @@ registries the tab tests check each control against.
 - Temperature limit: read by Start as the temperature limit
 - Changing load: the preset follows the values
 - Stop at the first error: read by Start as stop at the first error
-- Retest only the failed cores: ticks only the cores the last run failed
+- Retest only the cores that did not pass: ticks only the cores that did not pass in the last run
 
 ## Results
 
@@ -38,7 +39,7 @@ registries the tab tests check each control against.
 
 ## Curve-Tuner
 
-- Fill from CPU: reads every core's value and the Shaper into the table and Value to set
+- Fill from CPU: reads every core's value and the Shaper into the table and Value to set, 0 if unreadable
 - Set changed: after a yes, writes each core whose Value to set differs from the CPU, then reads them back
 - Set all to 0: after a yes, sets every core to 0, one write per core when the bulk reset is refused
 - Remember current values: keeps the readable cores' values and names them
@@ -59,14 +60,14 @@ registries the tab tests check each control against.
 - Validate: launches --validate for the session in view
 - Continue: launches --continue for the session in view
 - Restart: launches --restart for the session in view
+- Both mode: after Start in the split it shows, launches --start --both for the completed session in view
 - Advanced settings: shows or hides the advanced settings
-- The table's corner button: selects every row of the core table
 
 ## History
 
 - Delete Selected: after a yes, deletes the selected runs, setups or sessions
 - Compare Selected: compares the selected runs core by core
-- Load these values into Curve-Tuner: sends the session's values to the Curve-Tuner tab's Value to set
+- Load these values into Curve-Tuner: fills in the session's values and their Curve Shaper on the Curve-Tuner tab
 - The table's corner button: Qt's, hidden with the row headers, so nothing reaches it
 
 ## Memory

@@ -23,6 +23,27 @@ from corecycler.monitor.hwmon import SensorRead
 
 
 class TestContainmentProbe:
+    @pytest.fixture(autouse=True)
+    def the_app_may_use_cpus_0_and_1(self):
+        with patch.object(containment.os, "sched_getaffinity", return_value={0, 1}):
+            yield
+
+    @pytest.mark.req("L01.7.probe")
+    def test_the_probe_asks_for_a_cpu_the_app_may_use(self):
+        def systemd_run(cmd, **_how):
+            ran = "8" if "AllowedCPUs=8" in cmd else "8-15"
+            return SimpleNamespace(
+                returncode=0, stdout=f"0::/system.slice/run-u5.scope\nCpus_allowed_list:\t{ran}\n", stderr=""
+            )
+
+        with (
+            patch.object(containment, "_systemd_run_path", return_value="/bin/systemd-run"),
+            patch.object(containment.subprocess, "run", side_effect=systemd_run),
+            patch.object(containment.os, "sched_getaffinity", {0: set(range(8, 16))}.__getitem__),
+            patch.object(containment.os, "geteuid", return_value=0),
+        ):
+            assert containment._probe_mechanism() == containment.Probe(containment.MECHANISM_SYSTEM, "/system.slice")
+
     def test_no_systemd_run_probes_to_nothing(self):
         with patch.object(containment, "_systemd_run_path", return_value=None):
             assert containment._probe_mechanism() == containment.Probe(None, None)
@@ -111,6 +132,7 @@ class TestContainmentProbe:
         assert probe.mechanism is None
         assert probe.lane_cgroup_parent == "/user.slice/user-1000.slice/user@1000.service/app.slice"
         assert ran in probe.problem
+        assert "a test scope limited to CPU 0 ran" in probe.problem
         assert "AllowedCPUs is not enforced" in probe.problem
         assert "does not delegate the cpuset controller" in probe.problem
 
@@ -119,12 +141,12 @@ class TestContainmentProbe:
         lane.mkdir(parents=True)
         (lane / "cgroup.controllers").write_text("cpu io memory pids\n")
         assert "(the lane cgroup offers: cpu io memory pids)" in containment._not_enforced(
-            set(range(4)), "/user.slice/app.slice", True, cgroup_base=tmp_path
+            0, set(range(4)), "/user.slice/app.slice", True, cgroup_base=tmp_path
         )
         assert "offers: unreadable (No such file or directory)" in containment._not_enforced(
-            {0, 1}, "/gone", True, cgroup_base=tmp_path
+            0, {0, 1}, "/gone", True, cgroup_base=tmp_path
         )
-        assert "offers: unknown, the probe reported no cgroup" in containment._not_enforced({0, 1}, None, False)
+        assert "offers: unknown, the probe reported no cgroup" in containment._not_enforced(0, {0, 1}, None, False)
 
 
 class TestContainmentProblem:
@@ -155,6 +177,24 @@ class TestContainmentProblem:
             assert run.call_count == 1
             containment.containment_problem(refresh=True)
             assert run.call_count == 2
+
+    @pytest.mark.req("L01.7.probe")
+    def test_every_start_probes_anew_and_a_launch_goes_by_the_probe_of_its_start(self):
+        tried = [
+            containment.Probe(None, None, "systemd was busy"),
+            containment.Probe(containment.MECHANISM_USER, "/a"),
+            containment.Probe(None, "/a", "AllowedCPUs is not enforced"),
+        ]
+        with (
+            patch.object(containment, "_probe_mechanism", side_effect=tried),
+            patch.object(containment, "memory_accounting_problem", return_value=None),
+        ):
+            assert containment.lane_problem() == "systemd was busy"
+            with pytest.raises(containment.ContainmentUnavailable, match="systemd was busy; refusing to launch"):
+                containment.contain((0,))
+            assert containment.lane_problem() is None
+            assert containment.available_mechanism() == containment.MECHANISM_USER
+            assert containment.lane_problem() == "AllowedCPUs is not enforced"
 
     @pytest.mark.req("L01.7")
     def test_a_lane_problem_names_containment_before_memory_accounting(self):
@@ -491,11 +531,11 @@ class TestSchedulerHookGlue:
         stalls: list[int] = []
         temps: list[float] = []
         phases: list[tuple[int, str]] = []
-        statuses: list[float] = []
+        statuses: list[int] = []
         sched.on_stall_detected.append(stalls.append)
         sched.on_thermal_throttle.append(temps.append)
         sched.on_phase_change.append(lambda cid, ph: phases.append((cid, ph)))
-        sched.on_status_update.append(lambda cid, st: statuses.append(st.elapsed_seconds))
+        sched.on_status_update.append(lambda cid, st: statuses.append(cid))
 
         def hook_driving(sup, lanes, config, duration):
             hooks = sup.kwargs["hooks"]
@@ -507,7 +547,7 @@ class TestSchedulerHookGlue:
 
         scripted.script = [hook_driving]
         sched.run()
-        assert 1.5 in statuses
+        assert statuses == [0] * 4
         assert stalls == [0]
         assert temps == [99.0]
         assert phases[0] == (0, "stress")
@@ -516,12 +556,8 @@ class TestSchedulerHookGlue:
         from test_scheduler import ok
 
         sched, scripted = self._scheduler(tmp_path, monkeypatch, cycle_count=3)
-
-        def stop_after(sup, lanes, config, duration):
-            sup.kwargs["stop_event"].set()
-            return {one.core_id: ok(one.core_id) for one in lanes}
-
-        scripted.script = [stop_after]
+        sched.on_core_finish.append(lambda _core, _result: sched.stop())
+        scripted.script = [lambda sup, lanes, config, duration: {one.core_id: ok(one.core_id) for one in lanes}]
         results = sched.run()
         assert len(results[0]) == 1
         assert results[1] == []
@@ -567,7 +603,7 @@ class TestSchedulerHookGlue:
         sched, scripted = self._scheduler(tmp_path, monkeypatch, idle_between_cores=0.01, stop_on_error=True)
         scripted.script = [lambda sup, lanes, c, d: {0: ok(0)}]
         results = sched.run()
-        assert results[0][0].passed is True
+        assert results[0][0].outcome is Outcome.OWN_CORE_MCE
         assert sched._stop_requested
         assert results[1] == []
 

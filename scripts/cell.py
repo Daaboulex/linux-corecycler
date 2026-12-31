@@ -1,9 +1,10 @@
 """The cell every test step runs in: a bubblewrap sandbox the kernel enforces.
 
-Inside a cell a step has its own PID namespace, the root read-only, a fresh tmpfs for HOME,
-/tmp and /run, an empty /sys, a minimal /dev, no network but loopback, and every file it could
-reach only through its user's or groups' rights hidden. It writes only the folders it is given.
-When the step's command ends, or the cell is killed, the kernel ends every process it started.
+Inside a cell a step has its own PID namespace, the root read-only, a fresh tmpfs for HOME, /tmp,
+/run and the nix daemon's socket folder, an empty /sys, a minimal /dev, no network but loopback,
+and every file it could reach only through its user's or groups' rights hidden. It writes only
+the folders it is given. When the step's command ends, or the cell is killed, the kernel ends
+every process it started.
 A cell names itself in CORECYCLER_CELL; a cell cannot start another inside it, because the kernel
 mounts a fresh /proc only where the one in place hides nothing, and a cell's hides the sysrq
 trigger.
@@ -11,6 +12,15 @@ trigger.
 problem() names the first thing a process can still reach outside a cell; conftest refuses to
 run while it names anything. Under /dev only nodes count: a regular file there is shared memory
 the cell's own processes made.
+
+A probe of the real machine runs in a cell given grants, each the least reach its tests need:
+sys shows /sys read-only, smu the SMU mailbox, which the driver opens read-only, and tools only
+opts in, the packaged tools being on PATH already. Grants apply in that order whatever order
+they were asked in, so /sys never covers the mailbox. Every cell names its grants in
+CORECYCLER_GRANTS, empty when it has none, so a value the caller exported never reaches it; a
+cell given grants runs only the contract tests whose grants it was given. msr, root and session
+name a reach no cell gives: raw MSR access, root and the session's own systemd do not survive
+the user namespace, so a test that names one runs in no cell.
 """
 
 from __future__ import annotations
@@ -21,8 +31,14 @@ import stat
 from pathlib import Path
 
 INITIAL_PID_NAMESPACE = 0xEFFFFFFC  # equivalent-mutant: PROC_PID_INIT_INO, which no process inside a cell can see
-HIDDEN = ("/run", "/tmp")
+SOCKETS = ("/run", "/nix/var/nix/daemon-socket")
+HIDDEN = (*SOCKETS, "/tmp")
 INSIDE = "CORECYCLER_CELL"
+GRANTED = "CORECYCLER_GRANTS"
+SMU = "/sys/kernel/ryzen_smu_drv"
+GRANTS = {"sys": [("--ro-bind", "/sys", "/sys")], "smu": [("--bind-try", SMU, SMU)], "tools": []}
+REACH = {"sys": "/sys", "smu": SMU, "tools": None}
+NEVER = ("msr", "root", "session")
 
 
 def _granted(mode: int, path: Path) -> bool:
@@ -30,9 +46,14 @@ def _granted(mode: int, path: Path) -> bool:
     return any(os.access(path, flag) and not mode & world for flag, world in asked)
 
 
-def privileged(base: Path, skip_processes: bool = False, nodes: bool = False) -> list[Path]:
+def privileged(
+    base: Path, skip_processes: bool = False, nodes: bool = False, pruned: frozenset[Path] = frozenset()
+) -> list[Path]:
     found = []
     for folder, names, files in os.walk(base):
+        if Path(folder) in pruned:
+            names[:] = []
+            continue
         if skip_processes and Path(folder) == base:
             names[:] = [name for name in names if not name.isdigit() and name not in ("self", "thread-self")]
         for name in files:
@@ -64,7 +85,18 @@ def _mount_of(path: str, mounts: list[tuple[str, str, str]]) -> tuple[str, str, 
     return max(held)[2]
 
 
-def problem(root: Path = Path("/"), initial: int = INITIAL_PID_NAMESPACE) -> str | None:
+def _known(names: tuple[str, ...], named_by: str) -> tuple[str, ...]:
+    unknown = [name for name in names if name not in GRANTS]
+    if unknown:
+        raise ValueError(f"{named_by} names what no cell grants: {', '.join(unknown)}")
+    return tuple(sorted(names, key=list(GRANTS).index))
+
+
+def granted(env: dict) -> tuple[str, ...]:
+    return _known(tuple(filter(None, env.get(GRANTED, "").split(","))), GRANTED)
+
+
+def problem(root: Path = Path("/"), initial: int = INITIAL_PID_NAMESPACE, grants: tuple[str, ...] = ()) -> str | None:
     if (root / "proc/self/ns/pid").stat().st_ino == initial:
         return "this process is in the machine's own PID namespace"
     mounts = _mounts(root)
@@ -76,12 +108,15 @@ def problem(root: Path = Path("/"), initial: int = INITIAL_PID_NAMESPACE) -> str
     others = [name for _, name in socket.if_nameindex() if name != "lo"]
     if others:
         return f"a network beyond loopback is reachable: {', '.join(others)}"
-    for folder, _, files in os.walk(root / "run"):
-        sockets = [name for name in files if stat.S_ISSOCK(Path(folder, name).lstat().st_mode)]
-        if sockets:
-            return f"a socket is reachable: {Path(folder, sockets[0])}"
+    for top in SOCKETS:
+        for folder, _, files in os.walk(root / top.lstrip("/")):
+            sockets = [name for name in files if stat.S_ISSOCK(Path(folder, name).lstat().st_mode)]
+            if sockets:
+                return f"a socket is reachable: {Path(folder, sockets[0])}"
     devices = privileged(root / "dev", nodes=True)
-    for reached in (devices, privileged(root / "sys"), privileged(root / "proc", skip_processes=True)):
+    given = frozenset(root / REACH[grant].lstrip("/") for grant in grants if REACH[grant] is not None)
+    sysfs = privileged(root / "sys", pruned=given)
+    for reached in (devices, sysfs, privileged(root / "proc", skip_processes=True)):
         if reached:
             return f"{reached[0]} is reachable through the user's or a group's rights"
     return None
@@ -92,9 +127,11 @@ def _hidden_by_cell(path: str, home: str | None) -> bool:
     return path not in tops and any(_under(path, top) for top in tops)
 
 
-def command(argv: list[str], env: dict, writable: list[Path]) -> list[str]:
+def command(argv: list[str], env: dict, writable: list[Path], grants: tuple[str, ...] = ()) -> list[str]:
     home = env.get("HOME")
+    ordered = _known(grants, "--grant")
     line = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--setenv", INSIDE, "1"]
+    line += ["--setenv", GRANTED, ",".join(ordered)]
     line += ["--ro-bind", "/", "/", "--proc", "/proc", "--ro-bind", "/proc/sys", "/proc/sys", "--dev", "/dev"]
     for folder in ("/sys", *HIDDEN, *filter(None, (home,))):
         if Path(folder).is_dir():
@@ -108,6 +145,8 @@ def command(argv: list[str], env: dict, writable: list[Path]) -> list[str]:
     for entry in dict.fromkeys(shown):
         if _hidden_by_cell(entry, home) and Path(entry).is_dir():
             line += ["--ro-bind", entry, entry]
+    for grant in ordered:
+        line += [part for bind in GRANTS[grant] for part in bind]
     for path in writable:
         line += ["--bind", str(path), str(path)]
     return [*line, "--", *argv]

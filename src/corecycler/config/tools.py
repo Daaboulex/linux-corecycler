@@ -29,7 +29,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from .paths import atomic_write, user_home
+from .paths import atomic_write, read_stored, user_home
 
 log = logging.getLogger(__name__)
 
@@ -170,27 +170,39 @@ def configured_paths() -> dict[str, str]:
     return dict(_CONFIGURED)
 
 
+def _recorded_paths(file: Path) -> dict[str, str]:
+    stored = read_stored(file)
+    recorded = {} if stored is None else json.loads(stored)
+    if not isinstance(recorded, dict):
+        raise TypeError("it is no JSON object")
+    return {key: path for key, path in recorded.items() if isinstance(path, str)}
+
+
+def configured_environment() -> dict[str, str]:
+    """The variables that name the configured paths to another process, one that could not be recorded included. A
+    variable the user set stays theirs and is left out."""
+    named = {env_var(key): path for key, path in _CONFIGURED.items()}
+    return {name: path for name, path in named.items() if not os.environ.get(name, "").strip()}
+
+
 def load_configured_paths() -> dict[str, str]:
     """Read the recorded paths from disk and install them. Never raises."""
+    file = paths_file()
     recorded: dict[str, str] = {}
     try:
-        stored = json.loads(paths_file().read_text())
-    except (OSError, ValueError) as exc:
-        log.debug("no usable tool-paths file: %s", exc)
-        stored = {}
-    if isinstance(stored, dict):
-        recorded = {k: v for k, v in stored.items() if isinstance(v, str)}
-    else:
-        log.warning("tool-paths file is not an object -- ignoring it")
+        recorded = _recorded_paths(file)
+    except (OSError, TypeError, ValueError) as exc:
+        log.warning("Recorded tool paths not used: %s: %s", file, exc)
     set_configured_paths(recorded)
     return configured_paths()
 
 
 def record_path(key: str, path: str) -> None:
-    """Record the binary the user designated for one tool, and install it."""
-    recorded = load_configured_paths()
-    recorded[key] = str(path)
+    """Use the binary the user designated for one tool from now on, and record it. A record that cannot be read or
+    written stays as it is and raises an OSError, a TypeError or a ValueError; the path is used all the same."""
+    set_configured_paths({**configured_paths(), key: str(path)})
     target = paths_file()
+    recorded = {**_recorded_paths(target), key: str(path)}
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(target, json.dumps(recorded, indent=2))
     set_configured_paths(recorded)
@@ -267,6 +279,11 @@ def unmet_requirements(resolutions: list[Resolution]) -> list[str]:
         backends = ", ".join(key for key, tool in TOOLS.items() if tool.kind == BACKEND)
         unmet.append(f"no stress backend available -- install at least one of: {backends}")
     return unmet
+
+
+def refusal(path: str) -> str | None:
+    """Why a file cannot be a tool's, or None when it can."""
+    return None if _is_executable(Path(path)) else f"refused: {path!r} is not an executable file"
 
 
 def command_name(key: str) -> str:

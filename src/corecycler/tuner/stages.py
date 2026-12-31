@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import cycle
 from typing import TYPE_CHECKING
 
 from corecycler.engine.backends.base import Outcome
@@ -9,6 +10,7 @@ from corecycler.tuner.machine.types import Load
 
 if TYPE_CHECKING:
     import random
+    from collections.abc import Iterator
 
 HOT_PER_TEST_S = 60
 BISECT_PER_TEST_S = 20
@@ -16,6 +18,7 @@ WARM_SLICE_S = 60.0
 WARM_PER_TEST_S = 30
 BURST_PER_TEST_S = 15
 BURST_FIRST_RESTART_S = 60.0
+BURST_RESTARTS_S = (40.0, 80.0)
 IDLE_PER_TEST_S = 10
 IDLE_MUST_FINISH_FROM_S = 360.0
 HOT_MEMORY_CAP_MB = 16384
@@ -87,6 +90,27 @@ def _alternate(rng: random.Random, duration: float, first: float, run: tuple, re
     return tuple(intervals)
 
 
+def _burst_lengths(rng: random.Random, seconds: float) -> Iterator[float]:
+    """How long y-cruncher runs before each restart: the last run is as long as any other, since one of a second or two
+    would end before its threads start and leave the whole burst without a verdict."""
+    shortest, longest = BURST_RESTARTS_S
+    drawn = BURST_FIRST_RESTART_S
+    while seconds > longest:
+        length = min(drawn, seconds - shortest)
+        yield length
+        seconds -= length
+        drawn = rng.uniform(shortest, longest)
+    yield seconds
+
+
+def _warm_lengths(seconds: float) -> Iterator[float]:
+    """Slices of one length; a rest too short to say much about a load that is held most of the time joins the last."""
+    while seconds >= 1.5 * WARM_SLICE_S:
+        yield WARM_SLICE_S
+        seconds -= WARM_SLICE_S
+    yield seconds
+
+
 def _draws(n_cpus: int) -> list[int]:
     draws = []
     k = 2
@@ -131,32 +155,25 @@ def plan(
         if rest_c is None:
             raise ValueError("a warm plan has no rest temperature to set its release point from")
         warm = warm_hold(rest_c, limit_c)
-        slices = []
-        for index, test in enumerate(ALL_TESTS):
-            remaining = seconds - index * WARM_SLICE_S
-            if remaining <= 0:
-                break
-            slices.append(
-                Segment(
-                    cpus,
-                    (test,),
-                    WARM_PER_TEST_S,
-                    hot_memory,
-                    min(WARM_SLICE_S, remaining),
-                    hold=warm,
-                    hold_cap_s=HOLD_CAP_S,
-                    hold_on_tctl=True,
-                    hold_timeout=Outcome.HELD_TOO_LONG,
-                    hold_in_wall_time=True,
-                    must_finish_a_test=remaining >= WARM_SLICE_S,
-                )
+        return tuple(
+            Segment(
+                cpus,
+                (test,),
+                WARM_PER_TEST_S,
+                hot_memory,
+                length,
+                hold=warm,
+                hold_cap_s=HOLD_CAP_S,
+                hold_on_tctl=True,
+                hold_timeout=Outcome.HELD_TOO_LONG,
+                hold_in_wall_time=True,
+                must_finish_a_test=length >= WARM_SLICE_S,
             )
-        return tuple(slices)
+            for length, test in zip(_warm_lengths(seconds), cycle(ALL_TESTS), strict=False)
+        )
     if load is Load.BURST:
         segments = []
-        t = 0.0
-        while t < seconds:
-            length = min(seconds - t, BURST_FIRST_RESTART_S if not segments else rng.uniform(40.0, 80.0))
+        for length in _burst_lengths(rng, seconds):
             start = rng.randrange(len(ALL_TESTS))
             draw = rng.choice(_draws(len(cpus)))
             chosen = cpus if draw >= len(cpus) else tuple(sorted(rng.sample(firsts, min(len(firsts), draw))))
@@ -175,7 +192,6 @@ def plan(
                     hold_timeout=Outcome.THERMAL,
                 )
             )
-            t += length
         return tuple(segments)
     if load is Load.IDLE:
         count = min(len(firsts), rng.choice((1, 2, 4)))

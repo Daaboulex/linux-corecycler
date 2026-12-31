@@ -12,6 +12,7 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
 from PySide6.QtWidgets import QLabel
 
 from corecycler.engine.scheduler import CoreTestStatus
+from corecycler.gui import style
 
 
 def _tab():
@@ -39,16 +40,28 @@ class TestResultsTab:
         tab.update_core(2, CoreTestStatus(core_id=2, state="passed", iterations=9))
         assert tab._table.item(tab._row_by_core[2], 4).text() == "9"
 
-    def test_update_unknown_core_is_noop(self):
+    @pytest.mark.req("RUN.found")
+    def test_a_core_the_run_did_not_choose_gets_a_row_once_something_shows_about_it(self):
         tab = _tab()
         tab.init_cores(_statuses(2))
-        tab.update_core(99, CoreTestStatus(core_id=99, state="failed"))
+        for errors in (1, 2):
+            tab.update_core(9, CoreTestStatus(core_id=9, ccd=1, state="failed", errors=errors, last_error="MCE"))
+        assert tab._table.rowCount() == 3
+        assert [tab._table.item(2, column).text() for column in (0, 1, 2, 3, 6)] == ["9", "1", "Failed", "2", "MCE"]
 
-    @pytest.mark.parametrize("state", ["pending", "testing", "passed", "failed", "skipped"])
-    def test_all_states_render_without_crash(self, state):
+    def test_a_note_of_the_run_stands_in_the_log_without_a_core(self):
+        tab = _tab()
+        tab.add_note("machine-check poll raised from 300 s to 5 s for this run")
+        assert tab._log.toPlainText() == "machine-check poll raised from 300 s to 5 s for this run"
+
+    @pytest.mark.parametrize("state", ["pending", "testing", "passed", "failed", "unjudged", "skipped"])
+    def test_a_core_s_state_has_its_colour_and_only_a_count_of_errors_is_red(self, state):
         tab = _tab()
         tab.init_cores(_statuses(1))
-        tab.update_core(0, CoreTestStatus(core_id=0, state=state, errors=1 if state == "failed" else 0))
+        for errors in (0, 1):
+            tab.update_core(0, CoreTestStatus(core_id=0, state=state, errors=errors))
+            tints = [tab._table.item(0, column).data(style.TINT) for column in range(tab._table.columnCount())]
+            assert tints == [None, None, style.STATE_COLORS[state][1], "COLOR_FAIL" if errors else None, *[None] * 3]
 
     def test_error_row_shows_count_and_last_error(self):
         tab = _tab()
@@ -75,9 +88,10 @@ class TestResultsTab:
         tab = _tab()
         fresh = [label.text() for label in tab.findChildren(QLabel)]
         tab.init_cores(_statuses(3))
-        tab.update_summary(total=3, passed=2, failed=1, elapsed=61.0, cycle=1, total_cycles=2)
+        tab.update_summary(total=4, passed=2, failed=1, unjudged=1, elapsed=61.0, cycle=1, total_cycles=2)
         tab.add_error(1, "boom")
-        assert tab._passed_label.text() == "Passed: 2"
+        shown = [label.text() for label in tab.findChildren(QLabel)]
+        assert shown == ["Cores: 4", "Passed: 2", "Failed: 1", "No verdict: 1", "Elapsed: 1m 01s", "Cycle: 1/2"]
         tab.init_cores(_statuses(2))
         assert [label.text() for label in tab.findChildren(QLabel)] == fresh
         assert (tab._table.rowCount(), tab._log.toPlainText()) == (2, "")

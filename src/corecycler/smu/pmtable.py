@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .driver import PBO_LIMIT_MAX, PBO_LIMIT_MIN
+
 if TYPE_CHECKING:
     from collections.abc import Collection
 
@@ -199,6 +201,10 @@ def _find_prefix_offsets(version: int) -> PMTableOffsets | None:
     return None
 
 
+def offsets_of(version: int) -> PMTableOffsets | None:
+    return PM_TABLE_OFFSETS.get(version) or _find_prefix_offsets(version)
+
+
 def _read_float(raw: bytes, byte_offset: int) -> float:
     """Read a single little-endian float from raw bytes at given byte offset.
 
@@ -237,32 +243,26 @@ class PMTableData:
     raw_floats: list[float] = field(default_factory=list)
 
 
-_PPT_MIN_W, _PPT_MAX_W = 30.0, 1000.0
-_AMP_MIN_A, _AMP_MAX_A = 30.0, 2000.0
-
-
 def read_power_limits(sysfs_path: Path | None = None) -> tuple[float | None, float | None, float | None]:
     """Read the live PBO power limits (PPT W, TDC A, EDC A) from the PM table.
 
-    Fails closed: unsupported generation, unreadable table, or an implausible
-    decoded value yields None for that field — a wrong number stored as a
-    limit would poison every context comparison built on it.
+    Fails closed: unsupported generation, unreadable table, or a decoded
+    value no limit the driver can set reads as yields None for that field —
+    a wrong number stored as a limit would poison every context comparison
+    built on it. The firmware stores a limit one float step above the whole
+    number it was set to, so a value is judged by that whole number.
     """
     reader = PMTableReader(sysfs_path) if sysfs_path is not None else PMTableReader()
     data = reader.read()
     if data is None:
         return None, None, None
 
-    def _gate(value: float, lo: float, hi: float) -> float | None:
-        if not math.isfinite(value) or not lo <= value <= hi:
+    def _gate(value: float) -> float | None:
+        if not math.isfinite(value) or not PBO_LIMIT_MIN <= round(value) <= PBO_LIMIT_MAX:
             return None
         return value
 
-    return (
-        _gate(data.ppt_limit_w, _PPT_MIN_W, _PPT_MAX_W),
-        _gate(data.tdc_limit_a, _AMP_MIN_A, _AMP_MAX_A),
-        _gate(data.edc_limit_a, _AMP_MIN_A, _AMP_MAX_A),
-    )
+    return _gate(data.ppt_limit_w), _gate(data.tdc_limit_a), _gate(data.edc_limit_a)
 
 
 def compute_fclk_uclk_ratio(fclk_mhz: float, uclk_mhz: float) -> tuple[int, int] | None:
@@ -326,9 +326,7 @@ class PMTableReader:
         version = self._read_pm_table_version()
         if version is not None:
             data.pm_table_version = version
-            offsets = PM_TABLE_OFFSETS.get(version)
-            if offsets is None:
-                offsets = _find_prefix_offsets(version)
+            offsets = offsets_of(version)  # equivalent-mutant(revert hunk): the old lines are the body of this function
             if offsets is not None:
                 self._parse_versioned(data, raw, offsets)
                 if self._memory_values_plausible(data):
@@ -337,13 +335,15 @@ class PMTableReader:
                 else:
                     log.warning(
                         "PM table v%#010x decoded implausible memory values "
-                        "(fclk=%.1f uclk=%.1f mclk=%.1f vddcr_soc=%.3f) — "
+                        "(fclk=%g uclk=%g mclk=%g vddcr_soc=%g vdd_mem=%g vddq=%g) — "
                         "treating as uncalibrated",
                         version,
                         data.fclk_mhz,
                         data.uclk_mhz,
                         data.mclk_mhz,
                         data.vddcr_soc_v,
+                        data.vdd_mem_v,
+                        data.vddq_v,
                     )
                     self._blank_memory_values(data)
 

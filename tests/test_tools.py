@@ -269,18 +269,61 @@ class TestTheRecordedPathsFile:
         tools.record_path("mprime", str(_executable(exec_tmp_path / "mprime")))
         assert set(json.loads(recorded.read_text())) == {"y-cruncher", "mprime"}
 
-    def test_an_absent_file_is_not_an_error(self, recorded):
-        assert tools.load_configured_paths() == {}
-
-    def test_a_corrupt_file_is_ignored_not_obeyed(self, recorded):
+    @pytest.mark.req("E6.tools")
+    @pytest.mark.parametrize("content", ['{"mprime": "/opt/mprime",}', '["/opt/mprime"]'])
+    def test_recording_leaves_a_file_it_cannot_read_and_still_uses_the_path(self, recorded, exec_tmp_path, content):
         recorded.parent.mkdir(parents=True)
-        recorded.write_text("{not json")
-        assert tools.load_configured_paths() == {}
+        recorded.write_text(content)
+        binary = _executable(exec_tmp_path / "y-cruncher")
+        with pytest.raises((TypeError, ValueError)):
+            tools.record_path("y-cruncher", str(binary))
+        assert recorded.read_text() == content
+        assert tools.resolve("y-cruncher").path == binary
 
-    def test_a_non_object_file_is_ignored(self, recorded):
+    @pytest.mark.req("E6.tools")
+    def test_recording_keeps_what_was_written_to_the_file_since_the_start(self, recorded, exec_tmp_path):
         recorded.parent.mkdir(parents=True)
-        recorded.write_text('["y-cruncher"]')
+        recorded.write_text('{"mprime": "/opt/mprime"}')
+        binary = _executable(exec_tmp_path / "y-cruncher")
+        tools.record_path("y-cruncher", str(binary))
+        both = {"mprime": "/opt/mprime", "y-cruncher": str(binary)}
+        assert (json.loads(recorded.read_text()), tools.configured_paths()) == (both, both)
+
+    def test_an_absent_file_is_not_an_error(self, recorded, caplog):
+        with caplog.at_level("DEBUG"):
+            assert tools.load_configured_paths() == {}
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        ("content", "reason"),
+        [("{not json", "Expecting property name"), ('["y-cruncher"]', "it is no JSON object")],
+    )
+    def test_a_file_that_cannot_be_used_is_not_obeyed_and_is_named_with_its_reason(
+        self, recorded, caplog, content, reason
+    ):
+        recorded.parent.mkdir(parents=True)
+        recorded.write_text(content)
         assert tools.load_configured_paths() == {}
+        (told,) = caplog.records
+        assert told.levelname == "WARNING"
+        assert told.getMessage().startswith(f"Recorded tool paths not used: {recorded}: {reason}")
+
+    def test_a_folder_in_the_place_of_the_file_is_named_like_any_other_reason(self, recorded, caplog):
+        recorded.mkdir(parents=True)
+        assert tools.load_configured_paths() == {}
+        assert "Is a directory" in caplog.text
+
+    @pytest.mark.req("E6.tools")
+    def test_a_link_that_leads_nowhere_is_named_and_stays_while_the_path_is_used(self, recorded, exec_tmp_path, caplog):
+        recorded.parent.mkdir(parents=True)
+        recorded.symlink_to(recorded.parent / "not mounted" / "tool-paths.json")
+        assert tools.load_configured_paths() == {}
+        assert f"Recorded tool paths not used: {recorded}: " in caplog.text
+        binary = _executable(exec_tmp_path / "y-cruncher")
+        with pytest.raises(FileNotFoundError):
+            tools.record_path("y-cruncher", str(binary))
+        assert recorded.is_symlink() and not recorded.exists()
+        assert tools.resolve("y-cruncher").path == binary
 
     def test_non_string_entries_are_dropped(self, recorded):
         recorded.parent.mkdir(parents=True)

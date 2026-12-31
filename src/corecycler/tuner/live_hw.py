@@ -10,9 +10,10 @@ import secrets
 import signal
 import struct
 import sys
+import tempfile
 import time
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
@@ -42,16 +43,18 @@ from corecycler.engine.execution import Frozen, Heartbeat, HoldCap, Lane, Superv
 from corecycler.engine.heavy_test_lock import HeavyTestRefused, take_heavy_test_lock
 from corecycler.engine.memory_budget import MemoryBudgetUnavailable, memory_budget
 from corecycler.history.context import read_bios_version
-from corecycler.history.db import HistoryDB
+from corecycler.history.db import HistoryDB, HistoryError, NotOpenedError
 from corecycler.monitor.cpu_usage import CPUUsageReader
 from corecycler.monitor.frequency import Clocks, PowerState, fastest, read_power_state
 from corecycler.monitor.hwmon import SensorRead, Sensors
+from corecycler.monitor.tick import asleep_seconds
 from corecycler.smu.commands import detect_generation, get_commands, tjmax_c
 from corecycler.smu.driver import SHAPER_BAND_NAMES, RyzenSMU, core_map_blocked, physical_ccds
 from corecycler.smu.pmtable import (
     PMTableData,
     PMTableReader,
     core_reads,
+    offsets_of,
     package_watts,
     rail_volts,
     read_power_limits,
@@ -75,13 +78,13 @@ from corecycler.tuner.machine.types import (
     Report,
 )
 from corecycler.tuner.orders import default_method
-from corecycler.tuner.wording import NO_SHAPER, shaper_off_zero, shaper_words
+from corecycler.tuner.wording import NO_SHAPER, shaper_words, table_words
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Iterator
 
-    from corecycler.tuner.machine.types import TestSpec
+    from corecycler.tuner.machine.types import Bands, TestSpec
 
 CPU = Path("/sys/devices/system/cpu")
 HWMON = Path("/sys/class/hwmon")
@@ -100,7 +103,16 @@ GROUPS = {
     OutcomeKind.SILICON: Group.SILICON,
     OutcomeKind.ENVIRONMENT: Group.ENVIRONMENT,
     OutcomeKind.APPARATUS: Group.APPARATUS,
+    OutcomeKind.SUSPECT: Group.SUSPECT,
 }
+
+
+def programs_run(tools) -> str:
+    """Each program the loads run, the two-thread load's own beside the one every other load takes."""
+    own = {"y-cruncher": (None, TWO_T["binary"])}
+    runs = [(tool, binary) for tool in tools for binary in own.get(tool.name, (None,))]
+    named = [tool.program_text(StressConfig(mode=StressMode.CUSTOM, binary=binary)) for tool, binary in runs]
+    return ", ".join(dict.fromkeys(named))
 
 
 def lane_budget(instances: int, launch_minimum_mb: int):
@@ -122,6 +134,7 @@ class SmuHardware:
     ) -> None:
         self.smu = smu
         self.write = write
+        self.simulated: dict[int, int] = {}
         self.say = say
         self.sensors = sensors
         self.cpu_root = cpu_root
@@ -136,14 +149,23 @@ class SmuHardware:
         return revert_problem(self.smu)
 
     def read_co(self, core: int) -> int | None:
+        if core in self.simulated:
+            return self.simulated[core]
         return self.smu.get_co_offset(core)
 
     def write_co(self, core: int, value: int) -> str | None:
+        return self._write(core, value, self.smu.set_co_offset)
+
+    def put_back_co(self, core: int, value: int) -> str | None:
+        return self._write(core, value, self.smu.put_back_co_offset)
+
+    def _write(self, core: int, value: int, send: Callable[[int, int], bool]) -> str | None:
         if not self.write:
-            self.say(f"dry: core {core} would be set to {value}")
+            self.simulated[core] = value
+            self.say(f"core {core} would be set to {value}: not written")
             return None
         try:
-            accepted = self.smu.set_co_offset(core, value)
+            accepted = send(core, value)
         except (OSError, ValueError) as exc:
             return f"the SMU write raised {exc}"
         if not accepted:
@@ -153,6 +175,26 @@ class SmuHardware:
         if back != value:
             return f"the read-back gave {back}"
         return None
+
+    def write_shaper(self, bands: Bands) -> str | None:
+        return self._shape(bands, self.smu.set_curve_shaper)
+
+    def put_back_shaper(self, bands: Bands) -> str | None:
+        return self._shape(bands, self.smu.put_back_curve_shaper)
+
+    def _shape(self, bands: Bands, send: Callable[[tuple[tuple[int, int, int], ...]], str | None]) -> str | None:
+        words = table_words(bands)
+        if not self.write:
+            self.say(f"dry: the Curve Shaper would be set to {words}")
+            return None
+        points = dict(bands)
+        try:
+            problem = send(tuple(points[name] for name in SHAPER_BAND_NAMES))
+        except (OSError, ValueError, KeyError) as exc:
+            return f"the SMU write raised {exc!r}"
+        if problem is None:
+            self.say(f"Curve Shaper set to {words}, read back the same")
+        return problem
 
     def temperature(self) -> float | None:
         return self.sensors().hottest
@@ -183,6 +225,7 @@ class SmuHardware:
             ("bios", " ".join(bios)),
             ("curve_shaper", shaper_fact(self.smu)),
             ("kernel", kernel_build()),
+            ("memory_clocks", memory_clocks()),
             ("microcode", microcode()),
             ("pbo", pbo),
             ("pm_table", pm_table_version()),
@@ -190,6 +233,7 @@ class SmuHardware:
             ("qt", qt_version()),
             ("ryzen_smu", " ".join(smu)),
             ("smu_firmware", _setting(Path(SMU_DRIVER) / "version")),
+            ("stress_tools", programs_run(self.tools)),
             ("topology", f"online {_setting(self.cpu_root / 'online')}; {cores}"),
             ("vcache", self.vcache),
             ("zenpower", _module_version("zenpower")),
@@ -216,7 +260,7 @@ class SmuHardware:
         return kernel.harvest_after(boot_id, after, next_boot=next_boot, through_mono_ns=through_ns)
 
     def asleep_seconds(self) -> float:
-        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+        return asleep_seconds()  # equivalent-mutant(revert hunk): the old line is the body of this function
 
 
 def vcache_fact(topology) -> str:
@@ -243,10 +287,6 @@ def with_pm_table(
         )
 
     return read
-
-
-def shaper_at_zero(fact: str | None) -> bool:
-    return fact is not None and not shaper_off_zero(fact)
 
 
 def shaper_read(smu) -> tuple[tuple[tuple[int, int, int], ...] | None, str]:
@@ -311,6 +351,23 @@ def qt_version() -> str:
         return "not installed"
 
 
+NO_PM_TABLE = "not read: no calibrated PM table"
+
+
+def memory_clocks() -> str:
+    reader = PMTableReader()
+    data = reader.read()
+    if data is None:
+        return "unreadable: the PM table gave no values" if reader.is_available() else NO_PM_TABLE
+    if data.is_calibrated and data.fclk_mhz and data.uclk_mhz and data.mclk_mhz:
+        return f"fclk {data.fclk_mhz:.0f} uclk {data.uclk_mhz:.0f} mclk {data.mclk_mhz:.0f} MHz"
+    if not data.pm_table_version:
+        return "unreadable: the PM table gave no version"
+    if offsets_of(data.pm_table_version) is None:
+        return NO_PM_TABLE
+    return "unreadable: the PM table gave no plausible memory clocks"
+
+
 def pm_table_version() -> str:
     data = PMTableReader().read()
     return "unreadable" if data is None else f"0x{data.pm_table_version:08x}"
@@ -368,7 +425,8 @@ def background_load(wait=time.sleep) -> dict[int, float]:
 
 
 def _others(proc: Path) -> list[Path]:
-    return [pid for pid in proc.iterdir() if pid.name.isdigit() and int(pid.name) != os.getpid()]
+    own = os.readlink(proc / "self")
+    return [pid for pid in proc.iterdir() if pid.name.isdigit() and pid.name != own]
 
 
 SMU_TOOLS = frozenset({"ryzenadj", "ryzen_monitor", "ryzen_monitor_ng", "zenstates", "zenstates.py"})
@@ -443,16 +501,21 @@ def preflight(
         by_name_only.append(count)
         return problem
 
+    def temperature() -> str | None:
+        read = sensors()
+        if read.hottest is None:
+            return "no CPU temperature can be read, so nothing would stop a load that overheats"
+        if read.tctl is None:
+            return "Tctl gives no reading, so the hold of the warm load would have no release point"
+        return None
+
     gates = (
         lambda: core_map_blocked(smu),
         kernel.kernel_log_problem,
         kernel.mce_poll_problem,
+        kernel.mce_corrected_problem,
         lane_problem,
-        lambda: (
-            None
-            if sensors().hottest is not None
-            else "no CPU temperature can be read, so nothing would stop a load that overheats"
-        ),
+        temperature,
         holder,
         scheduling_problem,
         lambda: shaper_problem(smu),
@@ -471,7 +534,7 @@ def preflight(
     if scheduler is not None:
         warnings.append(scheduler)
     try:
-        usable_mb = budget(1, 0).usable_mb  # equivalent-mutant: usable_mb ignores the instance count and launch minimum
+        usable_mb = budget(1, 0).usable_mb  # equivalent-mutant(change constant): usable_mb ignores both arguments
     except MemoryBudgetUnavailable as exc:
         if refusal is None:
             refusal = f"the memory budget is unavailable: {exc}"
@@ -511,11 +574,12 @@ def report_from(
         group=group,
         seconds=result.duration_seconds,
         evidence=evidence,
-        detail="" if result.passed else f"{result.outcome.value}: {result.detail}",
+        detail=result.detail if result.passed else f"{result.outcome.value}: {result.detail}",
         unblamed_corrected=bool(unblamed) and all(event.corrected for event in unblamed) and not trouble,
         context=context,
         speeds=result.speeds,
         output=result.output,
+        suspect=result.outcome.value if group is Group.SUSPECT else "",
     )
 
 
@@ -688,7 +752,10 @@ class StressRunner:
             settings = ONE_T if spec.klass is Klass.T1 else TWO_T
             frozen = stages.record_freezes(spec.seconds) if spec.klass is Klass.T1 else ()
             config = StressConfig(mode=StressMode.CUSTOM, longest_rest_s=stages.longest_rest(frozen), **settings)
-            lane = Lane(core_id=spec.core, cpus=spec.cpus, work_dir=self.work_dir / f"core_{spec.core}")
+            shares = tuple(
+                sorted(c for c, core in self.core_of_cpu.items() if core == spec.core and c not in spec.cpus)
+            )
+            lane = Lane(spec.core, spec.cpus, self.work_dir / f"core_{spec.core}", shares_core=shares)
             sampler = None
             if self.sink is not None or frozen:
                 flat = stages.Segment(
@@ -737,6 +804,7 @@ class StressRunner:
         done = 0.0
         ran = 0.0
         speeds: list[tuple[str, float, bool]] = []
+        notes: list[str] = []
         for segment in segments:
             config = StressConfig(
                 mode=StressMode.CUSTOM,
@@ -772,7 +840,9 @@ class StressRunner:
                 if result.outcome.kind is not OutcomeKind.PASS or report.evidence:
                     detail = ran_detail(report.detail, ran, done)
                     return replace(report, seconds=done, named=named, speeds=tuple(speeds), detail=detail)
-        return Report(Group.PASS, done, detail=ran_detail("", ran, done), speeds=tuple(speeds))
+            if result.detail:
+                notes.append(result.detail)
+        return Report(Group.PASS, done, detail=ran_detail("; ".join(notes), ran, done), speeds=tuple(speeds))
 
     def _memory(self, spec: TestSpec, stop: threading.Event) -> Report:
         backend = self.memory_backend()
@@ -806,7 +876,8 @@ class StressRunner:
         worst = min(results.values(), key=lambda r: r.outcome.rank)
         report = report_from(worst, observed, spec.cpus, self.core_of_cpu, all_core=True)
         failed = [f"core {core}: {r.detail}" for core, r in sorted(results.items()) if not r.passed]
-        detail = "; ".join([*failed, f"memory budget: {budget.describe()}"]) if failed else ""
+        noted = [f"core {core}: {r.detail}" for core, r in sorted(results.items()) if r.detail]
+        detail = "; ".join([*failed, f"memory budget: {budget.describe()}"]) if failed else "; ".join(noted)
         seconds = max(r.duration_seconds for r in results.values())
         group = Group.SILICON if named else report.group
         output = "\n".join(f"core {core}:\n{r.output}" for core, r in sorted(results.items()) if r.output)
@@ -850,8 +921,19 @@ class StressRunner:
         return Report(group, watched, evidence, "soak watch")
 
 
-def parse(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="python -m corecycler.tuner.live_hw")
+MODULE_COMMAND = "python -m corecycler.tuner.live_hw"
+
+
+def core_list(text: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(core) for core in text.split(",") if core)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a list of cores like 0,1,8: {text!r}") from None
+
+
+def parse(argv: list[str] | None, command: str = MODULE_COMMAND) -> argparse.Namespace:
+    """The driver's options, a refused one told under the command that was typed."""
+    parser = argparse.ArgumentParser(prog=command, usage="corecycler --help")
     parser.add_argument("--state-dir", type=Path, default=data_dir() / "tuner")
     parser.add_argument("--db", type=Path)
     parser.add_argument("--session", type=int)
@@ -863,15 +945,18 @@ def parse(argv: list[str]) -> argparse.Namespace:
     action.add_argument("--restart", action="store_true")
     action.add_argument("--abort", action="store_true")
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--cores")
+    parser.add_argument("--both", type=int)
+    parser.add_argument("--cores", type=core_list)
     parser.add_argument("--max-offset", dest="max_offset", type=int)
     parser.add_argument("--k1", dest="k_1t", type=int)
     parser.add_argument("--k2", dest="k_2t", type=int)
     parser.add_argument("--wait-between-cores", dest="wait_between_cores_s", type=float)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--simulate", action="store_true")
     parser.add_argument("--acknowledge", action="store_true")
     parser.add_argument("--reengage", action="store_true")
+    parser.add_argument("--take-back", action="store_true")
     args = parser.parse_args(argv)
     for named, flag in (
         ("resume", "resume"),
@@ -882,21 +967,32 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ):
         if getattr(args, named) and args.session is None:
             parser.error(f"--{flag} needs --session")
+    if args.take_back and not args.resume:
+        parser.error("--take-back goes with resume: it takes back the cores another program wrote")
+    if args.simulate and (args.write or not args.start):
+        parser.error("--simulate goes with a new session, which it walks through without writing")
     shorthand = [name for name in ("cores", *SHORTHAND) if getattr(args, name) is not None]
-    if not args.start and (args.config is not None or shorthand):
-        parser.error("--config, --cores and the configuration flags go with --start only")
+    if not args.start and (args.config is not None or args.both is not None or shorthand):
+        parser.error("--config, --both, --cores and the configuration flags go with a new session only")
     if args.start and args.config is not None and shorthand:
         parser.error("--config holds the whole configuration; leave out --cores and the configuration flags")
-    if args.start and args.config is None and args.cores is None:
-        parser.error("--start needs --config FILE or --cores")
+    if args.both is not None and (args.config is not None or shorthand):
+        parser.error("--both takes its parent's configuration; leave out --config, --cores and the configuration flags")
+    if args.start and args.config is None and args.cores is None and args.both is None:
+        parser.error("a new session needs --config FILE, --cores or --both SESSION_ID")
     return args
 
 
-def read_identity(db: HistoryDB, smu, topology) -> Identity:
+def read_identity(db: HistoryDB, smu, topology, say: Callable[[str], None]) -> Identity:
     from corecycler.history import context
 
     record = context.capture_system_context(smu, len(topology.cores))
-    return Identity(record.bios_version, topology.model_name, context.find_or_create_context(db, record))
+    try:
+        recorded = context.find_or_create_context(db, record)
+    except HistoryError as exc:
+        say(f"the system context could not be recorded: {exc}")
+        recorded = None
+    return Identity(record.bios_version, topology.model_name, recorded)
 
 
 def build_rig(
@@ -914,6 +1010,11 @@ def build_rig(
     core_of_cpu = {cpu: core for core, cpus in cpus_of for cpu in cpus}
     sensors = with_pm_table(Sensors().read, PMTableReader().read, topology.cores)
     beats = Heartbeat(heartbeat_path(invoking_uid()), db.path.absolute().parent)
+    store = Store(db, args.state_dir, identity)
+    try:
+        store.prune_passed_samples()
+    except HistoryError as exc:
+        say(f"the samples of old passed tests were not pruned: {exc}")
     return LiveRig(
         hardware=SmuHardware(
             smu,
@@ -932,7 +1033,7 @@ def build_rig(
             say=say,
             heartbeat=beats,
         ),
-        store=Store(db, args.state_dir, identity),
+        store=store,
         cpus_of=cpus_of,
         domain_of=domain_of,
         physical_ccd_of=tuple(sorted(physical_ccds(smu, topology).items())),
@@ -980,8 +1081,9 @@ OUTCOME_NOTES = {
     ),
     EXIT_VALIDATION_ABORTED: (
         "Validation aborted",
-        "The validation stopped before it ended; the session stays completed and its values are sent back. "
-        "A failed write is in the log.",
+        "The validation stopped before it ended; the session stays completed. Its values are sent back only onto "
+        "the setup and power they were proven on, and the log says what moved when they are not. A failed write is "
+        "in the log.",
         "normal",
     ),
     EXIT_ABORTED_UNREAD: (
@@ -996,9 +1098,8 @@ OUTCOME_NOTES = {
 def start_config(args: argparse.Namespace, domain_of: tuple[tuple[int, int | None], ...]) -> MachineConfig:
     if args.config is not None:
         return config_from_json(json.loads(args.config.read_text()))
-    selected = tuple(int(core) for core in args.cores.split(",") if core)
     given = {name: getattr(args, name) for name in SHORTHAND if getattr(args, name) is not None}
-    return MachineConfig(Mode.CO, default_method(selected, dict(domain_of)), selected, **given)
+    return MachineConfig(Mode.CO, default_method(args.cores, dict(domain_of)), args.cores, **given)
 
 
 def run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> int:
@@ -1022,64 +1123,102 @@ def _refused_exit(rig: LiveRig) -> int:
 def _run(args: argparse.Namespace, rig: LiveRig, say: Callable[[str], None]) -> int:
     if args.start:
         try:
-            config = start_config(args, rig.domain_of)
+            config = None if args.both is not None else start_config(args, rig.domain_of)
         except (OSError, ValueError, KeyError, TypeError) as e:
             say(f"refused: the start configuration: {e}")
             return EXIT_REFUSED
         session = rig.store.new_session_id()
         seed, origin = args.seed, "given"
         if seed is None:
-            seed, origin = secrets.randbelow(1 << 31), "drawn at Start"  # equivalent-mutant: any positive bound works
-        rig.start(config, session, seed, args.acknowledge)
+            seed, origin = secrets.randbelow(1 << 31), "drawn at Start"  # equivalent-mutant(change constant): any bound
+        if config is None:
+            rig.start_both(args.both, session, seed)
+        else:
+            rig.start(config, session, seed, args.acknowledge)
         if rig.refused is None:
             say(f"order seed {seed}, {origin}")
     elif args.validate:
-        rig.validate(args.session)
+        rig.validate(args.session, args.acknowledge)
     elif args.abort:
         if rig.resume_for_abort(args.session, args.reengage) and rig.refused is None:
             return EXIT_ABORTED_UNREAD
     else:
-        rig.resume(args.session, args.reengage, carry=args.resume or args.continue_on)
+        rig.resume(args.session, args.reengage, carry=args.resume or args.continue_on, take_back=args.take_back)
     if rig.refused is not None:
         return _refused_exit(rig)
     if args.abort:
         rig.post(Abort())
-    final = rig.run_until_rest()
-    if (
-        (args.continue_on or args.restart)
-        and final.pause is not None
-        and final.pause.reason is PauseReason.SETUP_CHANGED
-    ):
+    pause = rig.state.pause
+    if (args.continue_on or args.restart) and pause is not None and pause.reason is PauseReason.SETUP_CHANGED:
         if args.restart:
             rig.restart_on_setup(args.acknowledge)
         else:
-            rig.continue_on_setup()
+            rig.continue_on_setup(args.acknowledge)
         if rig.refused is not None:
             return _refused_exit(rig)
-        final = rig.run_until_rest()
+    final = rig.run_until_rest()
     reason = f" ({final.pause.reason.value}: {final.pause.detail})" if final.pause is not None else ""
     say(f"rest: {final.lifecycle.value}{reason}")
-    say("values: " + ", ".join(f"{r.core}={r.value} ({r.phase.value}, fb {r.fb})" for r in final.cores))
+    table = f"; Curve Shaper {table_words(final.shaper)}" if final.shaper else ""
+    say("values: " + ", ".join(f"{r.core}={r.value} ({r.phase.value}, fb {r.fb})" for r in final.cores) + table)
     if final.lifecycle is Lifecycle.COMPLETED and rig.abort_taken:
         return EXIT_VALIDATION_ABORTED
     return EXIT_OF[final.lifecycle]
 
 
-def main(argv: list[str] | None = None) -> int:
+NOT_ALLOWED_TO_WRITE = (
+    "refused: --write is not given. Tuning writes the Curve Optimizer of the selected cores, so nothing was read, "
+    "written or started. Give --write to tune, or --start --simulate to walk a new session through without writing."
+)
+
+
+@contextmanager
+def kept_apart(args: argparse.Namespace) -> Iterator[argparse.Namespace]:
+    """A simulated session's arguments with its database and state directory in a temporary directory that is deleted
+    when the block ends; any other session's arguments as they came."""
+    if not args.simulate:
+        yield args
+        return
+    with tempfile.TemporaryDirectory(prefix="corecycler-simulated-") as scratch:
+        print(f"simulated: no CO is written and nothing is kept: the records go to {scratch} and are deleted")
+        kept = {"state_dir": Path(scratch) / "state", "db": Path(scratch) / "history.db"}
+        yield argparse.Namespace(**{**vars(args), **kept})
+
+
+def drive_apart(args: argparse.Namespace, command: str) -> int:
+    with kept_apart(args) as driven:
+        return _drive(driven, command)
+
+
+def labelled(say: Callable[[str], None], label: str) -> Callable[[str], None]:
+    def told(line: str) -> None:
+        say(f"{label}{line}")
+
+    return told
+
+
+def refuse(command: str, reason: object, code: int = EXIT_REFUSED) -> int:
+    """The exit code of a refusal before a session opens, its reason told under the command that was typed."""
+    print(f"{command}: {reason}", file=sys.stderr)
+    return code
+
+
+def main(argv: list[str] | None = None, command: str = MODULE_COMMAND) -> int:
     try:
-        args = parse(sys.argv[1:] if argv is None else argv)
+        args = parse(argv, command)
     except SystemExit as stop:
         return EXIT_REFUSED if stop.code else EXIT_COMPLETED
+    if not args.write and not args.simulate:
+        return refuse(command, NOT_ALLOWED_TO_WRITE)
     try:
         with co_writer(record=True), nullcontext() if args.abort else take_heavy_test_lock("corecycler-tuner"):
-            code = _drive(args)
+            code = drive_apart(args, command)
     except WriterBusy as busy:
-        print(f"live: {busy}", file=sys.stderr)
-        return EXIT_LOCKED
+        return refuse(command, busy, EXIT_LOCKED)
     except HeavyTestRefused as refused:
-        print(f"live: {refused}", file=sys.stderr)
-        return EXIT_REFUSED
-    notify_outcome(code)
+        return refuse(command, refused)
+    if not args.simulate:
+        notify_outcome(code)
     return code
 
 
@@ -1098,11 +1237,11 @@ def notify_outcome(code: int) -> None:
         print(f"notification failed: {e}", file=sys.stderr)
 
 
-def build_smu(topology):
+def build_smu(topology, writes: bool = False):
     commands = get_commands(detect_generation(topology.family, topology.model, topology.model_name))
     if commands is None or not commands.has_co or not RyzenSMU.is_available():
         return None
-    smu = RyzenSMU(commands)
+    smu = RyzenSMU(commands, writes=writes)
     smu.set_topology(topology)
     map_err = core_map_blocked(smu)
     if map_err is not None:
@@ -1111,24 +1250,31 @@ def build_smu(topology):
     return smu
 
 
-def _drive(args: argparse.Namespace) -> int:
+def _drive(args: argparse.Namespace, command: str) -> int:
     from corecycler.engine.backends import get_backend, load_all
     from corecycler.engine.topology import detect_topology
 
     tools.load_configured_paths()
     topology = detect_topology()
-    smu = build_smu(topology)
+    smu = build_smu(topology, writes=args.write)
     if smu is None:
-        print("live: the SMU or its core map is unavailable", file=sys.stderr)
-        return EXIT_REFUSED
+        return refuse(command, "the SMU or its core map is unavailable")
     load_all()
-    db = HistoryDB() if args.db is None else HistoryDB(args.db)
+    try:
+        db = HistoryDB() if args.db is None else HistoryDB(args.db)
+    except NotOpenedError as exc:
+        return refuse(command, f"the database could not be opened, nothing was changed: {exc}")
 
-    def say(line: str) -> None:
+    def stamped(line: str) -> None:
         print(f"{time.strftime('%H:%M:%S')} {line}", flush=True)
 
+    say = labelled(stamped, "simulated: ") if args.simulate else stamped
     try:
-        identity = read_identity(db, smu, topology)
+        # why: an abort takes a killed tuner's value off the cores whether or not it can be stored
+        unwritable = None if args.abort else db.write_refusal()
+        if unwritable is not None:
+            return refuse(command, f"the database takes no writes, nothing was changed: {unwritable}")
+        identity = read_identity(db, smu, topology, say)
         with kernel.fast_mce_poll(say) as check_interval_s:
             rig = build_rig(args, topology, smu, lambda: get_backend("y-cruncher"), say, db, identity, check_interval_s)
             install_signals(rig)

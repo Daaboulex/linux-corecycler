@@ -9,12 +9,143 @@ following [Keep a Changelog](https://keepachangelog.com/) and
 Current version: 0.0.1. A per-core CPU stability tester and AMD PBO Curve
 Optimizer tuner for Linux, packaged as a NixOS module with an overlay.
 
+### Added (Both mode, a comparison of memory profiles, what is known per CPU)
+
+- Both mode in the Auto-Tuner splits a completed session into a CO per core and one
+  Curve Shaper value at Max, and proves both together.
+- `corecycler compare` puts the records of two memory profiles side by side.
+- `corecycler tune --simulate` walks a session through and writes nothing.
+- `corecycler resume SESSION_ID --take-back` writes the session's values again after
+  another program changed them. In the app, Resume asks first.
+- The Memory tab says whether the checksum of each memory stick's timings holds.
+- [docs/cpus.md](docs/cpus.md) lists what is known about each CPU and how, from the
+  table the app reads.
+
+### Changed (what counts as a pass)
+
+- The Auto-Tuner counts a test only when every core read the CO it wrote, before and
+  after the test, and the Curve Shaper and the limits had not moved.
+- A core another program changed pauses the session and stays as it was found, also after
+  the machine slept and where the tuner had not written the core yet. Continue asks before
+  it writes over one.
+- Tuning without write permission is refused at the start, with what to do about it.
+- No core gets a CO before its own CO was read, on every CPU.
+- The Curve Shaper gets no table before it was read. Sending it back to 0, or to what it
+  held before, needs no reading.
+- Tctl is only the sensor the driver names Tctl. A CPU without one shows its hottest
+  sensor as Hottest.
+- A test without a verdict no longer counts as an error of its core.
+- A manual test ends each core as passed, failed or "No verdict", with the reason.
+  A stop, heat or a program that did not start is "No verdict".
+- A machine check fails the core it names, also when another core was under test.
+- Every run raises the kernel's machine-check poll and puts it back. The first test of a
+  manual run starts one poll later, so an older error is not blamed on it.
+- The Memory tab counts the kernel's error reports beside the tool's own result.
+- stress-ng offers no AVX and AVX2 any more: what they ran checked no result.
+- y-cruncher's instruction set picks the program that runs, and its tests have a choice
+  of their own.
+- History shows tuning sessions by their number, sorts by size and time, and reads the
+  database again each time the tab opens. A CO that was not read says so, and the BIOS
+  warning goes by the BIOS last tested under.
+
+### Fixed (manual tests, records and settings)
+
+- A stressapptest test started by hand takes the memory that is free, less a reserve. It
+  asked for 94 % of all memory before, in use or not.
+- A stress-ng test no longer ends without a verdict because its two workers on each CPU
+  share its time.
+- Put remembered values back also reaches a core that gives no reading.
+- Load these values into Curve-Tuner fills in the Curve Shaper the session proved, too.
+- An error in the pause after a core, or in a later round, no longer leaves it passed.
+- A settings file with a typo is left as it is, and nothing is deleted while it cannot be
+  read. Older runs were deleted before.
+- A temperature limit that is no number is refused. The thermal stop never fired on one.
+- Stopping or closing in the middle of a run keeps the results found so far, also when a
+  stressapptest that was still checking its memory had to be killed.
+- Delete in History takes the run that was chosen, and never one still being recorded.
+- Opening a long run in History no longer freezes the window.
+- Comparing runs of one day in History shows which column belongs to which run.
+- The window keeps its size. A long reason, runs of many states in History or a test of
+  every core made it grow, and with many cores it was taller than a screen.
+- A test whose result the database could not store fails its core only when it failed. One
+  that passed or never started did so before.
+- A session whose end could not be stored is not called completed.
+- A Resume that cannot read its session or cannot store itself changes nothing and says so. It wrote 0 on every
+  core of the session, also over the BIOS's or another program's value.
+- A value that failed is never tested again, called proven or settled on, also when its
+  failure was only found later.
+- A crash while a new value was being written rules that value out. It was told as a
+  crash at 0 before.
+- A core the next start names after a crash fails at the value that was on it. It could
+  fail at stock, or at a value it never ran, before.
+- Curve-Tuner: a field shows 0 only as a stand-in until its core or the Curve Shaper is first read. Set changed,
+  Write Shaper and Save values to file sent or stored such a 0 as if it had been chosen. A 0 typed over the
+  stand-in counts as chosen.
+- A Both session sets the CO back before it writes the Curve Shaper, at a start, a resume, a validation and a
+  continue. For a moment both stood on the cores together.
+- Validate asks before it writes over a CO its session did not leave on a core, as Start does. It wrote over it
+  without a word.
+- Start and Validate are refused while any other session is running or paused, also an older one. They started
+  beside it.
+- A machine check on a core another program changed fails a value only where the tuner's own value was on the
+  core then, also after a restart. Under another program's value or the BIOS's it fails none and the log names
+  it. The session's current value was failed for it.
+- A crash while a Both session starts is counted when its parent finished in the same boot. It was not counted
+  at all.
+- After a crash, a core is failed only at a value the tuner wrote on it. A core it had not written yet, or one
+  another program had changed, was failed at the session's value or at the BIOS's. With the BIOS's or another
+  program's value on the named core the session now pauses, also for a corrected error and after a clean restart.
+- A test that failed just before the tuner or the machine died counts as failed at the next resume, whatever else
+  that resume finds. Its value was tested again and could be kept.
+- A transient or endurance window starts again after every crash. With a crash no core was blamed for, or one blamed
+  on a core the session does not tune, its clean time from before the crash counted.
+- A transient or endurance window that a failure or a crash cut with every core at 0
+  runs whole again after the resume. Its clean time from before the failure counted.
+- Tuning is refused at the start when Tctl gives no reading. Every warm test ended
+  without a result before.
+- Values loaded into Curve-Tuner leave the other cores at what the CPU runs at that
+  moment, and a core that could not be read is not written 0.
+- A test result in the core list stays when a tuning session is deleted and an older
+  one is left.
+- A session History cannot read leaves no empty table behind.
+- A machine check during a test of every core is kept when that test's result was lost.
+- A deleted tuning session leaves no cores and no log behind in the window.
+- A comparison in History follows its runs when one ends, opens after every run was
+  chosen at once, and shows its first core whole.
+- Values loaded into Curve-Tuner leave every other core at what the CPU runs, so nothing
+  typed before is written with them.
+- A stressapptest test gets time for the last check of its memory, longer the more it
+  tests. It counted as hung after 3 seconds.
+- A test takes no more memory than the tightest systemd limit has left, cached files
+  counted as room. The smallest limit counted before, also when another had less room.
+- Start Test asks systemd anew each time. One failed answer refused every test until the
+  app was closed.
+- A Ryzen 3000 or older shows no CCDs where its L3 caches do not tell them. It showed
+  twice as many as it has.
+- The Monitor leaves out a power reading that a suspend falls into. It showed kilowatts.
+- Deleting old runs always keeps the newest one, so the BIOS warning still knows what was
+  tested last.
+
 ### Changed (2026-11-27 app icon)
 
 - The app icon is redrawn in KDE's Breeze style: a bicycle wheel whose tyre
   is the cycle arrow, round a chip whose 16 pins are its spokes. The 16 and
   22 px sizes install their own simpler drawing, so the icon stays sharp in
   a panel or a title bar.
+
+### Changed (the Auto-Tuner is new)
+
+- The Auto-Tuner tab and `corecycler tune` run one tuner. It notes every value before it
+  writes it, and a session goes on after a crash, a hang or a reboot.
+- A session whose BIOS, limits or Curve Shaper changed pauses and names the change.
+  Continue proves again what the change voids, Restart starts over. After a kernel update
+  alone it continues by itself.
+- On NixOS a hung machine can reset itself (`hangReset.enable`), and a session can go on
+  at boot with no login (`autoResume.enable`).
+- The Curve-Tuner tab reads and writes the Curve Shaper of a CPU that has one, beside
+  each core's CO.
+- What the tuner before it recorded stays, and is written once to a file beside the
+  history.
 
 ### Fixed (2026-10-27 per-core temperatures on a Vermeer whose only CCD is CCD 1)
 

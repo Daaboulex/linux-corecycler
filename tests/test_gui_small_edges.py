@@ -3,9 +3,11 @@ layout teardown, config profile application."""
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys as _sys
+from pathlib import Path
 
 import pytest
 
@@ -58,7 +60,57 @@ class TestStyleFormatters:
         assert span_str("2026-07-24T00:00:00", "2026-07-24T01:30:00") == "1h 30m"
 
 
+def written_kinds(package: Path) -> tuple[set[str], list[str]]:
+    position = {"Announce": 0, "event": 1, "insert_tuner_event": 3}
+    kinds, unnamed = set(), []
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            name = isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", ""))
+            if name not in position:
+                continue
+            given = [k.value for k in node.keywords if k.arg in ("kind", "severity")] + node.args[position[name] :]
+            if given and isinstance(given[0], ast.Constant):
+                kinds.add(given[0].value)
+            elif not (given and isinstance(given[0], ast.Name)):
+                unnamed.append(f"{path.name}:{node.lineno}")
+    return kinds, unnamed
+
+
 class TestTunerWords:
+    @pytest.mark.req("UI5.words")
+    def test_an_event_is_named_by_its_kind_s_label_and_an_unknown_kind_as_stored(self):
+        from corecycler.gui.style import event_text
+
+        assert event_text("co_left", "core 2 reads -9") == "CO not written back: core 2 reads -9"
+        assert event_text("taken_back", "core 2: written again") == "Taken back: core 2: written again"
+        assert event_text("paused", "thermal: the CPU did not cool") == "Paused: Too hot: the CPU did not cool"
+        assert event_text("info", "thermal: as stored") == "info: thermal: as stored"
+
+    @pytest.mark.req("UI5.words")
+    def test_every_kind_of_event_the_tuner_writes_has_a_label_in_words_and_no_label_is_left_over(self):
+        import corecycler.tuner
+        from corecycler.gui.style import EVENT_LABELS
+
+        kinds, unnamed = written_kinds(Path(corecycler.tuner.__file__).parent)
+        assert unnamed == []
+        assert kinds == set(EVENT_LABELS)
+        assert [
+            label for label in EVENT_LABELS.values() if not label[0].isupper() or "_" in label or "--" in label
+        ] == []
+
+    def test_the_kinds_are_read_from_every_way_an_event_is_written_and_a_kind_that_is_no_name_is_told(self, tmp_path):
+        (tmp_path / "one.py").write_text(
+            'Announce("first", "text")\nAnnounce(kind="second", text="text")\n'
+            'store.event(1, "third", "text", boot)\ndb.insert_tuner_event(1, "text", boot, "fourth")\n'
+            'db.insert_tuner_event(1, "text", severity="fifth")\nstore.event(1, kind, "text", boot)\n'
+            'record.event()\nother("sixth")\n'
+        )
+        (tmp_path / "two.py").write_text('\nstore.event(1, made(), "text", boot)\ndb.insert_tuner_event(1, "text")\n')
+        assert written_kinds(tmp_path) == (
+            {"first", "second", "third", "fourth", "fifth"},
+            ["one.py:7", "two.py:2", "two.py:3"],
+        )
+
     def test_a_pause_is_said_by_its_reason_s_label(self):
         from corecycler.gui.style import pause_text
 
@@ -116,6 +168,13 @@ class TestStyleCompletenessGuard:
         monkeypatch.setattr(style, table, trimmed)
         with pytest.raises(AssertionError, match=f"{kind} has no label for .*{dropped.name}"):
             style._assert_complete()
+
+    @pytest.mark.req("UI1.pause")
+    def test_the_label_of_a_failure_at_a_value_the_session_does_not_own_puts_no_core_outside_the_session(self):
+        from corecycler.gui.style import PAUSE_LABELS
+        from corecycler.tuner.machine.types import PauseReason
+
+        assert "outside the session" not in PAUSE_LABELS[PauseReason.HELD_KNOB]
 
     def test_state_color_label_mismatch_raises(self, monkeypatch):
         from corecycler.gui import style

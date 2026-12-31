@@ -8,6 +8,7 @@ import fcntl
 import functools
 import gc
 import hashlib
+import math
 import multiprocessing
 import os
 import pickle
@@ -49,15 +50,19 @@ from corecycler.tuner.machine.types import (
     RestartOnSetup,
     Stage,
     Start,
+    StartBoth,
     ValidateProfile,
     Waiting,
     WorkerReported,
     World,
 )
 from corecycler.tuner.orders import Method, default_method, order_problem
+from corecycler.tuner.wording import NO_SHAPER, table_words
 from tests import _tuner_world
 from tests._tuner_world import (
     LIES,
+    SHAPER_SET,
+    SHAPER_ZERO,
     Abort,
     Broken,
     Close,
@@ -76,6 +81,9 @@ from tests._tuner_world import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+PBO_AT = "ppt 200 tdc 160 edc 225 scalar 1 boost 200"
+PBO_PARTS = ("ppt", "scalar")
+SETUP_MOVES = ("app", "topology", *PBO_PARTS)
 FAULTS = (
     "thermal",
     "apparatus",
@@ -87,13 +95,19 @@ FAULTS = (
     "crash",
     "refuse",
     "dbfail",
+    "read_fails",
     "hot",
     "abort",
     "unblamed",
     "mce_other",
     "crash_mce",
     "crash_shared",
+    "crash_writing",
+    "crash_stored",
+    "killed_stored",
+    "mce_late",
     "validate",
+    "validate_told",
     "profile",
     "setup",
     "kernel",
@@ -115,15 +129,26 @@ FAULTS = (
     "tjmax_read",
     "stays_hot",
     "crash_mce_unowned",
+    "crash_mce_away",
+    "crash_committed",
     "kernel_mce_unowned",
     "mce_logged",
+    "mce_theirs",
+    "kernel_mce_theirs",
     "slow_stop",
     "linger_raise",
     "bios_co",
     "sleep",
     "shaper",
+    "bios_co_tuned",
+    "fact_unread",
+    "both",
+    "killed",
+    "suspect",
+    *SETUP_MOVES,
 )
 BETWEEN_RUNS = ("ccd_map_unknown", "co_range_unknown", "tjmax_read")
+CRASHES_IN_A_TEST = ("crash_mce", "crash_shared", "crash_stored", "killed_stored", "crash_committed")
 FOREIGN_FAULTS = ProgramFaults(
     100_000_000_000,
     (
@@ -162,6 +187,7 @@ PRESSES: dict[str, typing.Callable[[Fake], object]] = {
     "start": lambda fake: started(fake),
     "start_unacknowledged": lambda fake: started(fake, acknowledged=False),
     "start_knob_below_floor": lambda fake: started(fake, coarse_step=0),
+    "start_knob_endless": lambda fake: started(fake, cool_min_s=math.inf),
     "start_fine_above_coarse": lambda fake: started(fake, fine_step=fake.config.coarse_step + 1),
     "start_offset_outside_the_cpu": lambda fake: started(fake, max_offset=-1000),
     "start_core_started_twice": lambda fake: started(
@@ -177,6 +203,7 @@ PRESSES: dict[str, typing.Callable[[Fake], object]] = {
     "start_unmapped_core": lambda fake: started(fake, selected=(*fake.config.selected, 99), method=Method.SEQUENTIAL),
     "start_alternate": lambda fake: started(fake, method=Method.ALTERNATE),
     "start_shaper": lambda fake: started(fake, mode=Mode.SHAPER),
+    "start_both_mode": lambda fake: started(fake, mode=Mode.BOTH),
     "resume": lambda fake: Resume(held_id(fake), child_id=next_id(fake)),
     "resume_to_abort": lambda fake: Resume(held_id(fake), abort=True),
     "resume_another": lambda fake: Resume(held_id(fake) + 1, child_id=next_id(fake) + 1),
@@ -184,6 +211,7 @@ PRESSES: dict[str, typing.Callable[[Fake], object]] = {
     "reengage": lambda fake: Resume(held_id(fake), reengage=True, child_id=next_id(fake)),
     "validate": lambda fake: ValidateProfile(held_id(fake)),
     "continue": lambda fake: ContinueOnSetup(next_id(fake)),
+    "continue_acknowledged": lambda fake: ContinueOnSetup(next_id(fake), acknowledged=True),
     "restart": lambda fake: RestartOnSetup(next_id(fake), acknowledged=True),
     "restart_unacknowledged": lambda fake: RestartOnSetup(next_id(fake)),
     "pause": lambda fake: PauseRequest(),
@@ -191,8 +219,9 @@ PRESSES: dict[str, typing.Callable[[Fake], object]] = {
     "close": lambda fake: Close(),
 }
 SIGNALS = frozenset({"pause", "abort", "close"})
-AFTER_A_RESUME = frozenset({"continue", "restart", "restart_unacknowledged"})
-BETWEEN_TWO_READS = ("profile", "lie")
+CONTINUES = frozenset({"continue", "continue_acknowledged"})
+AFTER_A_RESUME = CONTINUES | {"restart", "restart_unacknowledged"}
+BETWEEN_TWO_READS = ("profile", "lie", "fact_unread")
 LATE: dict[str, typing.Callable[[Fake], object]] = {
     "report": lambda fake: WorkerReported(-1, Report(Group.PASS, 1.0)),
     "timer": lambda fake: ContinuationDue(-1),
@@ -200,6 +229,7 @@ LATE: dict[str, typing.Callable[[Fake], object]] = {
     "runner_error": lambda fake: InternalError("the test runner raised RuntimeError('late')"),
 }
 TOLD = {"lie": LIES, "press": PRESSES, "late": LATE}
+BUDGETED = frozenset({*FAULTS, *TOLD, "resume", "total"})
 
 
 def clone(fake: Fake) -> Fake:
@@ -253,10 +283,11 @@ def keyed(value: object) -> object:
 
 
 KEYED = tuple(name for name in field_names(Fake) if name not in KEY_LEAVES_OUT)
+JOURNALS = ("journal", "dead_journal")
 
 
 def key(fake: Fake) -> tuple:
-    return tuple(keyed(renumbered(fake.journal) if name == "journal" else getattr(fake, name)) for name in KEYED)
+    return tuple(keyed(renumbered(getattr(fake, name)) if name in JOURNALS else getattr(fake, name)) for name in KEYED)
 
 
 USER_RESUMES = 3
@@ -275,11 +306,16 @@ def ended(fake: Fake) -> bool:
     s = fake.state
     if s.lifecycle in (Lifecycle.COMPLETED, Lifecycle.ABORTED, Lifecycle.QUARANTINED, Lifecycle.IDLE):
         return fake.worker is None and fake.lingering is None and fake.timer is None
-    return s.lifecycle is Lifecycle.PAUSED and s.pause is not None and s.pause.reason is not PauseReason.RESUMING
+    return s.lifecycle is Lifecycle.PAUSED
 
 
 def resumable(fake: Fake) -> bool:
     return ended(fake) and fake.db is not None and fake.db.status in ("running", "paused", "aborted")
+
+
+def false_failure(spec) -> Report:
+    context = FailContext(True, tuple(dict(spec.vector)), False) if spec.load is Load.HOT else None
+    return Report(Group.SILICON, spec.seconds, context=context)
 
 
 def foreign_core(fake: Fake) -> int | None:
@@ -298,6 +334,11 @@ def last_written(fake: Fake, core: int) -> int | None:
     return next((row.value for row in reversed(fake.journal) if row.core_id == core and row.confirmed), None)
 
 
+def last_survived(fake: Fake) -> int:
+    """The value the first tuned core last came through a test at, 0 when there is none."""
+    return next(iter(fake.proven.get(fake.db.baseline[0][0], ())), 0)
+
+
 def cooling(fake: Fake) -> bool:
     slot = fake.state.slot
     return isinstance(slot, Waiting) and slot.cool_below_c is not None
@@ -308,9 +349,16 @@ def run_alone(fake: Fake, event: object) -> str | None:
     return fake.post(event)
 
 
+def user_resume(fake: Fake) -> Resume:
+    """The user's resume: plain, and taking back once the session has paused over a core another program wrote."""
+    pause = fake.state.pause
+    left = pause is not None and pause.reason is PauseReason.OUTSIDE_WRITE
+    return Resume(held_id(fake), child_id=next_id(fake), take_back=left)
+
+
 def resumed_then(fake: Fake, then: str) -> None:
     fake.new_process()
-    if fake.post(Resume(held_id(fake), child_id=next_id(fake) if then == "continue" else None)) is None:
+    if fake.post(Resume(held_id(fake), child_id=next_id(fake) if then in CONTINUES else None)) is None:
         fake.then = then
 
 
@@ -358,6 +406,7 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             "unblamed",
             "mce_other",
             "program_fault",
+            "suspect",
         ) and (fake.worker is None):
             continue
         if fault == "pause" and ended(fake):
@@ -366,9 +415,11 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault == "abort" and ended(fake) and (fake.db is None or fake.db.status not in HELD_STATUSES):
             continue
-        if fault in ("crash_mce", "crash_shared") and fake.worker is None:
+        if fault in CRASHES_IN_A_TEST and fake.worker is None:
             continue
         if fault == "crash_mce_unowned" and (fake.worker is None or foreign_core(fake) is None):
+            continue
+        if fault == "crash_mce_away" and not fake.read_away():
             continue
         if fault == "kernel_mce_unowned" and not (
             fake.worker is None
@@ -379,19 +430,29 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault == "mce_logged" and not (ended(fake) and fake.db is not None and fake.db.status in HELD_STATUSES):
             continue
+        if fault == "mce_theirs" and not any(value for _, value in fake.read_away()):
+            continue
         if fault == "slow_stop" and fake.worker is None:
             continue
         if fault == "linger_raise" and (fake.lingering is None or ended(fake)):
             continue
         if fault == "bios_co" and not (ended(fake) and unheld(fake) is not None):
             continue
-        if fault == "sleep" and not (
+        if fault == "bios_co_tuned" and not (ended(fake) and fake.db is not None):
+            continue
+        if fault == "fact_unread" and dict(fake.setup)["bios"] == BIOS_UNREAD:
+            continue
+        if fault == "mce_late" and not (
+            ended(fake) and fake.db is not None and fake.db.status in HELD_STATUSES and last_survived(fake)
+        ):
+            continue
+        if fault in ("sleep", "crash_writing") and not (
             s.lifecycle is Lifecycle.RUNNING and fake.worker is None and fake.timer is not None
         ):
             continue
         if fault == "runner_raised" and fake.worker is None:
             continue
-        if fault in ("kernel_unreadable", "kernel_mce") and not (
+        if fault in ("kernel_unreadable", "kernel_mce", "kernel_mce_theirs") and not (
             fake.worker is None and fake.timer is not None and fake.state.session_id in fake.unread
         ):
             continue
@@ -403,23 +464,33 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             continue
         if fault == "crash_mce_between" and (fake.worker is not None or s.lifecycle is not Lifecycle.RUNNING):
             continue
-        if fault == "validate" and (not ended(fake) or fake.db is None or fake.db.status != "completed"):
+        completed = ended(fake) and fake.db is not None and fake.db.status == "completed"
+        if fault in ("validate", "validate_told") and not completed:
+            continue
+        if fault == "validate_told" and not fake.outside:
             continue
         if fault == "start" and (not ended(fake) or fake.db is None or fake.db.status in HELD_STATUSES):
+            continue
+        if fault == "both" and not (ended(fake) and fake.db is not None):
+            continue
+        if fault == "killed" and s.lifecycle not in (Lifecycle.RUNNING, Lifecycle.PAUSING):
             continue
         if fault == "crash" and s.lifecycle is Lifecycle.IDLE:
             continue
         if fault in ("refuse", "hot") and s.lifecycle is not Lifecycle.RUNNING:
             continue
+        if fault == "read_fails" and not (interrupted(fake) or resumable(fake)):
+            continue
         if fault == "dbfail" and not (s.lifecycle is Lifecycle.RUNNING or ended(fake)):
             continue
-        if fault in ("setup", "kernel", "shaper") and not ended(fake):
+        if fault in ("setup", "kernel", *SETUP_MOVES) and not ended(fake):
             continue
         if fault in BETWEEN_RUNS and not ended(fake):
             continue
         if fault == "outside" and not (
             s.lifecycle is Lifecycle.RUNNING
-            or (s.lifecycle is Lifecycle.PAUSED and s.pause is not None and s.pause.reason is not PauseReason.RESUMING)
+            or (completed and budget.get("validate_told", 0) > 0 and not fake.outside)
+            or (s.lifecycle is Lifecycle.PAUSED and budget.get("resume", USER_RESUMES) > 0)
         ):
             continue
         if fault == "stays_hot" and not (fake.timer is not None and cooling(fake)):
@@ -427,7 +498,7 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
         if fault == "reengage" and not (ended(fake) and fake.db is not None and fake.db.status == "quarantined"):
             continue
         if fault in ("continue", "restart") and not (
-            ended(fake) and fake.db is not None and fake.db.status == "paused" and fake.db.setup != fake.setup
+            ended(fake) and fake.db is not None and fake.db.status == "paused" and fake.db.setup != fake.reads()
         ):
             continue
         out.append((fault, spent))
@@ -441,6 +512,17 @@ def moves(fake: Fake, budget: dict[str, int]) -> list[tuple[str, dict[str, int]]
             if family == "lie" or (family == "press" and name not in SIGNALS) == ended(fake)
         )
     return out
+
+
+def moved_fact(setup: tuple[tuple[str, str], ...], move: str) -> tuple[tuple[str, str], ...]:
+    facts = dict(setup)
+    if move in PBO_PARTS:
+        words = facts["pbo"].split()
+        parts = dict(zip(words[::2], words[1::2], strict=True))
+        facts["pbo"] = " ".join(f"{name} {int(value) + (name == move)}" for name, value in parts.items())
+    else:
+        facts[move] = str(int(facts.get(move, "0")) + 1)
+    return tuple(sorted(facts.items()))
 
 
 def act(fake: Fake, move: str) -> None:
@@ -475,37 +557,45 @@ def act(fake: Fake, move: str) -> None:
                 fake.post(PRESSES[then](fake))
         case "resume":
             fake.boot_resume_due = False
-            run_alone(fake, PRESSES["resume"](fake))
+            run_alone(fake, user_resume(fake))
         case "thermal":
             fake.temperature = 99.0
             fake.deliver(Report(Group.THERMAL, 5.0))
         case "apparatus":
             fake.deliver(Report(Group.APPARATUS, 1.0, detail="injected"))
         case "slept":
+            fake.slept = True
             fake.deliver(Report(Group.SLEPT, 1.0))
         case "false_fail":
-            steady = worker_spec.load is Load.HOT
-            context = FailContext(True, tuple(dict(worker_spec.vector)), False) if steady else None
-            fake.deliver(Report(Group.SILICON, worker_spec.seconds, context=context))
+            fake.deliver(false_failure(worker_spec))
         case "evidence":
             others = [c for c in fake.edges if c != worker_spec.core]
             target = others[0] if others else worker_spec.core
             fake.deliver(Report(Group.PASS, worker_spec.seconds, evidence=(Evidence(target, True),) * 2))
         case "validate":
             run_alone(fake, ValidateProfile(fake.db.session_id))
+        case "validate_told":
+            run_alone(fake, ValidateProfile(fake.db.session_id, acknowledged=True))
         case "start":
             fake.new_process()
             start(fake, session_id=fake.db.session_id + 1)
+        case "both":
+            run_alone(fake, StartBoth(fake.db.session_id, next_id(fake), 7))
+        case "killed":
+            fake.new_process()
+            fake.boot_resume_due = True
         case "profile":
             fake.power = (("platform profile", "power-saver" if fake.power == BALANCED else "balanced"),)
         case "setup":
             fake.reboot()
             now = dict(fake.setup)
             fake.setup = tuple(sorted({**now, "bios": "B" if now["bios"] == "A" else "A"}.items()))
+        case "app" | "topology" | "ppt" | "scalar":
+            fake.setup = moved_fact(fake.setup, move)
         case "shaper":
-            now = dict(fake.setup)
-            shaper = SHAPER_SET if now["curve_shaper"] == SHAPER_ZERO else SHAPER_ZERO
-            fake.setup = tuple(sorted({**now, "curve_shaper": shaper}.items()))
+            shaper = SHAPER_SET if fake.shaper_now() == SHAPER_ZERO else SHAPER_ZERO
+            fake.setup = tuple(sorted({**dict(fake.setup), "curve_shaper": shaper}.items()))
+            fake.shaper_written, fake.shaper_outside = None, True
         case "kernel":
             fake.reboot()
             now = dict(fake.setup)
@@ -516,8 +606,8 @@ def act(fake: Fake, move: str) -> None:
             deepest = min(fake.edges, key=fake.edges.__getitem__)
             fake.edges = {**fake.edges, deepest: min(0, fake.edges[deepest] + 1)}
         case "outside":
-            core = fake.state.baseline[0][0]
-            fake.co[core] = fake.state.config.max_offset - 1
+            core = (fake.state.baseline or fake.db.baseline)[0][0]
+            fake.co[core] = fake.config.max_offset - 1
             fake.outside.add(core)
         case "continue" | "restart":
             resumed_then(fake, move)
@@ -535,6 +625,8 @@ def act(fake: Fake, move: str) -> None:
             fake.crash()
         case "refuse":
             fake.faults.refuse_writes = 1
+        case "read_fails":
+            fake.faults.fail_reads = 1
         case "dbfail":
             fake.faults.fail_commits = 1
         case "hot":
@@ -544,6 +636,8 @@ def act(fake: Fake, move: str) -> None:
             fake.cools = False
         case "unblamed":
             fake.deliver(Report(Group.ENVIRONMENT, 1.0, unblamed_corrected=True))
+        case "suspect":
+            fake.deliver(Report(Group.SUSPECT, worker_spec.seconds, detail="injected", suspect="aborted"))
         case "mce_other":
             others = [c for c in fake.edges if c != worker_spec.core]
             target = others[0] if others else worker_spec.core
@@ -552,6 +646,19 @@ def act(fake: Fake, move: str) -> None:
             fake.crash(evidence=(Evidence(worker_spec.core, False),))
         case "crash_shared":
             fake.crash(shared=True)
+        case "crash_writing":
+            fake.crash_while_writing()
+        case "crash_stored":
+            others = [c for c in fake.edges if c != worker_spec.core]
+            fake.result_unstored(false_failure(worker_spec))
+            fake.crash(evidence=tuple(Evidence(core, False) for core in others[:1]))
+        case "killed_stored":
+            fake.result_unstored()
+            fake.new_process()
+            fake.boot_resume_due = True
+        case "mce_late":
+            record = Evidence(fake.db.baseline[0][0], True, last_survived(fake))
+            fake.logged = (*fake.logged, (fake.boot, record))
         case "program_fault":
             fake.deliver(replace(fake.verdict_for(worker_spec), program_faults=FOREIGN_FAULTS))
         case "paused_hot":
@@ -579,24 +686,41 @@ def act(fake: Fake, move: str) -> None:
             fake.crash(evidence=tuple(Evidence(core, False) for core, _ in fake.state.baseline))
         case "crash_mce_unowned":
             fake.crash(evidence=(Evidence(foreign_core(fake), False),), blamed=False)
+        case "crash_mce_away":
+            fake.crash(evidence=tuple(Evidence(core, False) for core, _ in fake.read_away()))
+        case "crash_committed":
+            fake.stored_then_died()
+            fake.crash(evidence=(Evidence(worker_spec.core, False),))
         case "kernel_mce_unowned":
             fake.fire(evidence=(Evidence(foreign_core(fake), False),))
         case "mce_logged":
             core = fake.db.baseline[0][0]
             fake.logged = (*fake.logged, (fake.boot, Evidence(core, False, last_written(fake, core))))
+        case "mce_theirs":
+            core, value = next(read for read in fake.read_away() if read[1])
+            fake.logged_theirs = (*fake.logged_theirs, (fake.boot, Evidence(core, False, value)))
+        case "kernel_mce_theirs":
+            fake.fire(theirs=(Evidence(fake.layout.cpus_of[0][0], True, -1),))
         case "bios_co":
             core = unheld(fake)
             fake.reboot()
             fake.bios = {**fake.bios, core: fake.bios[core] - 1}
             fake.co = dict(fake.bios)
+        case "bios_co_tuned":
+            core = fake.db.baseline[0][0]
+            fake.reboot()
+            fake.bios = {**fake.bios, core: fake.bios[core] - 1}
+            fake.co = dict(fake.bios)
+        case "fact_unread":
+            fake.setup = tuple(sorted({**dict(fake.setup), "bios": BIOS_UNREAD}.items()))
         case "sleep":
             fake.co = dict(fake.bios)
+            fake.outside = set()
             fake.slept = True
         case "slow_stop":
             fake.faults.slow_stops = 1
         case "linger_report":
-            worker, fake.lingering = fake.lingering, None
-            fake.post(WorkerReported(worker.token, fake.verdict_for(worker.spec)))
+            fake.linger_report()
         case "linger_raise":
             fake.lingering = None
             fake.post(InternalError("the test runner raised RuntimeError('late')"))
@@ -715,7 +839,15 @@ def too_many(cap: int) -> Broken:
     return Broken(f"more than {cap} reachable states: the machine may not be bounded")
 
 
+def known(budget: dict[str, int]) -> dict[str, int]:
+    unknown = sorted(set(budget) - BUDGETED)
+    if unknown:
+        raise ValueError(f"the budget names {', '.join(unknown)}: the walk knows no such move")
+    return budget
+
+
 def explore_in_one_process(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
+    known(budget)
     SHARED.clear()
     try:
         return walk_in_one_process(fake, budget, cap)
@@ -780,30 +912,33 @@ def explore(fake: Fake, budget: dict[str, int], cap: int) -> Survey:
         raise ValueError(f"TUNER_WALK_PROCESSES is {PROCESSES_PER_WALK}: a walk needs at least one process")
     cores = len(os.sched_getaffinity(0))
     processes = min(cores, PROCESSES_PER_WALK)
-    with walk_slot(cores // processes):
-        return explore_on_cores(fake, budget, cap, processes)
+    with walk_slot(cores // processes) as held:
+        if held:
+            return explore_on_cores(fake, budget, cap, processes)
+    return explore_in_one_process(fake, budget, cap)
 
 
 @contextlib.contextmanager
-def walk_slot(slots: int) -> Iterator[None]:
+def walk_slot(slots: int) -> Iterator[bool]:
     folder = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
     handles = [(folder / f"corecycler-walk-{index}.lock").open("a") for index in range(slots)]
     try:
-        while True:
-            for handle in handles:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                yield
-                return
-            time.sleep(0.1)
+        yield any(took(handle) for handle in handles)
     finally:
         for handle in handles:
             handle.close()
 
 
+def took(handle: typing.IO[str]) -> bool:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 def explore_on_cores(fake: Fake, budget: dict[str, int], cap: int, processes: int) -> Survey:
+    known(budget)
     context = multiprocessing.get_context("forkserver")
     context.set_forkserver_preload([__name__])
     inboxes = [context.Queue() for _ in range(processes)]
@@ -977,7 +1112,7 @@ def expand(
             raise Broken(f"{problem} after {(*path, move)}")
         if move == "crash_mce_between" and child.died_between_slots:
             survey.reached.add(BETWEEN_SLOTS)
-        if any(line.startswith("continued: the kernel changed") for line in child.log):
+        if any(line.startswith("continued: Kernel ") for line in child.log):
             survey.by_itself += 1
         flow = child.state.flow
         if flow is not None and flow.bisect is not None:
@@ -1022,13 +1157,25 @@ def rest(survey: Survey, node: Fake, path: tuple[str, ...]) -> None:
 AT_REST = {"completed", "quarantined", "idle", "aborted", *(f"paused:{reason.value}" for reason in PauseReason)}
 
 
+def left_alone(fake: Fake) -> set[int]:
+    """The cores another program wrote that a paused session leaves as they are until its user takes them back."""
+    paused = fake.state.lifecycle is Lifecycle.PAUSED or (fake.db is not None and fake.db.status == "paused")
+    return fake.outside if paused else set()
+
+
 def settled(fake: Fake) -> bool:
     if not ended(fake):
         return False
     if fake.state.lifecycle in (Lifecycle.COMPLETED, Lifecycle.QUARANTINED):
         return True
+    left = left_alone(fake)
     if fake.state.lifecycle in (Lifecycle.PAUSED, Lifecycle.ABORTED):
-        return fake.co == fake.bios
+        base = dict(fake.state.baseline)
+        shaper = not fake.state.shaper or fake.shaper_outside or fake.shaper_now() == SHAPER_ZERO
+        return shaper and all(
+            core in left or value in (fake.bios[core], base.get(core, fake.bios[core]))
+            for core, value in fake.co.items()
+        )
     if fake.state.lifecycle is not Lifecycle.IDLE:
         return False
     if fake.db is None:
@@ -1036,11 +1183,17 @@ def settled(fake: Fake) -> bool:
     if fake.db.status == "completed":
         if fake.boot != fake.stored_boot or fake.marker == (fake.boot, fake.db.session_id):
             return fake.co == fake.bios
-        return all(fake.co.get(r.core) == r.value for r in fake.db.cores)
-    return fake.db.status == "quarantined" or fake.co == fake.bios
+        table = not fake.db.shaper or fake.shaper_outside or fake.shaper_now() == table_words(fake.db.shaper)
+        held = table and all(fake.co.get(r.core) == r.value for r in fake.db.cores)
+        return held or (fake.moved_from(fake.db) and fake.co == fake.bios)
+    return fake.db.status == "quarantined" or all(
+        core in left or value == fake.bios[core] for core, value in fake.co.items()
+    )
 
 
-def tiny(cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored, ...] = (), **cfg) -> Fake:
+def tiny(
+    cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored, ...] = (), bios: str = "A", **cfg
+) -> Fake:
     fake = fresh(
         cores,
         edges,
@@ -1057,14 +1210,13 @@ def tiny(cores: int, edges: list[int], domains: int = 1, completed: tuple[Stored
         **cfg,
     )
     fake.completed = completed
-    fake.setup = (("bios", "A"), ("curve_shaper", SHAPER_ZERO), ("kernel", "K1"))
+    fake.setup = (("bios", bios), ("curve_shaper", SHAPER_ZERO), ("kernel", "K1"), ("pbo", PBO_AT))
     start(fake, session_id=1 + len(completed))
     return fake
 
 
 BALANCED = (("platform profile", "balanced"),)
-SHAPER_ZERO = "Min 0/0/0, Low 0/0/0"
-SHAPER_SET = "Min 0/0/0, Low -3/-2/-1"
+BIOS_UNREAD = "unreadable: injected"
 
 ONE_OF_EACH = {
     fault: 1
@@ -1075,6 +1227,7 @@ ONE_OF_EACH = {
         "setup",
         "kernel",
         "outside",
+        "validate_told",
         "reengage",
         "program_fault",
         "start",
@@ -1083,14 +1236,24 @@ ONE_OF_EACH = {
         "crash_mce_between",
         "stays_hot",
         "crash_mce_unowned",
+        "crash_mce_away",
+        "crash_committed",
         "kernel_mce_unowned",
         "mce_logged",
+        "mce_theirs",
+        "kernel_mce_theirs",
         "slow_stop",
         "linger_raise",
         "bios_co",
         "sleep",
         "shaper",
+        "bios_co_tuned",
+        "fact_unread",
+        "both",
+        "killed",
+        "suspect",
         *BETWEEN_RUNS,
+        *SETUP_MOVES,
     )
 }
 
@@ -1100,7 +1263,7 @@ ONE_OF_EACH = {
 def test_two_worlds_that_differ_in_one_field_are_two_states(name):
     fake = tiny(2, [-3, -2])
     twin = clone(fake)
-    setattr(twin, name, (journal_row(7, 0, -1),) if name == "journal" else object())
+    setattr(twin, name, (journal_row(7, 0, -1),) if name in JOURNALS else object())
     assert key(twin) != key(fake)
 
 
@@ -1117,6 +1280,10 @@ def test_two_journals_that_differ_only_in_their_row_numbers_are_one_state_and_an
     renumbered.journal_seq = fake.journal_seq + 40
     reordered = clone(fake)
     reordered.journal = (journal_row(2, 0, -1), journal_row(1, 1, -2))
+    assert key(renumbered) == key(fake)
+    assert key(reordered) != key(fake)
+    for world in (fake, renumbered, reordered):
+        world.dead_journal, world.journal = world.journal, ()
     assert key(renumbered) == key(fake)
     assert key(reordered) != key(fake)
 
@@ -1158,6 +1325,27 @@ def test_a_loop_fails_the_walk_only_when_the_machine_makes_it_alone(monkeypatch)
         explore_in_one_process(tiny(1, [-3]), {"total": 0}, cap=100)
 
 
+@pytest.mark.req("EXPLORER.budget")
+@pytest.mark.parametrize(
+    "walk",
+    [
+        explore,
+        explore_in_one_process,
+        lambda fake, budget, cap: explore_on_cores(fake, budget, cap, processes=2),
+    ],
+    ids=["explore", "in one process", "on cores"],
+)
+def test_a_walk_refuses_a_budget_that_names_a_move_it_does_not_know(walk):
+    with pytest.raises(ValueError, match="^the budget names never, no_such_fault: the walk knows no such move$"):
+        walk(tiny(1, [-3]), {"no_such_fault": 1, "never": 0, "crash": 1, "total": 1}, cap=100)
+
+
+@pytest.mark.req("EXPLORER.budget")
+def test_every_fault_and_told_family_and_the_two_counters_are_moves_a_budget_may_name():
+    budget = dict.fromkeys((*FAULTS, *TOLD, "resume", "total"), 0)
+    assert explore_in_one_process(tiny(1, [-3]), budget, cap=100_000).states > 0
+
+
 @pytest.mark.req("EXPLORER.resumes")
 def test_a_pause_that_comes_back_after_every_resume_ends_the_future_after_the_user_s_resumes(monkeypatch):
     def paused_again(fake: Fake, move: str) -> None:
@@ -1181,6 +1369,32 @@ def test_a_move_that_changes_nothing_but_the_budget_is_not_walked_on(monkeypatch
     fake = tiny(1, [-3])
     fake.new_process()
     assert explore_in_one_process(fake, {"press": 3, "total": 3}, cap=100).states == 1
+
+
+@pytest.mark.req("EXPLORER.rest", "VERDICT.46")
+@pytest.mark.parametrize(
+    ("how", "by_another", "rests"),
+    [
+        ("paused", True, True),
+        ("paused and closed", True, True),
+        ("paused", False, False),
+        ("paused and closed", False, False),
+        ("aborted", True, False),
+    ],
+)
+def test_only_a_paused_session_rests_over_a_core_another_program_wrote_and_none_over_a_value_of_its_own(
+    how, by_another, rests
+):
+    fake = tiny(2, [-3, -2])
+    fake.post(Abort() if how == "aborted" else PauseRequest())
+    core = fake.state.baseline[0][0]
+    if how == "paused and closed":
+        fake.new_process()
+    assert settled(fake)
+    fake.co[core] = fake.config.max_offset - 1
+    if by_another:
+        fake.outside.add(core)
+    assert settled(fake) is rests
 
 
 @pytest.mark.req("EXPLORER.rest")
@@ -1310,7 +1524,7 @@ def test_every_future_of_every_outside_input_comes_to_rest_and_breaks_no_rule(fa
 
 @pytest.mark.req("EXPLORER.inputs")
 def test_every_future_of_a_lie_told_before_a_press_comes_to_rest_and_breaks_no_rule():
-    survey = explore(tiny(1, [-3]), {"lie": 1, "press": 1, "crash": 1, "setup": 1, "total": 3}, cap=2_000_000)
+    survey = explore(tiny(1, [-3]), {"lie": 1, "press": 1, "crash": 1, "setup": 1, "total": 3}, cap=3_000_000)
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
@@ -1360,6 +1574,9 @@ def test_every_future_of_a_session_that_cools_between_cores_comes_to_rest():
         (1, [-1], {"crash": 1, "total": 1}, {"coarse_step": 1}),
         (1, [-3], {"false_fail": 1, "crash_mce_between": 1, "lie": 1, "total": 3}, {}),
         (1, [-3], {"pause": 1, "outside": 1, "kernel_mce": 1, "lie": 1, "total": 4}, {}),
+        (1, [-3], {"pause": 1, "outside": 1, "kernel_mce_theirs": 1, "total": 3}, {}),
+        (1, [-3], {"pause": 1, "outside": 1, "mce_theirs": 1, "crash": 1, "total": 4}, {}),
+        (2, [-3, -2], {"outside": 1, "mce_theirs": 1, "mce_logged": 1, "kernel": 1, "total": 4}, {}),
         (
             3,
             [-3, 0, -2],
@@ -1372,17 +1589,55 @@ def test_every_future_of_a_session_that_cools_between_cores_comes_to_rest():
         (2, [-1, -1], {"crash": 3, "total": 3}, {}),
         (3, [-3, 0, -2], {"pause": 1, "bios_co": 1, "press": 1, "total": 3}, {"selected": (0, 1)}),
         (2, [-3, -2], {"sleep": 1, "total": 1}, {}),
+        (2, [-3, -2], {"slept": 1, "outside": 1, "total": 2}, {}),
         (1, [-3], {"shaper": 1, "press": 1, "total": 2}, {}),
+        (1, [-3], {"shaper": 1, "profile": 1, "continue": 1, "restart": 1, "total": 3}, {}),
+        (1, [-3], {"bios_co_tuned": 1, "kernel": 1, "profile": 1, "total": 3}, {}),
+        (2, [-3, -2], {"fact_unread": 1, "total": 1}, {}),
+        (1, [-3], {"pause": 1, "setup": 1, "fact_unread": 1, "continue": 1, "restart": 1, "total": 4}, {}),
+        (1, [-3], {"pause": 1, "setup": 1, "continue": 1, "total": 3}, {"bios": BIOS_UNREAD}),
+        (1, [0], {"false_fail": 1, "dbfail": 1, "total": 2}, {}),
         (3, [-3, 0, -2], {"bios_co": 1, "press": 1, "total": 2}, {"selected": (0, 1)}),
         (1, [-3], {"pause": 1, "mce_logged": 1, "kernel": 1, "total": 3}, {}),
         (2, [-3, -2], {"thermal": 1, "stays_hot": 1, "lie": 1, "total": 3}, {"cool_min_s": 1.0, "cool_cap_s": 3.0}),
         (1, [-6], {"crash": 3, "co_range_unknown": 1, "reengage": 1, "total": 5}, {"starts": ((0, -5),)}),
+        (1, [-3], {"pause": 1, "outside": 1, "app": 1, "press": 1, "total": 4}, {}),
+        (1, [-3], {"pause": 1, "outside": 1, "sleep": 1, "dbfail": 1, "total": 3}, {}),
+        (1, [-3], {"dbfail": 1, "suspect": 2, "crash": 1, "total": 3}, {}),
+        (1, [-3], {"dbfail": 1, "slow_stop": 1, "pause": 1, "crash": 1, "total": 4}, {}),
+        (1, [-3], {"crash_writing": 2, "false_fail": 1, "total": 2}, {}),
+        (2, [-3, -2], {"crash_writing": 1, "total": 1}, {}),
+        (2, [-3, -2], {"crash_stored": 1, "total": 1}, {}),
+        (1, [-3], {"crash_writing": 1, "crash_stored": 1, "total": 2}, {}),
+        (1, [-3], {"crash_mce": 1, "dbfail": 1, "total": 2}, {}),
+        (1, [-3], {"crash_shared": 1, "dbfail": 1, "total": 2}, {}),
+        (1, [-3], {"killed": 1, "scalar": 1, "dbfail": 1, "abort": 1, "total": 4}, {}),
+        (1, [-3], {"killed": 1, "mce_logged": 1, "bios_co_tuned": 1, "sleep": 1, "total": 4}, {}),
+        (1, [0], {"false_fail": 1, "dbfail": 2, "abort": 1, "total": 4}, {}),
+        (2, [-3, -2], {"killed_stored": 1, "total": 1}, {}),
+        (2, [-3, -2], {"outside": 1, "crash_mce_away": 1, "total": 2}, {}),
+        (1, [-3], {"outside": 1, "validate": 1, "validate_told": 1, "total": 3}, {}),
+        (1, [-3], {"outside": 1, "mce_logged": 1, "kernel": 1, "total": 3}, {}),
+        (1, [-7], {"crash_committed": 1, "total": 1}, {"max_offset": -10}),
+        (2, [-3, -2], {"crash_committed": 1, "total": 1}, {}),
+        (1, [-6], {"pause": 1, "mce_late": 1, "false_fail": 1, "total": 3}, {}),
+        (1, [-6], {"crash": 1, "pause": 1, "mce_late": 1, "false_fail": 1, "total": 4}, {}),
+        (2, [-3, -2], {"dbfail": 1, "mce_late": 1, "false_fail": 1, "total": 3}, {}),
+        (1, [-3], {"killed": 1, "read_fails": 1, "abort": 1, "crash": 1, "total": 3}, {}),
+        (1, [-3], {"outside": 1, "killed": 1, "read_fails": 1, "total": 3}, {}),
     ],
 )
 @pytest.mark.req("EXPLORER.inputs")
 def test_every_future_of_each_rare_scenario_comes_to_rest_and_breaks_no_rule(cores, edges, budget, cfg):
-    survey = explore(tiny(cores, edges, 2, **cfg), budget, cap=2_000_000)
+    survey = explore(tiny(cores, edges, 2, **cfg), budget, cap=3_000_000)
     assert set(survey.leaves) <= AT_REST
+
+
+@pytest.mark.req("SUSPECT.explorer", "EXPLORER.inputs")
+def test_every_future_of_two_suspects_on_a_cpu_with_a_core_at_stock_comes_to_rest_and_breaks_no_rule():
+    survey = explore(tiny(2, [-3, 0], 2), {"suspect": 2, "total": 2}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
 
 
 @pytest.mark.req("EXPLORER.inputs")
@@ -1454,7 +1709,7 @@ def recast(fake: Fake, kind: type[Fake]) -> Fake:
 
 @pytest.mark.req("EXPLORER.loops", "EXPLORER.parallel")
 def test_both_walks_fail_on_a_machine_that_loops_or_runs_on_by_itself():
-    for walk in (explore_in_one_process, explore):
+    for walk in (explore_in_one_process, functools.partial(explore_on_cores, processes=4)):
         with pytest.raises(Broken, match=r"a loop of the machine's own steps"):
             walk(recast(tiny(1, [-3]), StuckWorld), {"total": 0}, cap=100)
         with pytest.raises(Broken, match=f"the machine ran {LONGEST_RUN + 1} steps by itself"):
@@ -1464,9 +1719,9 @@ def test_both_walks_fail_on_a_machine_that_loops_or_runs_on_by_itself():
 @pytest.mark.req("EXPLORER.parallel")
 def test_a_walk_process_that_dies_or_cannot_send_a_state_ends_the_walk_with_its_reason():
     with pytest.raises(RuntimeError, match=r"walk process \d+ ended with code 3 before it reported"):
-        explore(recast(tiny(1, [-3]), DyingWorld), {"total": 0}, cap=100)
+        explore_on_cores(recast(tiny(1, [-3]), DyingWorld), {"total": 0}, cap=100, processes=4)
     with pytest.raises(RuntimeError, match=r"(?i)pickle"):
-        explore(recast(tiny(1, [-3]), UnpackableWorld), {"total": 0}, cap=100)
+        explore_on_cores(recast(tiny(1, [-3]), UnpackableWorld), {"total": 0}, cap=100, processes=4)
 
 
 @pytest.mark.req("EXPLORER.parallel")
@@ -1502,7 +1757,7 @@ def test_a_walk_holds_a_state_in_under_3_kib():
 def test_the_walk_on_every_core_finds_exactly_what_the_walk_in_one_process_finds():
     budget = {**ONE_OF_EACH, "total": 1}
     one = explore_in_one_process(tiny(2, [-6, -1]), budget, cap=2_000_000)
-    every = explore(tiny(2, [-6, -1]), budget, cap=2_000_000)
+    every = explore_on_cores(tiny(2, [-6, -1]), budget, cap=2_000_000, processes=4)
     assert every == one
     assert one.states > 1000
     assert one.own_steps > 1000
@@ -1510,9 +1765,28 @@ def test_the_walk_on_every_core_finds_exactly_what_the_walk_in_one_process_finds
 
 
 @pytest.mark.req("EXPLORER.parallel")
+def test_a_walk_that_finds_every_slot_taken_walks_in_its_own_process_at_once(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    cores = len(os.sched_getaffinity(0))
+    taken = [
+        (tmp_path / f"corecycler-walk-{index}.lock").open("a")
+        for index in range(cores // min(cores, PROCESSES_PER_WALK))
+    ]
+    budget = {"crash": 1, "total": 1}
+    try:
+        for handle in taken:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        alone = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
+    finally:
+        for handle in taken:
+            handle.close()
+    assert alone == explore_in_one_process(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
+
+
+@pytest.mark.req("EXPLORER.parallel")
 def test_the_walk_on_every_core_stops_where_the_walk_in_one_process_stops():
     budget = {**ONE_OF_EACH, "total": 1}
-    for walk in (explore_in_one_process, explore):
+    for walk in (explore_in_one_process, functools.partial(explore_on_cores, processes=4)):
         with pytest.raises(Broken, match="more than 500 reachable states"):
             walk(tiny(2, [-6, -1]), budget, cap=500)
 
@@ -1550,7 +1824,7 @@ def test_every_future_of_a_tiny_cpu_ends_completed_or_quarantined_and_breaks_no_
 ):
     fake = tiny(cores, edges, domains)
     fake.stacks = stacks
-    survey = explore(fake, {**ONE_OF_EACH, "total": total}, cap=2_000_000)
+    survey = explore(fake, {**ONE_OF_EACH, "total": total}, cap=3_000_000)
     assert survey.states > 100
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
@@ -1600,11 +1874,20 @@ def test_every_future_of_a_cpu_whose_memory_load_fails_a_core_at_stock_comes_to_
     assert set(survey.leaves) <= AT_REST
 
 
-@pytest.mark.parametrize("fault", ["false_fail", "unblamed", "dbfail", "crash"])
+@pytest.mark.parametrize("faults", [("false_fail",), ("unblamed",), ("crash",), ("false_fail", "dbfail")])
 @pytest.mark.req("SOAK.bisect.explorer")
-def test_every_future_of_an_unnamed_soak_failure_bisects_it_and_completes_short_of_the_failed_vector(fault):
-    survey = explore(tiny(2, [-3, -2], 2), {fault: 1, "total": 1}, cap=2_000_000)
+def test_every_future_of_an_unnamed_soak_failure_bisects_it_and_completes_short_of_the_failed_vector(faults):
+    budget = {**dict.fromkeys(faults, 1), "total": len(faults)}
+    survey = explore(tiny(2, [-3, -2], 2), budget, cap=2_000_000)
     assert Stage.SOAK in survey.bisected
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+
+
+@pytest.mark.req("SOAK.bisect.explorer", "VERDICT.47")
+def test_no_future_of_a_database_failure_alone_bisects_a_result_that_was_no_failure():
+    survey = explore(tiny(2, [-3, -2], 2), {"dbfail": 1, "total": 1}, cap=2_000_000)
+    assert survey.bisected == set()
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
 
@@ -1669,7 +1952,7 @@ def test_no_dead_boot_after_the_stock_slot_of_a_live1_begun_bisection_moves_a_co
     assert "completed" in survey.leaves
 
 
-@pytest.mark.req("L12.failed.explorer")
+@pytest.mark.req("L12.failed.explorer", "L12.window.explorer")
 def test_no_future_tightens_at_or_past_an_all_core_vector_whose_failure_was_a_one_off():
     survey = explore(tiny(2, [-4, -3], 2), {"false_fail": 1, "total": 1}, cap=2_000_000)
     assert {Stage.STEADY, Stage.TRANSIENT} <= survey.tightened_after_one_off
@@ -1727,6 +2010,81 @@ def test_every_future_of_a_validation_with_two_faults_left_completes_owing_nothi
     assert "completed" in survey.leaves
 
 
+def completed_parent(cores: int = 2, edges: tuple[int, ...] = (-3, -2), **cfg) -> Fake:
+    fake = tiny(cores, list(edges), 2, **cfg)
+    run_to_rest(fake, 10_000)
+    assert fake.db.status == "completed"
+    return fake
+
+
+def proving(fake: Fake) -> Fake:
+    act(fake, "both")
+    assert fake.state.lifecycle is Lifecycle.RUNNING
+    return fake
+
+
+@pytest.mark.parametrize(
+    ("budget", "started"),
+    [
+        pytest.param({**ONE_OF_EACH, "total": 1}, True, id="every routine fault while it proves"),
+        pytest.param({"refuse": 1, "pause": 1, "crash": 1, "total": 2}, True, id="a refused Shaper write"),
+        pytest.param({"shaper": 1, "pause": 1, "crash": 1, "total": 2}, True, id="another tool moves the Shaper"),
+        pytest.param(
+            {"validate": 1, "kernel": 1, "abort": 1, "shaper": 1, "total": 3}, True, id="its table validated again"
+        ),
+        pytest.param(
+            {"setup": 1, "kernel": 1, "pause": 1, "continue": 1, "restart": 1, "total": 3},
+            True,
+            id="carried onto a new setup",
+        ),
+        pytest.param({"crash": 3, "total": 3}, True, id="three dead boots"),
+        pytest.param({"killed": 1, "shaper": 1, "setup": 1, "total": 2}, True, id="its driver killed in this boot"),
+        pytest.param({"both": 2, "pause": 1, "abort": 1, "total": 3}, True, id="a start over a held or ended one"),
+        pytest.param({"both": 1, "lie": 1, "total": 2}, False, id="a lie told at its start"),
+        pytest.param(
+            {"both": 1, "shaper": 1, "profile": 1, "setup": 1, "co_range_unknown": 1, "total": 2},
+            False,
+            id="a parent whose setup moved",
+        ),
+    ],
+)
+@pytest.mark.req("A2.both.explorer")
+def test_every_future_of_a_both_session_comes_to_rest_and_breaks_no_rule(budget, started):
+    fake = completed_parent()
+    if started:
+        proving(fake)
+    survey = explore(fake, budget, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+
+
+@pytest.mark.parametrize(
+    ("cores", "edges", "cfg", "shaper"),
+    [
+        pytest.param(2, (-3, -2), {}, NO_SHAPER, id="a CPU without a Curve Shaper"),
+        pytest.param(3, (-3, 0, -2), {"selected": (0, 1)}, SHAPER_ZERO, id="a parent that left a core out"),
+    ],
+)
+@pytest.mark.req("A2.both.explorer")
+def test_every_future_of_a_both_start_on_a_parent_it_cannot_prove_comes_to_rest(cores, edges, cfg, shaper):
+    fake = completed_parent(cores, edges, **cfg)
+    fake.setup = tuple(sorted({**dict(fake.setup), "curve_shaper": shaper}.items()))
+    survey = explore(fake, {"both": 1, "total": 1}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert survey.taken["both"] > 0
+
+
+@pytest.mark.req("L30.e.moved")
+@pytest.mark.parametrize("moved", ["kernel", "profile", "fact_unread"])
+def test_no_future_of_a_validation_aborted_on_a_moved_setup_sends_its_values_onto_it(moved):
+    fake = tiny(2, [-3, -2], 2)
+    run_to_rest(fake, 10_000)
+    survey = explore(fake, {moved: 1, "validate": 1, "abort": 1, "pause": 1, "total": 3}, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+    assert survey.taken["abort"] > 0
+
+
 @pytest.mark.req("KERNEL.explorer")
 def test_no_future_runs_a_test_on_a_setup_changed_while_the_session_was_away():
     budget = {"setup": 2, "kernel": 1, "pause": 2, "crash": 1, "close": 1, "abort": 1, "validate": 1, "total": 2}
@@ -1743,6 +2101,23 @@ def test_a_session_continued_or_restarted_on_a_new_setup_never_runs_its_parent_a
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
     assert survey.by_itself > 0
+
+
+@pytest.mark.req("L24.reproof.explorer", "L05.explorer")
+@pytest.mark.parametrize(
+    "budget",
+    [
+        *(pytest.param({"pause": 1, move: 1, "continue": 1, "total": 3}, id=move) for move in SETUP_MOVES),
+        pytest.param({"pause": 1, "ppt": 1, "kernel": 1, "continue": 1, "total": 4}, id="ppt and a kernel"),
+        pytest.param({"pause": 1, "topology": 1, "scalar": 1, "continue": 1, "total": 4}, id="layout and scalar"),
+        pytest.param({"ppt": 1, "validate": 1, "continue": 1, "total": 3}, id="ppt under a validation"),
+    ],
+)
+def test_every_future_continued_on_a_moved_fact_completes_only_on_proof_the_fact_leaves_standing(budget):
+    survey = explore(tiny(1, [-3], 2), budget, cap=2_000_000)
+    assert set(survey.leaves) <= AT_REST
+    assert "completed" in survey.leaves
+    assert survey.taken["continue"] > 0
 
 
 @pytest.mark.req("KERNEL.explorer")
@@ -1768,10 +2143,23 @@ def test_no_future_resumes_over_a_co_another_tool_wrote_while_the_session_was_pa
     assert "completed" in survey.leaves
 
 
-@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage")
-def test_every_future_of_a_quarantined_session_re_engaged_on_proven_ground_reaches_a_rest():
+def survived_a_walk_value(fake: Fake) -> bool:
+    return any(value for _, values in fake.proven_newest_first() for value in values)
+
+
+def at_the_first_test(fake: Fake) -> bool:
+    return fake.worker is not None
+
+
+@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage", "L18.d.8.reengage.proof", "L05.explorer")
+@pytest.mark.parametrize(
+    ("until", "said"),
+    [(survived_a_walk_value, "(backed off from "), (at_the_first_test, " from stock")],
+    ids=["a walk value only survived", "nothing survived"],
+)
+def test_every_future_of_a_quarantined_session_re_engaged_on_proven_ground_reaches_a_rest(until, said):
     fake = tiny(2, [-6, -4], 2, max_offset=-6, starts=((0, -5), (1, -5)))
-    while not any(value for _, values in fake.proven_newest_first() for value in values):
+    while not until(fake):
         assert fake.progress()
     for _ in range(QUARANTINE_STREAK):
         while fake.worker is None:
@@ -1781,7 +2169,7 @@ def test_every_future_of_a_quarantined_session_re_engaged_on_proven_ground_reach
     assert fake.state.lifecycle is Lifecycle.QUARANTINED
     probe = clone(fake)
     act(probe, "reengage")
-    assert any(line.endswith("(proven)") or "(proven)," in line for line in probe.log)
+    assert any(line.startswith("reengaged: ") and said in line for line in probe.log)
     survey = explore(fake, {"crash": 1, "reengage": 1, "press": 1, "total": 2}, cap=2_000_000)
     assert set(survey.leaves) <= AT_REST
     assert survey.taken["reengage"] > 0
@@ -1816,6 +2204,18 @@ def test_an_outside_write_while_running_is_caught_before_the_next_test():
     survey = explore(tiny(2, [-3, -2], 2), {"outside": 2, "pause": 1, "total": 2}, cap=2_000_000)
     assert set(survey.leaves) <= AT_REST
     assert "completed" in survey.leaves
+
+
+def test_the_walk_offers_an_outside_write_to_a_paused_session_only_while_a_resume_is_left():
+    fake = tiny(3, [-4, 0, -2], 2)
+    budget = {"crash": 2, "dbfail": 1, "profile": 2, "setup": 2, "outside": 1, "total": 3}
+    for move in ("profile", "fire", "resume", "crash", "resume", "resume"):
+        offered = dict(moves(fake, budget))
+        assert move in offered, f"the walk does not offer {move} here, only {sorted(offered)}"
+        act(fake, move)
+        budget = offered[move]
+    assert (fake.state.pause.reason, budget.get("resume", USER_RESUMES)) == (PauseReason.SETUP_CHANGED, 0)
+    assert "outside" not in dict(moves(fake, budget))
 
 
 @pytest.mark.slow

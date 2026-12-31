@@ -1,8 +1,11 @@
-"""DIMM and memory monitoring — dmidecode + SPD5118 hwmon."""
+"""DIMM and memory monitoring — dmidecode + SPD5118 hwmon.
+
+The DDR5 SPD offsets and checksum follow JESD400-5 as memtest86+ (system/spd.c) and illumos libjedec (spd_ddr5.h)
+implement it: a CRC16 with polynomial 0x1021 and start value 0 over bytes 0 to 509, stored low byte first at 510.
+"""
 
 from __future__ import annotations
 
-import logging
 import re
 import struct
 import subprocess
@@ -10,8 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from corecycler.config import tools
-
-log = logging.getLogger(__name__)
 
 HWMON_BASE = Path("/sys/class/hwmon")
 
@@ -40,6 +41,23 @@ class DIMMInfo:
 
 DDR5_ROUNDING_TOLERANCE_PS = 30
 SPD_DRAM_TYPE_DDR5 = 0x12
+SPD_BASE_BYTES = 48
+SPD_BASE_TIMINGS = (
+    ("tCK", 20),
+    ("tAA", 30),
+    ("tRCD", 32),
+    ("tRP", 34),
+    ("tRAS", 36),
+    ("tRC", 38),
+    ("tWR", 40),
+    ("tRFC1", 42),
+    ("tRFCsb", 46),
+)
+SPD_NOT_DDR5 = "not read as DDR5"
+SPD_CRC_COVERS = 510
+SPD_CHECKSUM_OK = "ok"
+SPD_CHECKSUM_MISMATCH = "mismatch"
+SPD_CHECKSUM_UNCHECKED = "not checked"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,39 +75,52 @@ class SPDTimingData:
     tRFC1_ns: int = 0
     tRFCsb_ns: int = 0
     source: str = ""
+    checksum: str = SPD_CHECKSUM_UNCHECKED
 
 
-def decode_spd_timings(data: bytes, source: str = "") -> SPDTimingData | None:
-    """Decode DDR5 SPD primary and secondary timings from raw EEPROM bytes.
+def spd_crc16(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return crc
 
-    Returns None if data is too short, not DDR5, or has zero clock period.
-    """
-    if len(data) < 48:
-        return None
+
+def spd_checksum(data: bytes) -> str:
+    """Whether a DDR5 SPD image holds the CRC of its first 510 bytes; an image too short to hold it is not checked."""
+    if len(data) < SPD_CRC_COVERS + 2:
+        return SPD_CHECKSUM_UNCHECKED
+    stored = data[SPD_CRC_COVERS] | data[SPD_CRC_COVERS + 1] << 8
+    return SPD_CHECKSUM_OK if spd_crc16(data[:SPD_CRC_COVERS]) == stored else SPD_CHECKSUM_MISMATCH
+
+
+def decode_spd_timings(data: bytes, source: str = "") -> SPDTimingData | str:
+    """DDR5 base timings from raw SPD bytes with the state of their checksum, or why they are not decoded."""
+    if len(data) < SPD_BASE_BYTES:
+        return f"{len(data)} of {SPD_BASE_BYTES} bytes read"
     if data[2] != SPD_DRAM_TYPE_DDR5:
-        return None
+        return SPD_NOT_DDR5
+    raw = {name: struct.unpack_from("<H", data, offset)[0] for name, offset in SPD_BASE_TIMINGS}
+    zero = next((name for name, value in raw.items() if value == 0), None)
+    if zero is not None:
+        return f"{zero} reads 0"
 
-    tCK_ps = struct.unpack_from("<H", data, 20)[0]
-    if tCK_ps == 0:
-        return None
-
+    tCK_ps = raw["tCK"]
     freq_mt = int((1.0 / tCK_ps * 2e6 + 50) / 100) * 100
 
     def _ps_to_ck(ps_val: int) -> int:
         return (ps_val + tCK_ps - DDR5_ROUNDING_TOLERANCE_PS) // tCK_ps
 
-    tCL = _ps_to_ck(struct.unpack_from("<H", data, 30)[0])
+    tCL = _ps_to_ck(raw["tAA"])  # equivalent-mutant(revert hunk): read at its offset once more, it is the same number
     tCL += tCL % 2
-    tRCD = _ps_to_ck(struct.unpack_from("<H", data, 32)[0])
-    tRP = _ps_to_ck(struct.unpack_from("<H", data, 34)[0])
-    tRAS = _ps_to_ck(struct.unpack_from("<H", data, 36)[0])
-    tRC = _ps_to_ck(struct.unpack_from("<H", data, 38)[0])
-
-    tWR_ps = struct.unpack_from("<H", data, 40)[0]
-    tWR_ns = tWR_ps / 1000.0
-
-    tRFC1_ns = struct.unpack_from("<H", data, 42)[0]
-    tRFCsb_ns = struct.unpack_from("<H", data, 46)[0]
+    tRCD = _ps_to_ck(raw["tRCD"])
+    tRP = _ps_to_ck(raw["tRP"])
+    tRAS = _ps_to_ck(raw["tRAS"])
+    tRC = _ps_to_ck(raw["tRC"])
+    tWR_ns = raw["tWR"] / 1000.0
+    tRFC1_ns = raw["tRFC1"]
+    tRFCsb_ns = raw["tRFCsb"]
 
     return SPDTimingData(
         tCK_ps=tCK_ps,
@@ -103,6 +134,7 @@ def decode_spd_timings(data: bytes, source: str = "") -> SPDTimingData | None:
         tRFC1_ns=tRFC1_ns,
         tRFCsb_ns=tRFCsb_ns,
         source=source,
+        checksum=spd_checksum(data),
     )
 
 
@@ -227,15 +259,36 @@ def _spd_temperature(path: Path) -> float | None:
     return temp_c if low <= temp_c <= high else None
 
 
+SPD_NO_EEPROM = "no EEPROM exposed"
+SPD_UNREADABLE = "EEPROM not readable"
+
+
+def _spd_eeprom(hwmon_dir: Path) -> Path | None:
+    try:
+        eeprom = (hwmon_dir / "device").resolve() / "eeprom"
+    except OSError:
+        return None
+    return eeprom if eeprom.exists() else None
+
+
+def _base_timings(address: str, eeprom: Path | None) -> SPDTimingData | str:
+    if eeprom is None:
+        return SPD_NO_EEPROM
+    try:
+        data = eeprom.read_bytes()
+    except OSError as error:
+        return f"{SPD_UNREADABLE}: {error.strerror}"
+    return decode_spd_timings(data, source=address)
+
+
 class SPD5118Reader:
     """Read DDR5 DIMM temperatures from SPD5118 hwmon devices."""
 
     def __init__(self, hwmon_base: Path = HWMON_BASE) -> None:
         self._devices: list[Path] = []
         self.addresses: list[str] = []
-        self._eeproms: list[tuple[str, Path]] = []
-        self._spd_timings: SPDTimingData | None = None
-        self._spd_loaded: bool = False
+        self._eeproms: list[Path | None] = []
+        self._spd_modules: list[tuple[str, SPDTimingData | str]] | None = None
         self._scan(hwmon_base)
 
     def _scan(self, hwmon_base: Path) -> None:
@@ -252,36 +305,24 @@ class SPD5118Reader:
         for address, hwmon_dir in sorted(found):
             self._devices.append(hwmon_dir)
             self.addresses.append(address)
-            try:
-                eeprom_path = (hwmon_dir / "device").resolve() / "eeprom"
-            except OSError:
-                continue
-            if eeprom_path.exists():
-                self._eeproms.append((address, eeprom_path))
+            self._eeproms.append(_spd_eeprom(hwmon_dir))
 
     @property
-    def spd_timings(self) -> SPDTimingData | None:
-        """DDR5 timing data from first available EEPROM. Cached at first access."""
-        if self._spd_loaded:
-            return self._spd_timings
-        self._spd_loaded = True
-        for address, eeprom_path in self._eeproms:
-            try:
-                data = eeprom_path.read_bytes()
-                result = decode_spd_timings(data, source=address)
-                if result is not None:
-                    self._spd_timings = result
-                    return self._spd_timings
-            except OSError:
-                log.debug("Failed to read SPD EEPROM: %s", eeprom_path)
-        return None
+    def spd_modules(self) -> list[tuple[str, SPDTimingData | str]]:
+        """Each SPD5118 device in address order with its DDR5 base timings, or why they are unread. Read once."""
+        if self._spd_modules is None:
+            self._spd_modules = [
+                (address, _base_timings(address, eeprom))
+                for address, eeprom in zip(
+                    self.addresses,
+                    self._eeproms,
+                    strict=True,  # equivalent-mutant: each address is kept with its EEPROM
+                )
+            ]
+        return self._spd_modules
 
     def is_available(self) -> bool:
         return len(self._devices) > 0
-
-    @property
-    def eeprom_count(self) -> int:
-        return len(self._eeproms)
 
     def read_temperatures(self) -> list[float | None]:
         """One reading per SPD5118 device, in device order (Celsius); None where it could not be read."""

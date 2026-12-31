@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING
 from corecycler.config.paths import resolve_work_dir
 from corecycler.engine import detector as kernel
 from corecycler.engine import execution
-from corecycler.engine.backends.base import LaneSignal, Outcome, OutcomeKind, StressResult
-from corecycler.engine.detector import ErrorDetector, KernelEvent
+from corecycler.engine.backends.base import LaneSignal, Outcome, OutcomeKind, StressResult, joint_verdict
+from corecycler.engine.detector import CoreMachineCheck, ErrorDetector, KernelEvent
 from corecycler.engine.execution import Lane, SuperviseHooks, Supervisor, ThermalWatch
 from corecycler.monitor.hwmon import Sensors
 
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 LATE_RECORDS = "late machine checks"
+STATE_OF: dict[bool | None, str] = {True: "passed", False: "failed", None: "unjudged"}
 
 
 class TestState(Enum):
@@ -40,9 +41,12 @@ class TestState(Enum):
 
 @dataclass(slots=True)
 class CoreTestStatus:
+    """A core as it is now, `state` being "testing" while its test runs, and what its finished rounds say `so_far`."""
+
     core_id: int
     ccd: int | None = None
     state: str = "pending"
+    so_far: str = "pending"
     iterations: int = 0
     errors: int = 0
     last_error: str | None = None
@@ -90,16 +94,22 @@ class CoreScheduler:
 
         self.state = TestState.IDLE
         self.results: dict[int, list[StressResult]] = {}
-        self.observed_mce: list[KernelEvent] = []
+        self.observed: list[KernelEvent] = []
         self.core_status: dict[int, CoreTestStatus] = {}
+        self._core_of = {cpu: core.core_id for core in topology.cores.values() for cpu in core.logical_cpus}
+        self._verdicts: dict[int, list[bool | None]] = {}
+        self._named_beside: set[int | None] = set()
         self._current_core: int | None = None
         self._current_cycle: int = 0
+        self._core_started: float
         self._stop_event = threading.Event()
         self._thermal = ThermalWatch.for_config(scheduler_config)
         self._sensors = Sensors()
 
         self.on_core_start: list = []
         self.on_core_finish: list = []
+        self.on_core_found: list = []
+        self.on_note: list = []
         self.on_status_update: list = []
         self.on_cycle_complete: list = []
         self.on_test_complete: list = []
@@ -124,15 +134,19 @@ class CoreScheduler:
         return sorted(self.topology.cores.keys())
 
     def run(self) -> dict[int, list[StressResult]]:
-        """Run the full test cycle. Blocks until complete. Use run_async() for GUI."""
+        """Run every round over every chosen core. Blocks until the last is done or a stop."""
         self.state = TestState.RUNNING
-        self._stop_event.clear()
-        self.observed_mce = []
         self.detector.reset()
+        with kernel.hand_run_mce_poll(self._note, self._stop_event.wait):
+            return self._run_rounds()
+
+    def _run_rounds(self) -> dict[int, list[StressResult]]:
         self._thermal = ThermalWatch.for_config(self.config)
 
         cores = self._get_test_cores()
         try:
+            for event in self.detector.read_new(final=True).events:
+                self._note(f"before the run: {event.message}")
             for cycle in range(self.config.cycle_count):
                 self._current_cycle = cycle
                 if self._stop_event.is_set():
@@ -141,15 +155,17 @@ class CoreScheduler:
                     if self._stop_event.is_set():
                         break
                     self._test_core(core_id, cycle)
-                    if self.config.idle_between_cores > 0 and not self._stop_event.is_set():
-                        self._idle_phase(core_id, self.config.idle_between_cores, "inter-core idle")
-                for cb in self.on_cycle_complete:
-                    cb(cycle)
+                if all(len(self.results[core_id]) > cycle for core_id in cores):
+                    for cb in self.on_cycle_complete:
+                        cb(cycle)
         finally:
             self.detector.close()
             self.state = TestState.FINISHED
+            for status in self.core_status.values():
+                if status.state == "testing":
+                    self._settle(status)
             for cb in self.on_test_complete:
-                cb(self.results)
+                cb({core_id: status.so_far for core_id, status in self.core_status.items()})
         return self.results
 
     def stop(self) -> None:
@@ -169,7 +185,7 @@ class CoreScheduler:
             thermal=self._thermal,
             sensors=self._sensors.read,
             stop_event=self._stop_event,
-            observed=self.observed_mce,
+            observed=self.observed,
             settle_s=0.0,
             poll_interval=self.config.poll_interval,
             stall_timeout=stall_timeout or self.config.stall_timeout,
@@ -181,13 +197,22 @@ class CoreScheduler:
             ),
         )
 
-    def _hook_status(self, core_id: int, elapsed: float) -> None:
+    def _note(self, text: str) -> None:
+        log.info("%s", text)
+        for cb in self.on_note:
+            cb(text)
+
+    def _tell(self, status: CoreTestStatus) -> None:
+        for cb in self.on_status_update:
+            cb(status.core_id, status)
+
+    def _hook_status(self, core_id: int, _since_launch: float) -> None:
+        self._charge_other_cores()
         status = self.core_status.get(core_id)
         if status is None:
             return
-        status.elapsed_seconds = elapsed
-        for cb in self.on_status_update:
-            cb(core_id, status)
+        status.elapsed_seconds = time.monotonic() - self._core_started
+        self._tell(status)
 
     def _hook_stall(self, core_id: int) -> None:
         log.warning("Stall detected on core %d: near-zero usage", core_id)
@@ -204,26 +229,40 @@ class CoreScheduler:
             cb(temperature)
 
     def _set_phase(self, core_id: int, phase: str) -> None:
-        status = self.core_status.get(core_id)
-        if status:
-            status.current_phase = phase
+        if self._stop_event.is_set():
+            return
+        status = self.core_status[core_id]
+        status.current_phase = phase
         for cb in self.on_phase_change:
             cb(core_id, phase)
+        self._tell(status)
+
+    def _settle(self, status: CoreTestStatus) -> None:
+        status.state = status.so_far
+        status.current_phase = ""
+        self._tell(status)
+
+    def _ends_run(self, outcome: Outcome) -> bool:
+        return outcome.kind is OutcomeKind.ENVIRONMENT or (self.config.stop_on_error and outcome is not Outcome.PASS)
 
     def _lane_for(self, core_id: int) -> Lane | None:
         core_info = self.topology.cores.get(core_id)
         if not core_info or not core_info.logical_cpus:
             return None
+        cpus = tuple(core_info.logical_cpus)
         return Lane(
             core_id=core_id,
-            cpus=tuple(core_info.logical_cpus[: self._requested_threads]),
+            cpus=cpus[: self._requested_threads],
             work_dir=self.work_dir / f"core_{core_id}",
+            shares_core=cpus[self._requested_threads :],
         )
 
     def _test_core(self, core_id: int, cycle: int) -> None:
         self._current_core = core_id
+        self._named_beside.clear()
         status = self.core_status[core_id]
         status.state = "testing"
+        status.elapsed_seconds = 0.0
         for cb in self.on_core_start:
             cb(core_id, cycle)
 
@@ -232,37 +271,84 @@ class CoreScheduler:
             status.state = "skipped"
             return
 
-        start_time = time.monotonic()
+        self._core_started = time.monotonic()
         self._set_phase(core_id, "stress")
         supervisor = self._supervisor(f"stress (CPU {lane.cpu_list})")
-        result = supervisor.run([lane], self.stress_config, float(self.config.seconds_per_core))[core_id]
+        result = self._load(supervisor, lane, float(self.config.seconds_per_core))
         if result.passed and self.config.variable_load:
-            result = self._run_variable_load(lane, self.config.seconds_per_core / 3.0)
+            varied = self._run_variable_load(lane, self.config.seconds_per_core / 3.0)
+            result = result if varied.passed else varied
         if result.passed and self.config.idle_stability_test > 0:
             result = self._run_idle_stability(core_id, result)
-        if result.passed:
-            result = self._late_records(core_id, result)
+        if result.verdict is not False and result.outcome is not Outcome.CUT_SHORT:
+            result = self._check_the_log(core_id, result)
         if result.outcome is Outcome.CUT_SHORT:
             log.info("core %d: %s", core_id, result.detail)
-            status.state = "pending"
-            status.current_phase = ""
+            self._settle(status)
             return
+
+        status.elapsed_seconds = time.monotonic() - self._core_started
         if not result.passed:
-            status.errors += 1
-            status.last_error = result.detail
+            self._finish(status, result)
+        found = None
+        if self.config.idle_between_cores > 0 and not self._ends_run(result.outcome):
+            found = self._watch_idle(core_id, self.config.idle_between_cores, "inter-core idle", self._thermal)
+        if result.passed:
+            self._finish(status, _with(result, found))
+        elif found is not None and not _unread_twice(result, found):
+            self._found(core_id, found)
+        else:
+            self._settle(status)
 
-        elapsed = time.monotonic() - start_time
-        status.elapsed_seconds = elapsed
+    def _finish(self, status: CoreTestStatus, result: StressResult) -> None:
+        """End the core's round with its result."""
         status.iterations += 1
-        status.state = "passed" if result.passed else "failed"
-        status.current_phase = ""
-        result = replace(result, duration_seconds=elapsed, iterations_completed=status.iterations)
-        if not result.passed and (self.config.stop_on_error or result.outcome.kind is OutcomeKind.ENVIRONMENT):
-            self._stop_event.set()
-
-        self.results[core_id].append(result)
+        result = replace(result, duration_seconds=status.elapsed_seconds, iterations_completed=status.iterations)
+        self.results[status.core_id].append(result)
+        self._count(status, result)
         for cb in self.on_core_finish:
-            cb(core_id, result)
+            cb(status.core_id, result)
+
+    def _found(self, core_id: int, found: LaneSignal) -> None:
+        """Tell what showed about a core beside its rounds: it weighs like a round's result and ends none."""
+        if core_id not in self.core_status:
+            self.core_status[core_id] = CoreTestStatus(core_id=core_id, ccd=self.topology.cores[core_id].ccd)
+        said = StressResult(core_id=core_id, outcome=found.outcome, detail=found.text, duration_seconds=0.0)
+        self._count(self.core_status[core_id], said)
+        for cb in self.on_core_found:
+            cb(core_id, said)
+
+    def _count(self, status: CoreTestStatus, said: StressResult) -> None:
+        if not said.passed:
+            status.last_error = said.detail
+        if said.verdict is False:
+            status.errors += 1
+        verdicts = self._verdicts.setdefault(status.core_id, [])
+        verdicts.append(said.verdict)
+        status.so_far = STATE_OF[joint_verdict(verdicts)]
+        if self._ends_run(said.outcome):
+            self._stop_event.set()
+        self._settle(status)
+
+    def _charge_other_cores(self) -> None:
+        """Fail each core a machine check named while another was tested, once in that core's test."""
+        events = [event for event in self.observed if isinstance(event, CoreMachineCheck)]
+        self.observed.clear()
+        for event in events:
+            named = self._core_of.get(event.cpu)
+            if named == self._current_core or named in self._named_beside:
+                continue
+            self._named_beside.add(named)
+            if named is None:
+                self._note(f"machine check on CPU {event.cpu}, which no core of the topology has: {event.message}")
+                continue
+            text = f"machine check while core {self._current_core} was tested: {event.message}"
+            self._found(named, LaneSignal(Outcome.OWN_CORE_MCE, text))
+
+    def _load(self, supervisor: Supervisor, lane: Lane, duration: float) -> StressResult:
+        result = supervisor.run([lane], self.stress_config, duration)[lane.core_id]
+        self._charge_other_cores()
+        return result
 
     def _run_variable_load(self, lane: Lane, total_duration: float) -> StressResult:
         self._set_phase(lane.core_id, "variable load")
@@ -278,20 +364,11 @@ class CoreScheduler:
                 if segment < interval:
                     break
                 launched = True
-                result = supervisor.run([lane], self.stress_config, segment)[lane.core_id]
+                result = self._load(supervisor, lane, segment)
                 if not result.passed:
                     return result
             else:
-                idle = execution.watch_idle(
-                    cpus=lane.cpus,
-                    duration=segment,
-                    thermal=self._thermal,
-                    sensors=self._sensors.read,
-                    detector=self.detector,
-                    stop_event=self._stop_event,
-                    observed=self.observed_mce,
-                    phase="idle transition",
-                )
+                idle = self._idle(lane.core_id, segment, "idle transition", self._thermal)
                 if idle is not None:
                     return StressResult(
                         core_id=lane.core_id,
@@ -300,9 +377,6 @@ class CoreScheduler:
                         duration_seconds=time.monotonic() - start,
                     )
             load_on = not load_on
-            status = self.core_status.get(lane.core_id)
-            if status:
-                status.elapsed_seconds = time.monotonic() - start
         elapsed = time.monotonic() - start
         if self._stop_event.is_set():
             return _phase_cut(lane.core_id, "variable load", elapsed)
@@ -318,45 +392,53 @@ class CoreScheduler:
             )
         return StressResult(core_id=lane.core_id, outcome=Outcome.PASS, detail="", duration_seconds=elapsed)
 
-    def _late_records(self, core_id: int, passed: StressResult) -> StressResult:
-        found = self._watch_idle(core_id, kernel.mce_settle_s(), LATE_RECORDS)
-        if found is None:
-            return passed
-        return StressResult(core_id=core_id, outcome=found.outcome, detail=found.text, duration_seconds=0.0)
-
     def _run_idle_stability(self, core_id: int, passed: StressResult) -> StressResult:
         phase = "idle stability"
-        found = None if self._stop_event.is_set() else self._watch_idle(core_id, self.config.idle_stability_test, phase)
+        found = self._watch_idle(core_id, self.config.idle_stability_test, phase, self._thermal)
         if found is not None:
             return StressResult(core_id=core_id, outcome=found.outcome, detail=found.text, duration_seconds=0.0)
         if self._stop_event.is_set():
             return _phase_cut(core_id, phase, 0.0)
         return passed
 
-    def _idle_phase(self, core_id: int, duration: float, phase_name: str) -> None:
-        found = self._watch_idle(core_id, duration, phase_name)
-        if found is not None:
-            status = self.core_status.get(core_id)
-            if status:
-                status.errors += 1
-                status.last_error = found.text
-            if self.config.stop_on_error or found.outcome.kind is OutcomeKind.ENVIRONMENT:
-                self._stop_event.set()
+    def _check_the_log(self, core_id: int, result: StressResult) -> StressResult:
+        """The result once the kernel log was read one poll after the core's last load. Nothing loads the CPU any more,
+        so no heat ends this watch, and a pass needs all of it."""
+        found = self._watch_idle(core_id, kernel.mce_settle_s(), LATE_RECORDS, None)
+        if result.passed and found is None and self._stop_event.is_set():
+            return _phase_cut(core_id, LATE_RECORDS, 0.0)
+        return _with(result, found)
 
-    def _watch_idle(self, core_id: int, duration: float, phase_name: str) -> LaneSignal | None:
+    def _watch_idle(
+        self, core_id: int, duration: float, phase_name: str, thermal: ThermalWatch | None
+    ) -> LaneSignal | None:
         self._set_phase(core_id, phase_name)
-        core_info = self.topology.cores.get(core_id)
-        cpus = tuple(core_info.logical_cpus) if core_info else ()
+        return self._idle(core_id, duration, phase_name, thermal)
+
+    def _idle(self, core_id: int, duration: float, phase_name: str, thermal: ThermalWatch | None) -> LaneSignal | None:
         return execution.watch_idle(
-            cpus=cpus,
+            cpus=tuple(self.topology.cores[core_id].logical_cpus),
             duration=duration,
-            thermal=self._thermal,
+            thermal=thermal,
             sensors=self._sensors.read,
             detector=self.detector,
             stop_event=self._stop_event,
-            observed=self.observed_mce,
+            observed=self.observed,
+            on_read=self._charge_other_cores,
             phase=phase_name,
         )
+
+
+def _unread_twice(result: StressResult, found: LaneSignal) -> bool:
+    return found.outcome is result.outcome is Outcome.UNVERIFIED
+
+
+def _with(result: StressResult, found: LaneSignal | None) -> StressResult:
+    """The result with what a later watch of the same core found: the stronger of the two decides and both are told."""
+    if found is None or _unread_twice(result, found):
+        return result
+    both = sorted(((result.outcome, result.detail), (found.outcome, found.text)), key=lambda told: told[0].rank)
+    return replace(result, outcome=both[0][0], detail="; also: ".join(text for _, text in both if text))
 
 
 def _phase_cut(core_id: int, phase: str, duration: float) -> StressResult:

@@ -82,13 +82,13 @@ class TestBoostLimit:
 
 class TestSystemStateReads:
     def _drv(self, tmp_path):
-        return RyzenSMU(get_commands(CPUGeneration.ZEN5_GRANITE_RIDGE), tmp_path)
+        return RyzenSMU(get_commands(CPUGeneration.ZEN5_GRANITE_RIDGE), tmp_path, writes=True)
 
     def test_get_pbo_scalar_none_on_failed_read(self, tmp_path):
         assert self._drv(tmp_path).get_pbo_scalar() is None
 
     def test_get_fastest_core_none_on_failed_read(self, tmp_path):
-        vermeer = RyzenSMU(get_commands(CPUGeneration.ZEN3_VERMEER), tmp_path)
+        vermeer = RyzenSMU(get_commands(CPUGeneration.ZEN3_VERMEER), tmp_path, writes=True)
         assert vermeer.get_fastest_core() is None
 
     def test_get_fastest_core_none_without_command(self, tmp_path):

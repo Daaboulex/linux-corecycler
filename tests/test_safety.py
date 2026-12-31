@@ -40,7 +40,7 @@ from corecycler.engine.detector import ErrorDetector
 from corecycler.engine.scheduler import CoreScheduler, SchedulerConfig, TestState
 from corecycler.engine.topology import CPUTopology, PhysicalCore
 from corecycler.smu.commands import CPUGeneration, encode_co_arg, get_commands
-from corecycler.smu.driver import RyzenSMU
+from corecycler.smu.driver import RyzenSMU, SMUResponse
 
 
 class TestSMUDriverSafety:
@@ -93,7 +93,8 @@ class TestCOBoundsChecking:
         (smu_dir / "rsmu_cmd").write_bytes(struct.pack("<I", 1))
         (smu_dir / "mp1_smu_cmd").write_bytes(struct.pack("<I", 1))
 
-        smu = RyzenSMU(cmds, smu_dir)
+        smu = RyzenSMU(cmds, smu_dir, writes=True)
+        smu._send_get_co = lambda arg: SMUResponse(success=True, args=(0,) * 6, raw=b"")
 
         with pytest.raises(ValueError, match="out of range"):
             smu.set_co_offset(0, min_val - 1)
@@ -114,7 +115,7 @@ class TestCOBoundsChecking:
         (smu_dir / "smu_args").write_bytes(struct.pack("<6I", 0, 0, 0, 0, 0, 0))
         (smu_dir / "rsmu_cmd").write_bytes(struct.pack("<I", 1))
 
-        smu = RyzenSMU(cmds, smu_dir)
+        smu = RyzenSMU(cmds, smu_dir, writes=True)
 
         with pytest.raises(ValueError):
             smu.set_co_offset(0, -1000)
@@ -325,3 +326,15 @@ class TestTopologySafety:
 
             topo = detect_topology()
             assert isinstance(topo, CPUTopology)
+
+
+def test_a_test_that_would_signal_every_process_sends_nothing_and_is_named(no_signal_to_every_process):
+    """Signal 0 only asks, so nothing is hurt here when the guard is missing."""
+    asked = [(os.kill, -1), (os.kill, 0), (os.kill, 1), (os.killpg, 0), (os.killpg, 1), (os.killpg, MagicMock().pid)]
+    for send, number in asked:
+        with pytest.raises(ProcessLookupError):
+            send(number, 0)
+    numbers = [number for _, number in asked]
+    assert no_signal_to_every_process == list(zip(["kill"] * 3 + ["killpg"] * 3, numbers, strict=True))
+    no_signal_to_every_process.clear()
+    os.kill(os.getpid(), 0)

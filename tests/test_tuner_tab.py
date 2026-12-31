@@ -16,17 +16,20 @@ import pytest
 if not hasattr(sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("tuner tab tests require real PySide6", allow_module_level=True)
 
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
+    QGridLayout,
     QLabel,
     QWidget,
 )
 
 from corecycler.cli import EXIT_PAUSED
+from corecycler.config import tools
 from corecycler.engine.topology import CPUTopology, PhysicalCore
 from corecycler.gui import tuner_tab as tt
 from corecycler.gui.style import stage_label
@@ -34,12 +37,13 @@ from corecycler.gui.widgets import spoken
 from corecycler.history.db import HistoryDB
 from corecycler.monitor.frequency import PowerState
 from corecycler.smu.writer_lock import co_writer
-from corecycler.tuner.live import config_from_json
+from corecycler.tuner.live import config_from_json, read_stored, split_of
 from corecycler.tuner.machine.session import config_problem
 from corecycler.tuner.machine.types import MachineConfig, Mode
 from corecycler.tuner.orders import Method
 from tests._machine import this_boot
 from tests._tuner_world import UNREADABLE_ROWS, save_machine_session
+from tests.test_cli import one_core, split_session
 
 CO_RANGE = (-50, 10)
 
@@ -289,7 +293,7 @@ def test_session_events_read_in_local_time(db, home, tmp_path):
     t.refresh()
     stamps = [event["timestamp"] for event in t._view.events]
     lines = t._events.toPlainText().splitlines()
-    assert lines[-1] == f"{format_local(stamps[-1])}  paused: user: paused by the owner"
+    assert lines[-1] == f"{format_local(stamps[-1])}  Paused: Asked by you: paused by the owner"
     assert all(stamp not in t._events.toPlainText() for stamp in stamps)
 
 
@@ -313,10 +317,31 @@ def test_a_paused_session_shows_its_cores_and_offers_resume(db, home, tmp_path):
     assert "paused by the owner" in t._events.toPlainText()
 
 
+@pytest.mark.req("RUN.live")
+def test_a_session_that_goes_on_tells_every_core_again_also_an_unchanged_one(db, home, tmp_path):
+    saved = save_machine_session(db, tmp_path, "paused")
+    every_core = [(r.core, r.value, r.phase.value) for r in saved.cores]
+    t = tab(db)
+    t.refresh()
+    infos = []
+    t.tuner_core_info.connect(lambda core, value, phase: infos.append((core, value, phase)))
+    t.refresh()
+    assert infos == []
+    with co_writer(record=True):
+        t.refresh()
+        t.refresh()
+        assert infos == every_core
+
+
 @pytest.mark.req("E6.B2.controls")
 def test_continue_and_restart_follow_a_setup_pause_only(db, home, tmp_path):
     saved = save_machine_session(db, tmp_path, "paused")
-    db.insert_tuner_event(saved.session_id, "setup_changed: bios was A, is now B", this_boot(), "paused")
+    db.insert_tuner_event(
+        saved.session_id,
+        "setup_changed: BIOS A to B. Put it back and Resume, or Continue or Restart.",
+        this_boot(),
+        "paused",
+    )
     t = tab(db)
     assert t._buttons["Continue"].isEnabled() and t._buttons["Restart"].isEnabled()
     db._execute_raw("UPDATE tuner_sessions SET status='running' WHERE id=?", (saved.session_id,))
@@ -326,6 +351,24 @@ def test_continue_and_restart_follow_a_setup_pause_only(db, home, tmp_path):
     db.insert_tuner_event(saved.session_id, "user: closed", this_boot(), "paused")
     t.refresh()
     assert not t._buttons["Continue"].isEnabled() and not t._buttons["Restart"].isEnabled()
+
+
+@pytest.mark.req("L01.2.stored")
+def test_an_older_session_that_is_still_held_is_the_one_shown_so_it_can_be_resumed_or_aborted(db, home, tmp_path):
+    held = save_machine_session(db, tmp_path, "paused", session_id=1)
+    save_machine_session(db, tmp_path, "completed", session_id=2)
+    t = tab(db)
+    assert t.waiting_session().session_id == held.session_id
+    assert t._buttons["Resume"].isEnabled() and t._buttons["Abort"].isEnabled()
+    assert not t._buttons["Validate"].isEnabled()
+
+
+def test_the_newest_session_is_shown_where_none_is_held(db, home, tmp_path):
+    save_machine_session(db, tmp_path, "aborted", session_id=1)
+    newest = save_machine_session(db, tmp_path, "completed", session_id=2)
+    t = tab(db)
+    assert t._view.session_id == newest.session_id
+    assert t._buttons["Validate"].isEnabled()
 
 
 def test_a_completed_session_offers_validate(db, home, tmp_path):
@@ -407,7 +450,7 @@ def test_a_running_driver_locks_start_and_offers_its_controls(db, home, tmp_path
         tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Yes
         t._buttons["Abort"].click()
         assert kills == [(os.getpid(), signal.SIGUSR1), (os.getpid(), signal.SIGTERM), (os.getpid(), signal.SIGUSR2)]
-        assert t._driver.text() == f"asked driver {os.getpid()} to abort"
+        assert t._driver.text() == "Asked the tuner to abort"
     t.refresh()
     assert seen == [True, False]
     assert t._test.text() == ""
@@ -464,18 +507,19 @@ def test_an_endurance_test_line_counts_the_ended_endurance_tests_and_the_failed_
         assert t._test.text().endswith(" of 60 s; 4 endurance tests ended, 1 failed")
 
 
-def test_a_signal_without_a_driver_or_permission_is_said(db, home, monkeypatch):
+def test_a_signal_without_a_driver_or_permission_is_said(db, home, monkeypatch, caplog):
     t = tab(db)
     t._signal(signal.SIGUSR1, "pause")
-    assert t._driver.text() == "no tuner driver is running"
+    assert t._driver.text() == "No tuner is running"
 
     def refuse(pid, number):
         raise PermissionError("not yours")
 
     monkeypatch.setattr(tt.os, "kill", refuse)
-    with co_writer(record=True):
+    with co_writer(record=True), caplog.at_level("INFO", logger=tt.log.name):
         t._signal(signal.SIGUSR1, "pause")
-    assert t._driver.text() == f"could not ask driver {os.getpid()} to pause: not yours"
+    assert f"driver {os.getpid()}" in caplog.text
+    assert t._driver.text() == "Could not ask the tuner to pause: not yours"
 
 
 @pytest.mark.req("D79", "E6.B2.launch")
@@ -502,6 +546,24 @@ def test_start_writes_the_configuration_and_launches_the_driver(db, home, launch
     assert kwargs["env"]["PYTHONPATH"].split(os.pathsep) == [path for path in sys.path if path]
     assert not t._buttons["Start"].isEnabled()
     assert (home / "tuner" / "driver.log").exists()
+
+
+@pytest.mark.req("E6.tools")
+def test_the_driver_is_told_the_paths_this_window_uses_and_a_variable_the_user_set_stays(
+    db, home, launched, monkeypatch, tmp_path
+):
+    variables = [tools.env_var(key) for key in ("y-cruncher", "stressapptest", "stress-ng")]
+    monkeypatch.setenv(variables[1], "/user/stressapptest")
+    monkeypatch.setenv(variables[2], " ")
+    paths = {"y-cruncher": "/picked/y-cruncher", "stressapptest": "/picked/sat", "stress-ng": "/picked/stress-ng"}
+    monkeypatch.setattr(tools, "_CONFIGURED", paths)
+    tab(db)._launch(["--start"])
+    ((_command, kwargs),) = launched
+    assert [kwargs["env"][name] for name in variables] == [
+        "/picked/y-cruncher",
+        "/user/stressapptest",
+        "/picked/stress-ng",
+    ]
 
 
 def test_a_missing_tool_that_is_not_supplied_launches_nothing(db, home, launched, monkeypatch, tmp_path):
@@ -557,11 +619,13 @@ def asked(t, home, start: bool) -> None:
 
 
 @pytest.mark.req("L01.15.list", "L01.15.driver", "Q7", "UI1.bios")
-@pytest.mark.parametrize("button", ["Start", "Restart"])
+@pytest.mark.parametrize("button", ["Start", "Restart", "Continue", "Validate"])
 def test_a_launch_the_driver_asks_about_shows_its_lines_and_runs_again_only_after_start(
     db, home, launched, tmp_path, button
 ):
-    if button == "Restart":
+    if button == "Validate":
+        save_machine_session(db, tmp_path, "completed")
+    elif button != "Start":
         saved = save_machine_session(db, tmp_path, "paused")
         db.insert_tuner_event(saved.session_id, "setup_changed: BIOS A to B.", this_boot(), "paused")
     t = tab(db)
@@ -569,13 +633,14 @@ def test_a_launch_the_driver_asks_about_shows_its_lines_and_runs_again_only_afte
     first = launched[0][0]
     assert "--acknowledge" not in first
     asked(t, home, start=False)
+    named = button if button in ("Continue", "Validate") else "Start"
     assert tt.QMessageBox.call_args.args[1:3] == (
-        "Start tuning?",
+        f"{named} tuning?",
         "Starts every core from 0.\n"
         "CO already set on the 4 tuned cores (-10 to -20); the tuner replaces it until the next reboot.",
     )
     box = tt.QMessageBox.return_value
-    assert box.addButton.call_args_list[0].args[0] == "Start"
+    assert box.addButton.call_args_list[0].args[0] == named
     assert box.addButton.call_args_list[1].args[0] is tt.QMessageBox.StandardButton.Cancel
     box.exec.assert_called_once_with()
     assert len(launched) == 1
@@ -682,15 +747,31 @@ def test_the_driver_s_end_is_said_with_its_refusal(db, home, launched):
     (home / "tuner" / "driver.log").write_text("10:00:00 session 1\n10:00:01 refused: the BIOS sets a CO\n\n")
     t._child.code = tt.EXIT_REFUSED
     t.refresh()
-    assert (
-        t._driver.text()
-        == "the driver ended: refused (bad config or environment): 10:00:01 refused: the BIOS sets a CO"
-    )
+    assert t._driver.text() == "Tuner ended: refused (bad config or environment): 10:00:01 refused: the BIOS sets a CO"
     assert t._child is None and t._buttons["Start"].isEnabled()
     t._on_start()
     t._child.code = 0
     t.refresh()
-    assert t._driver.text() == "the driver ended: completed"
+    assert t._driver.text() == "Tuner ended: completed"
+
+
+@pytest.mark.req("E6.words")
+def test_a_refusal_the_app_shows_carries_its_reason_and_no_module_name(db, home, launched):
+    t = tab(db)
+    t._on_start()
+    (home / "tuner" / "driver.log").write_text(f"{tt.MODULE_COMMAND}: another CO writer holds /x/tuner.lock\n")
+    t._child.code = tt.EXIT_LOCKED
+    t.refresh()
+    assert t._driver.text() == "Tuner ended: another CO writer holds the lock: another CO writer holds /x/tuner.lock"
+
+
+@pytest.mark.req("UI5.driver_words")
+def test_the_driver_line_says_what_happened_in_words_and_the_log_keeps_the_driver_s_flags(db, home, launched, caplog):
+    t = tab(db)
+    with caplog.at_level("INFO", logger=tt.log.name):
+        t._launch(["--resume", "--session", "1"])
+    assert t._driver.text() == "Tuner started"
+    assert "--resume --session 1" in caplog.text
 
 
 @pytest.mark.req("G11.ui")
@@ -716,7 +797,7 @@ def test_a_driver_run_with_no_database_failure_raises_no_dialog(db, home, launch
     (home / "tuner" / "driver.log").write_text("10:00:00 session 1\n10:00:06 paused: user: paused by the user\n")
     t._child.code = EXIT_PAUSED
     t.refresh()
-    assert t._driver.text() == "the driver ended: paused (needs attention)"
+    assert t._driver.text() == "Tuner ended: paused (needs attention)"
     assert tt.QMessageBox.critical.call_args_list == []
 
 
@@ -754,7 +835,8 @@ def test_the_real_driver_starts_from_the_tab_and_its_refusal_comes_back(db, tmp_
         t.refresh()
     on_disk.close()
     assert t._child is None
-    assert t._driver.text().startswith("the driver ended: refused (bad config or environment): ")
+    assert t._driver.text().startswith("Tuner ended: refused (bad config or environment): ")
+    assert "live" not in t._driver.text()
 
 
 @pytest.mark.req("T25.start")
@@ -769,7 +851,7 @@ SHOWN_FACTS = (
     (r"Session \d+: .+", "the session record's status and its last pause reason"),
     (r"Power now: .+", "read_power_state and power_profile, read at this refresh"),
     (r"Testing .+: .+, \d+ of \d+ s", "the open test row, its seconds counted from its start"),
-    (r"(asked driver \d+ to |started the driver: |no tuner driver is running).*", "the signal or launch just made"),
+    (r"(Asked the tuner to |Tuner started|No tuner is running).*", "the signal or launch just made"),
     (r"The session has ended and .+", "systemctl is-enabled and is-active, read when the session ended"),
     (r"Session \d+ settings|Settings", "the held session's record, else the form"),
     (r"Core|Tuner value|Phase|Failed at", "the session record's core, value, phase and fail bound"),
@@ -812,10 +894,10 @@ TUNER_CONTROLS = {
     "Validate": "launches --validate for the session in view",
     "Continue": "launches --continue for the session in view",
     "Restart": "launches --restart for the session in view",
+    "Both mode": "after Start in the split it shows, launches --start --both for the completed session in view",
     "Advanced settings": "shows or hides the advanced settings",
-    "QTableCornerButton": "selects every row of the core table",
 }
-SETUP_PAUSE = "setup_changed: bios was A, is now B"
+SETUP_PAUSE = "setup_changed: BIOS A to B. Put it back and Resume, or Continue or Restart."
 LAUNCHES = {
     "Start": (None, None, "--start"),
     "Resume": ("paused", None, "--resume"),
@@ -830,10 +912,12 @@ SIGNALS = {"Pause": signal.SIGUSR1, "Stop": signal.SIGTERM, "Abort": signal.SIGU
 @pytest.mark.req("T23.contract.tuner")
 def test_every_button_of_the_tuner_tab_is_listed_with_its_reaction(db, home):
     t = tab(db)
+    t.show()
+    QApplication.processEvents()
     buttons = {
         button.text() or button.metaObject().className()
         for button in t.findChildren(QAbstractButton)
-        if not isinstance(button, QCheckBox)
+        if not isinstance(button, QCheckBox) and button.isVisibleTo(t)
     }
     assert buttons == set(TUNER_CONTROLS)
 
@@ -974,3 +1058,459 @@ def test_a_session_action_the_driver_refuses_unread_is_offered_only_for_a_sessio
         make_unreadable(db, saved.session_id)
     t = tab(db)
     assert t._buttons[name].isEnabled() is not unread
+
+
+@pytest.mark.req("UI5.tells")
+def test_every_session_button_says_what_it_does_on_hover_and_to_a_screen_reader(db, home):
+    t = tab(db)
+    tells = {name: button.toolTip() for name, button in t._buttons.items()}
+    assert all(tells.values()), tells
+    assert len(set(tells.values())) == len(tells)
+    assert not [name for name, tell in tells.items() if tell.endswith(".")]
+    assert tells == {name: button.accessibleDescription() for name, button in t._buttons.items()}
+    assert set(tells) == set(tt.BUTTON_TELLS)
+
+
+@pytest.mark.req("UI5.tells")
+def test_a_session_button_without_a_line_saying_what_it_does_fails_the_tab(db, home, monkeypatch):
+    monkeypatch.setattr(tt, "BUTTON_TELLS", {k: v for k, v in tt.BUTTON_TELLS.items() if k != "Continue"})
+    with pytest.raises(KeyError, match="Continue"):
+        tab(db)
+
+
+@pytest.mark.req("UI5.rows")
+def test_the_core_table_numbers_its_rows_by_core_id_alone(db, home, tmp_path):
+    save_machine_session(db, tmp_path, "paused")
+    t = tab(db)
+    assert t._cores.verticalHeader().isHidden()
+    assert [t._cores.item(row, 0).text() for row in range(t._cores.rowCount())] == ["0", "1"]
+
+
+@pytest.mark.req("UI5.words")
+def test_the_session_log_words_a_pause_as_the_status_line_does(db, home, tmp_path):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, "outside_write: core 0 -3 to -5", this_boot(), "paused")
+    db.insert_tuner_event(saved.session_id, "outside_write: core 1 -2 to 0", this_boot(), "info")
+    t = tab(db)
+    worded = "Something else changed the CO: core 0 -3 to -5"
+    assert t._status.text().endswith(worded)
+    log = t._events.toPlainText().splitlines()
+    assert log[0].endswith(f"  Paused: {worded}")
+    assert "outside_write" not in log[0]
+    assert log[1].endswith("  info: outside_write: core 1 -2 to 0")
+
+
+@pytest.mark.req("UI5.words")
+def test_the_session_log_names_a_line_by_its_kind_in_words(db, home, tmp_path):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, "core 2 reads -9, was -5", this_boot(), "co_left")
+    db.insert_tuner_event(saved.session_id, "core 2 reads -9: written again", this_boot(), "taken_back")
+    log = tab(db)._events.toPlainText().splitlines()
+    assert log[0].endswith("  CO not written back: core 2 reads -9, was -5")
+    assert log[1].endswith("  Taken back: core 2 reads -9: written again")
+
+
+OUTSIDE_WRITE_PAUSE = "outside_write: core 0 -3 to -5"
+
+
+@pytest.mark.req("EVENTS.paused")
+@pytest.mark.parametrize("later", [0, 200])
+def test_a_paused_session_shows_why_it_stands_paused_however_many_lines_came_after_that_one(db, home, tmp_path, later):
+    saved = save_machine_session(db, tmp_path, "paused")
+    for kind, message in (("paused", "user: paused by the owner"), ("resumed", f"session {saved.session_id}")):
+        db.insert_tuner_event(saved.session_id, message, this_boot(), kind)
+    db.insert_tuner_event(
+        saved.session_id, "setup_changed: BIOS A to B. Put it back and Resume.", this_boot(), "paused"
+    )
+    for number in range(later):
+        db.insert_tuner_event(saved.session_id, f"program fault {number}", this_boot(), "program_fault")
+    t = tab(db)
+    assert t._status.text() == (
+        f"Session {saved.session_id}: Paused. The setup changed: BIOS A to B. Put it back and Resume."
+    )
+    assert (t._buttons["Continue"].isEnabled(), t._buttons["Restart"].isEnabled()) == (True, True)
+    db.insert_tuner_event(saved.session_id, "user: stopped", this_boot(), "paused")
+    t.refresh()
+    assert t._status.text() == f"Session {saved.session_id}: Paused. Asked by you: stopped"
+    assert (t._buttons["Continue"].isEnabled(), t._buttons["Restart"].isEnabled()) == (False, False)
+
+
+@pytest.mark.req("UI5.no_history")
+def test_without_a_history_database_the_tab_says_so_and_never_that_there_is_no_session(home, db):
+    assert tab(None)._status.text() == "History is off: no history database is open, so no session is shown"
+    assert tab(db)._status.text() == "No tuning session"
+
+
+@pytest.mark.req("EVENTS.paused")
+def test_a_session_that_ran_on_after_a_pause_shows_no_reason_for_one(db, home, tmp_path):
+    saved = save_machine_session(db, tmp_path, "running")
+    db.insert_tuner_event(saved.session_id, "setup_changed: BIOS A to B.", this_boot(), "paused")
+    t = tab(db)
+    assert t._status.text() == f"Session {saved.session_id}: Interrupted"
+    assert not t._buttons["Continue"].isEnabled()
+
+
+@pytest.mark.req("VERDICT.50")
+@pytest.mark.parametrize(("answer", "flags"), [("Yes", ["--resume", "--take-back"]), ("No", None)])
+def test_resume_over_a_write_of_another_program_in_this_boot_takes_the_cores_back_only_after_a_yes(
+    db, home, launched, tmp_path, answer, flags
+):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, OUTSIDE_WRITE_PAUSE, this_boot(), "paused")
+    t = tab(db)
+    tt.QMessageBox.question.return_value = getattr(tt.QMessageBox.StandardButton, answer)
+    t._buttons["Resume"].click()
+    asked = tt.QMessageBox.question.call_args.args
+    assert asked[1] == "Take the cores back"
+    assert f"Session {saved.session_id} is paused" in asked[2]
+    assert "Something else changed the CO: core 0 -3 to -5" in asked[2]
+    assert "outside_write" not in asked[2]
+    assert asked[4] == tt.QMessageBox.StandardButton.No
+    sent = [flag for command, _ in launched for flag in command if flag in ("--resume", "--take-back")]
+    assert sent == (flags or [])
+
+
+@pytest.mark.req("VERDICT.50")
+@pytest.mark.parametrize(
+    ("message", "boot"),
+    [
+        (OUTSIDE_WRITE_PAUSE, "0" * 32),
+        ("user: paused by the owner", None),
+        ("smu_read: the CO of core 0 could not be read", None),
+    ],
+    ids=["another program's write in an earlier boot", "paused by the owner", "a failed read"],
+)
+def test_resume_asks_nothing_and_takes_nothing_back_without_a_write_of_another_program_in_this_boot(
+    db, home, launched, tmp_path, message, boot
+):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, message, boot or this_boot(), "paused")
+    t = tab(db)
+    t._buttons["Resume"].click()
+    assert not tt.QMessageBox.question.called
+    assert launched[0][0][4:7] == ["--resume", "--session", str(saved.session_id)]
+    assert "--take-back" not in launched[0][0]
+
+
+@pytest.mark.req("VERDICT.50")
+def test_a_pause_for_another_reason_after_a_write_of_another_program_is_the_one_resume_answers(
+    db, home, launched, tmp_path
+):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, OUTSIDE_WRITE_PAUSE, this_boot(), "paused")
+    db.insert_tuner_event(saved.session_id, "user: paused by the owner", this_boot(), "paused")
+    t = tab(db)
+    t._buttons["Resume"].click()
+    assert not tt.QMessageBox.question.called
+    assert "--take-back" not in launched[0][0]
+
+
+@pytest.mark.req("VERDICT.50")
+@pytest.mark.parametrize("action", ["validate", "continue", "restart"])
+def test_only_resume_asks_to_take_the_cores_back(db, home, launched, tmp_path, action):
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, OUTSIDE_WRITE_PAUSE, this_boot(), "paused")
+    t = tab(db)
+    t._on_session(action)
+    assert not tt.QMessageBox.question.called
+    assert launched[0][0][4:7] == [f"--{action}", "--session", str(saved.session_id)]
+    assert "--take-back" not in launched[0][0]
+
+
+def _painted(button):
+    return button.grab().toImage().pixelColor(6, button.height() // 2).name()
+
+
+@pytest.mark.req("UI5.next_step")
+def test_the_green_button_is_the_step_that_goes_on_start_at_rest_and_resume_once_a_session_is_paused(
+    db, home, tmp_path
+):
+    from corecycler.gui.style import theme
+
+    t = tab(db)
+    t.resize(1080, 720)
+    t.show()
+    t.refresh()
+    assert _painted(t._buttons["Start"]) == theme.BTN_GREEN.lower()
+    assert _painted(t._buttons["Resume"]) != theme.BTN_GREEN.lower()
+
+    saved = save_machine_session(db, tmp_path, "paused")
+    db.insert_tuner_event(saved.session_id, "user: paused by the owner", this_boot(), "paused")
+    t.refresh()
+
+    assert t._buttons["Resume"].isEnabled()
+    assert _painted(t._buttons["Resume"]) == theme.BTN_GREEN.lower()
+    assert _painted(t._buttons["Start"]) != theme.BTN_GREEN.lower()
+
+
+@pytest.mark.req("UI5.next_step")
+def test_a_session_that_cannot_be_resumed_leaves_start_as_the_green_button(db, home, tmp_path):
+    from corecycler.gui.style import theme
+
+    save_machine_session(db, tmp_path, "completed")
+    t = tab(db)
+    t.resize(1080, 720)
+    t.show()
+    t.refresh()
+
+    assert not t._buttons["Resume"].isEnabled()
+    assert _painted(t._buttons["Start"]) == theme.BTN_GREEN.lower()
+    assert _painted(t._buttons["Resume"]) != theme.BTN_GREEN.lower()
+
+
+@pytest.mark.req("UI5.next_step")
+def test_with_neither_step_open_start_keeps_the_mark(db, home):
+    t = tab(db)
+    t.set_test_running(True)
+    assert not (t._buttons["Start"].isEnabled() or t._buttons["Resume"].isEnabled())
+    assert [t._buttons[name].property(tt.NEXT_STEP) for name in ("Start", "Resume")] == [True, False]
+
+
+BOTH = "Both mode"
+
+
+def split_ready(db, root, **how) -> int:
+    session_id = split_session(db, root, **how)
+    one_core(db, session_id, 0, -5, "pass")
+    one_core(db, session_id, 1, -4, "pass")
+    return session_id
+
+
+@pytest.mark.req("A2.both.tab")
+@pytest.mark.parametrize(
+    ("status", "mode", "offered"),
+    [
+        (None, None, False),
+        ("completed", None, True),
+        ("completed", Mode.BOTH, False),
+        ("paused", None, False),
+        ("aborted", None, False),
+    ],
+)
+def test_both_mode_is_offered_only_for_a_completed_co_session(db, home, tmp_path, status, mode, offered):
+    if status is not None:
+        split_ready(db, tmp_path, status=status, mode=mode)
+    assert tab(db)._buttons[BOTH].isEnabled() is offered
+
+
+@pytest.mark.req("A2.both.tab")
+def test_both_mode_is_off_while_a_test_runs_and_for_a_session_that_cannot_be_read(db, home, tmp_path):
+    session_id = split_ready(db, tmp_path)
+    t = tab(db)
+    t.set_test_running(True)
+    assert not t._buttons[BOTH].isEnabled()
+    t.set_test_running(False)
+    assert t._buttons[BOTH].isEnabled()
+    make_unreadable(db, session_id)
+    assert not tab(db)._buttons[BOTH].isEnabled()
+
+
+@pytest.fixture
+def shown(monkeypatch):
+    dialogs = []
+    answer = [tt.QDialog.DialogCode.Rejected]
+    monkeypatch.setattr(tt.SplitDialog, "exec", lambda self: dialogs.append(self) or answer[0])
+    return dialogs, answer
+
+
+def headers(table) -> list[str]:
+    return [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())]
+
+
+def cells(table) -> list[list[str]]:
+    return [
+        [table.item(row, column).text() for column in range(table.columnCount())] for row in range(table.rowCount())
+    ]
+
+
+@pytest.mark.req("A2.both.tab")
+@pytest.mark.parametrize("starts", [True, False])
+def test_both_mode_shows_the_split_and_starts_both_mode_only_after_start(db, home, launched, shown, tmp_path, starts):
+    session_id = split_session(db, tmp_path)
+    failed = one_core(db, session_id, 0, -6, "silicon")
+    one_core(db, session_id, 0, -5, "pass")
+    one_core(db, session_id, 1, -4, "pass")
+    dialogs, answer = shown
+    answer[0] = tt.QDialog.DialogCode.Accepted if starts else tt.QDialog.DialogCode.Rejected
+    t = tab(db)
+    t._buttons[BOTH].click()
+    (dialog,) = dialogs
+    assert dialog.parent() is t
+    assert dialog.windowTitle() == f"{BOTH}: session {session_id}"
+    assert cells(dialog.cores) == [["0", "-2", "-5", f"-6 in test {failed} (search)"], ["1", "-1", "-4", ""]]
+    assert cells(dialog.shaper) == [
+        ["Min", "0", "0", "0"],
+        ["Low", "0", "0", "0"],
+        ["Medium", "0", "0", "0"],
+        ["High", "0", "0", "0"],
+        ["Max", "0", "-3", "0"],
+    ]
+    assert [command[4:7] for command, _ in launched] == [["--start", "--both", str(session_id)]] * starts
+    assert not any("--config" in command for command, _ in launched)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert t.findChildren(tt.SplitDialog) == []
+
+
+@pytest.mark.req("A2.both.tab")
+def test_the_split_dialog_names_its_columns_the_binding_cores_and_why_bands_stay_at_0(db, home, tmp_path):
+    session_id = split_session(db, tmp_path)
+    one_core(db, session_id, 0, -1, "pass")
+    one_core(db, session_id, 1, -3, "pass")
+    found = split_of(db, read_stored(db, session_id)[0])
+    dialog = tt.SplitDialog(session_id, found, None)
+    assert headers(dialog.cores) == ["Core", "CO", "Single-core limit", "Failed at"]
+    assert headers(dialog.shaper) == ["Band", "-5 C", "50 C", "90 C"]
+    assert cells(dialog.cores)[0] == ["0", "-2", "-1, CO past it", ""]
+    uneven = tt.SplitDialog(session_id, replace(found, shaper=(("Min", (1, 2, 3)), *found.shaper[1:])), None)
+    assert cells(uneven.shaper)[0] == ["Min", "1", "2", "3"]
+    said = [label.text() for label in dialog.findChildren(QLabel)]
+    assert said == [
+        f"CO per core, as session {session_id} holds it after its all-core stages",
+        f"Curve Shaper: Max at 50 C set by {', '.join(f'core {core}' for core in found.binding)}, "
+        f"{found.gap} between CO and limit",
+        "Start writes both and proves them in a new session.",
+    ]
+    tip = dialog.shaper.toolTip().splitlines()
+    assert tip[0] == "Min and Low left at 0: no load here reaches them, so they wait for one that measures them"
+    assert len(tip) == 5
+    assert dialog.shaper.accessibleDescription() == dialog.shaper.toolTip()
+    assert not (dialog.cores.editTriggers() or dialog.shaper.editTriggers())
+    for table in (dialog.cores, dialog.shaper):
+        assert table.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert table.selectionMode() == table.SelectionMode.NoSelection
+
+
+@pytest.mark.req("A2.both.tab")
+def test_the_split_dialog_s_start_accepts_cancel_rejects_and_cancel_is_the_default(db, home, tmp_path):
+    session_id = split_ready(db, tmp_path)
+    found = split_of(db, read_stored(db, session_id)[0])
+    results = []
+    for name in ("start", "cancel"):
+        dialog = tt.SplitDialog(session_id, found, None)
+        assert (dialog.start.text(), dialog.cancel.text()) == ("Start", "Cancel")
+        assert dialog.cancel.isDefault()
+        assert not dialog.start.isDefault()
+        ended: list[str] = []
+        dialog.accepted.connect(lambda ended=ended: ended.append("accepted"))
+        dialog.rejected.connect(lambda ended=ended: ended.append("rejected"))
+        getattr(dialog, name).click()
+        results.append((dialog.result(), ended))
+    assert results == [
+        (tt.QDialog.DialogCode.Accepted, ["accepted"]),
+        (tt.QDialog.DialogCode.Rejected, ["rejected"]),
+    ]
+
+
+@pytest.mark.req("A2.both.tab")
+def test_the_split_dialog_shows_both_tables_above_its_buttons_and_keeps_the_buttons_small_at_the_right(
+    db, home, tmp_path
+):
+    session_id = split_ready(db, tmp_path)
+    dialog = tt.SplitDialog(session_id, split_of(db, read_stored(db, session_id)[0]), None)
+    dialog.resize(900, 500)
+    dialog.show()
+    QApplication.processEvents()
+    parts = (dialog.cores, dialog.shaper, dialog.start, dialog.cancel)
+    assert [part.isVisibleTo(dialog) for part in parts] == [True] * 4
+    assert dialog.cores.y() < dialog.shaper.y() < dialog.start.y() == dialog.cancel.y()
+    assert dialog.width() // 2 < dialog.start.x() < dialog.cancel.x()
+    assert dialog.start.width() == dialog.start.sizeHint().width()
+    assert dialog.cancel.width() == dialog.cancel.sizeHint().width()
+    dialog.close()
+
+
+@pytest.mark.req("A2.both.tab")
+def test_a_facts_table_is_as_tall_as_its_rows_fills_its_width_and_numbers_no_row(db):
+    table = tt.facts_table("CO per core", ["Core", "CO"], [[str(core), "-1"] for core in range(16)])
+    assert table.sizeHint().height() >= sum(table.rowHeight(row) for row in range(16))
+    assert table.verticalHeader().isHidden()
+    table.resize(900, 600)
+    table.show()
+    QApplication.processEvents()
+    assert sum(table.columnWidth(column) for column in range(2)) == table.viewport().width()
+    table.close()
+
+
+@pytest.mark.req("A2.both.tab")
+def test_a_press_without_a_session_that_can_be_read_starts_nothing(db, home, launched, shown, tmp_path):
+    t = tab(db)
+    t._on_both()
+    make_unreadable(db, split_ready(db, tmp_path))
+    t = tab(db)
+    t._on_both()
+    assert (launched, shown[0]) == ([], [])
+
+
+@pytest.mark.req("A2.both.tab")
+def test_a_split_that_is_refused_is_said_with_its_reason_and_starts_nothing(db, home, launched, shown, tmp_path):
+    session_id = split_session(db, tmp_path)
+    refusal = split_of(db, read_stored(db, session_id)[0])
+    assert isinstance(refusal, str)
+    t = tab(db)
+    t._buttons[BOTH].click()
+    assert (launched, shown[0]) == ([], [])
+    assert t._driver.text() == f"{BOTH}: {refusal}"
+    t._on_both()
+    assert (launched, shown[0]) == ([], [])
+
+
+@pytest.mark.req("UI5.driver_line")
+def test_a_long_line_from_the_driver_wraps_instead_of_widening_the_tab(db, home):
+    t = tab(db)
+    t.resize(1080, 720)
+    t.show()
+    seen = []
+    for line in ("No tuner is running", "Both mode: " + "core 0 has no single-core pass " * 12):
+        t._note(line)
+        QApplication.processEvents()
+        seen.append(((t.width(), t._settings.width(), t.minimumSizeHint().width()), t._driver.height()))
+    (short, one_line), (long, wrapped) = seen
+    assert long == short
+    assert wrapped > one_line
+
+
+@pytest.mark.req("A2.both.tab", "T22.F2")
+@pytest.mark.parametrize("missing", ["tool", "scheduler"])
+def test_both_mode_starts_nothing_without_its_tools_or_past_a_scheduler_not_accepted(
+    db, home, launched, shown, tmp_path, monkeypatch, missing
+):
+    split_ready(db, tmp_path)
+    if missing == "tool":
+        monkeypatch.setattr(tt, "ensure_tool", lambda parent, key: False)
+    else:
+        monkeypatch.setattr(tt, "sched_ext_note", lambda: "scx_lavd is running")
+        tt.QMessageBox.question.return_value = tt.QMessageBox.StandardButton.Cancel
+    t = tab(db)
+    t._buttons[BOTH].click()
+    assert (launched, shown[0]) == ([], [])
+
+
+@pytest.mark.req("T23.contract.tuner")
+@pytest.mark.parametrize("connected", [True, False])
+def test_both_mode_reacts_only_through_its_connection(db, home, launched, shown, tmp_path, connected):
+    split_ready(db, tmp_path)
+    t = tab(db)
+    shown[1][0] = tt.QDialog.DialogCode.Accepted
+    if not connected:
+        t._buttons[BOTH].clicked.disconnect()
+    t._buttons[BOTH].click()
+    assert any("--both" in command for command, _ in launched) is connected
+
+
+@pytest.mark.req("A2.both.tab")
+def test_both_mode_takes_the_first_place_of_a_third_row_and_no_other_button_moves(db, home):
+    t = tab(db)
+    grid = next(found for found in t.findChildren(QGridLayout) if found.indexOf(t._buttons["Start"]) >= 0)
+    placed = {grid.itemAt(index).widget().text(): grid.getItemPosition(index) for index in range(grid.count())}
+    assert placed == {
+        "Start": (0, 0, 1, 1),
+        "Pause": (0, 1, 1, 1),
+        "Stop": (0, 2, 1, 1),
+        "Abort": (0, 3, 1, 1),
+        "Resume": (1, 0, 1, 1),
+        "Validate": (1, 1, 1, 1),
+        "Continue": (1, 2, 1, 1),
+        "Restart": (1, 3, 1, 1),
+        BOTH: (2, 0, 1, 1),
+    }
+    assert set(placed) == set(t._buttons)

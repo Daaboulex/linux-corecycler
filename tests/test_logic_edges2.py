@@ -21,6 +21,8 @@ class TestHistoryContextEdges:
         smu.get_all_co_offsets.return_value = dict.fromkeys(range(4))
         smu.get_pbo_scalar.return_value = None
         smu.get_boost_limit.return_value = None
+        smu.get_curve_shaper.return_value = None
+        smu.commands.get_curve_shaper_cmd = None
         smu.commands.has_co = True
         with patch("corecycler.smu.pmtable.read_power_limits", return_value=(None, None, None)):
             rec = context.capture_system_context(smu=smu, num_cores=4, bios_path=tmp_path / "none")
@@ -32,7 +34,9 @@ class TestHistoryContextEdges:
         smu.get_all_co_offsets.return_value = dict.fromkeys(range(4))
         smu.get_pbo_scalar.return_value = None
         smu.get_boost_limit.return_value = None
+        smu.get_curve_shaper.return_value = None
         smu.commands.has_co = False
+        smu.commands.get_curve_shaper_cmd = None
         with patch("corecycler.smu.pmtable.read_power_limits", return_value=(None, None, None)):
             context.capture_system_context(smu=smu, num_cores=4, bios_path=tmp_path / "none")
         assert "could not be read" not in caplog.text

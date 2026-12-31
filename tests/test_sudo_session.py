@@ -28,16 +28,16 @@ SESSION = {
     "XDG_CURRENT_DESKTOP": "KDE",
     "XDG_SESSION_TYPE": "wayland",
     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
-    "XDG_CONFIG_DIRS": "/home/rie/.config/kdedefaults:/etc/xdg",
-    "XDG_CONFIG_HOME": "/home/rie/.config",
+    "XDG_CONFIG_DIRS": "/home/someone/.config/kdedefaults:/etc/xdg",
+    "XDG_CONFIG_HOME": "/home/someone/.config",
     "WAYLAND_DISPLAY": "wayland-0",
     "DISPLAY": ":0",
     "SSH_AUTH_SOCK": "/run/user/1000/keyring/ssh",
-    "QT_PLUGIN_PATH": "/home/rie/plugins",
-    "LD_PRELOAD": "/home/rie/evil.so",
+    "QT_PLUGIN_PATH": "/home/someone/plugins",
+    "LD_PRELOAD": "/home/someone/evil.so",
 }
 
-HOME = Path("/home/rie")
+HOME = Path("/home/someone")
 
 
 def _fake_process(root: Path, pid: str, env: dict[str, str] | None) -> None:
@@ -90,9 +90,9 @@ class TestWhatRootImports:
     def test_the_users_settings_join_the_read_only_search_path(self):
         applied = _session_appearance(SESSION, HOME, {})
         assert applied["XDG_CONFIG_DIRS"].split(":") == [
-            "/home/rie/.config/kdedefaults",
+            "/home/someone/.config/kdedefaults",
             "/etc/xdg",
-            "/home/rie/.config",
+            "/home/someone/.config",
         ]
 
     def test_a_session_without_a_config_home_falls_back_to_the_home_directory(self):
@@ -103,7 +103,7 @@ class TestWhatRootImports:
         env = {k: v for k, v in SESSION.items() if k != "XDG_CONFIG_DIRS"}
         assert _session_appearance(env, HOME, {})["XDG_CONFIG_DIRS"].split(":") == [
             "/etc/xdg",
-            "/home/rie/.config",
+            "/home/someone/.config",
         ]
 
     def test_an_identity_already_in_the_environment_wins(self):
@@ -113,9 +113,9 @@ class TestWhatRootImports:
     def test_a_search_path_already_in_the_environment_is_kept_as_well(self):
         applied = _session_appearance(SESSION, HOME, {"XDG_CONFIG_DIRS": "/opt/site/xdg"})
         assert applied["XDG_CONFIG_DIRS"].split(":") == [
-            "/home/rie/.config/kdedefaults",
+            "/home/someone/.config/kdedefaults",
             "/etc/xdg",
-            "/home/rie/.config",
+            "/home/someone/.config",
             "/opt/site/xdg",
         ]
 

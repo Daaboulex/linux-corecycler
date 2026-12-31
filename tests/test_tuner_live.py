@@ -5,9 +5,11 @@ import itertools
 import json
 import os
 import queue
+import resource
 import signal
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -21,23 +23,26 @@ from corecycler.engine import detector as kernel
 from corecycler.engine.backends.base import Outcome, StressResult
 from corecycler.engine.execution import Heartbeat
 from corecycler.engine.memory_budget import MemoryBudgetUnavailable
-from corecycler.history.db import CoRead, HistoryDB, JournalRow
+from corecycler.history.db import CoRead, CorruptSessionError, HistoryDB, JournalRow, TuningContextRecord
 from corecycler.monitor.frequency import PowerState
 from corecycler.monitor.hwmon import SensorRead
 from corecycler.tuner import live, live_hw, stages, telemetry
+from corecycler.tuner.held import at_end, charge, last_written, may_hold, unproven
 from corecycler.tuner.live import (
     BootFacts,
     Identity,
     LiveRig,
     Store,
-    charged_value,
     coverage,
     margins,
     own_peaks,
+    sent_to_stock,
     stored_from_json,
     stored_to_json,
 )
-from corecycler.tuner.machine.session import _evidence_applied, transition
+from corecycler.tuner.machine.bisect import current_group
+from corecycler.tuner.machine.resume import resident
+from corecycler.tuner.machine.session import STAGE_CYCLES, _evidence_applied, transition
 from corecycler.tuner.machine.types import (
     KNOB_FLOOR,
     Abort,
@@ -55,6 +60,7 @@ from corecycler.tuner.machine.types import (
     KernelLogRead,
     Klass,
     Lifecycle,
+    Load,
     MachineConfig,
     Mode,
     Pause,
@@ -67,14 +73,18 @@ from corecycler.tuner.machine.types import (
     Stage,
     Stored,
     ValidateProfile,
+    Waiting,
+    World,
 )
 from corecycler.tuner.machine.types import (
     TestSpec as Spec,
 )
 from corecycler.tuner.orders import Method
+from corecycler.tuner.wording import FACT_NAMES
 from tests._heavy_lock import GPU_LINE, held_by_another_tool, holder_seen_by_another_tool, said_by
 from tests._old_rows import seed_old_session
 from tests._tuner_world import UNREADABLE_ROWS, Resume, fresh, run_to_rest, save_machine_session, start
+from tests._unopened import CANNOT_BE_OPENED
 from tests.test_execution import FakeBackend, lane, make_supervisor, run_one, within
 from tests.test_smu_core_map import pr23_5600x
 from tests.test_tuner_slice_c import FAST, until_test
@@ -134,6 +144,15 @@ class FakeHardware:
         return self.co.get(core)
 
     def write_co(self, core, value):
+        if self.refuse:
+            self.refuse -= 1
+            return "refused for the test"
+        if self.read_co(core) is None:
+            return "the SMU refused the write"
+        self.co[core] = value
+        return None
+
+    def put_back_co(self, core, value):
         if self.refuse:
             self.refuse -= 1
             return "refused for the test"
@@ -433,9 +452,9 @@ def test_failed_all_core_vectors_survive_the_session_file_and_a_resume_and_an_ol
     assert st.failed_vectors == (failed,)
     assert stored_from_json(json.loads(json.dumps(stored_to_json(st))), continued=False) == st
     older = json.loads(json.dumps(stored_to_json(st)))
-    del older["failed_vectors"], older["cleared_vectors"], older["clearable_vector"]
+    del older["failed_vectors"], older["cleared_vectors"], older["clearable_vector"], older["clearable_passes"]
     assert stored_from_json(older, continued=False) == replace(
-        st, failed_vectors=(), cleared_vectors=(), clearable_vector=None
+        st, failed_vectors=(), cleared_vectors=(), clearable_vector=None, clearable_passes=0
     )
     fake.crash()
     fake.db = stored_from_json(json.loads(json.dumps(stored_to_json(st))), continued=False)
@@ -482,7 +501,7 @@ def test_a_failed_vector_the_session_could_not_have_written_refuses_the_stored_s
         stored_from_json(raw, continued=False)
 
 
-def a_one_off_stored() -> tuple[Stored, Stored]:
+def a_one_off_stored() -> tuple[Stored, Stored, Stored]:
     fake = fresh(2, [-6, -6], 2, max_offset=-8, k_1t=1, k_2t=1, wait_between_cores_s=0.0)
     start(fake)
     while fake.worker is None or fake.worker.spec.stage is not Stage.STEADY:
@@ -492,19 +511,46 @@ def a_one_off_stored() -> tuple[Stored, Stored]:
     owed = fake.db
     while fake.db.flow.one_off is None:
         assert fake.progress()
+    once = fake.db
+    while fake.worker is None or fake.worker.spec.stage is not Stage.STEADY:
+        assert fake.progress()
+    fake.deliver()
     cleared = fake.db
-    assert (owed.clearable_vector, owed.cleared_vectors) == (failed, ())
-    assert (cleared.clearable_vector, cleared.cleared_vectors) == (None, (failed,))
-    return owed, cleared
+    assert (owed.clearable_vector, owed.clearable_passes, owed.cleared_vectors) == (failed, 0, ())
+    assert (once.clearable_vector, once.clearable_passes, once.cleared_vectors) == (failed, 1, ())
+    assert (cleared.clearable_vector, cleared.clearable_passes, cleared.cleared_vectors) == (None, 0, (failed,))
+    return owed, once, cleared
 
 
-@pytest.mark.req("D118.stored")
+@pytest.mark.req("D118.stored", "D118.stored.passes")
 def test_a_cleared_one_off_and_a_failure_still_clearable_survive_the_session_file_and_an_older_file_has_neither():
     for st in a_one_off_stored():
         raw = json.loads(json.dumps(stored_to_json(st)))
         assert stored_from_json(raw, continued=False) == st
-        del raw["cleared_vectors"], raw["clearable_vector"]
-        assert stored_from_json(raw, continued=False) == replace(st, cleared_vectors=(), clearable_vector=None)
+        del raw["cleared_vectors"], raw["clearable_vector"], raw["clearable_passes"]
+        older = replace(st, cleared_vectors=(), clearable_vector=None, clearable_passes=0)
+        assert stored_from_json(raw, continued=False) == older
+
+
+@pytest.mark.req("D118.stored.passes")
+@pytest.mark.parametrize(
+    ("written", "clearable"),
+    [
+        pytest.param(2, True, id="the passes that clear"),
+        pytest.param(-1, True, id="below 0"),
+        pytest.param(True, True, id="a bool"),
+        pytest.param("1", True, id="in text"),
+        pytest.param(1, False, id="a pass with no clearable vector"),
+    ],
+)
+def test_a_clean_pass_count_the_session_could_not_have_written_refuses_the_session_naming_it(written, clearable):
+    _, once, _ = a_one_off_stored()
+    raw = json.loads(json.dumps(stored_to_json(once)))
+    raw["clearable_passes"] = written
+    if not clearable:
+        raw["clearable_vector"] = None
+    with pytest.raises(ValueError, match="clearable_passes"):
+        stored_from_json(raw, continued=False)
 
 
 @pytest.mark.req("D118.stored")
@@ -525,7 +571,7 @@ def test_a_cleared_one_off_and_a_failure_still_clearable_survive_the_session_fil
     ],
 )
 def test_a_cleared_or_clearable_vector_the_session_could_not_have_written_refuses_the_session_naming_it(name, written):
-    _, cleared = a_one_off_stored()
+    *_, cleared = a_one_off_stored()
     assert cleared.failed_vectors == (((0, -3), (1, -3)),)
     raw = json.loads(json.dumps(stored_to_json(cleared)))
     raw[name] = written
@@ -545,7 +591,7 @@ def test_a_cleared_or_clearable_vector_the_session_could_not_have_written_refuse
     ],
 )
 def test_a_stored_vector_naming_a_core_the_session_could_not_have_written_refuses_it(name, written):
-    owed, _ = a_one_off_stored()
+    owed, *_ = a_one_off_stored()
     raw = json.loads(json.dumps(stored_to_json(owed)))
     raw[name] = written
     if name != "clearable_vector":
@@ -583,7 +629,7 @@ def test_a_carried_mark_survives_the_session_file_and_an_older_file_takes_it_fro
     while fake.worker is None or fake.worker.spec.stage is not Stage.STEADY:
         assert fake.progress()
     fake.post(PauseRequest())
-    fake.setup = (("bios", "B"),)
+    fake.setup = (("bios", "A"), ("kernel", "K2"))
     fake.post(Resume(1))
     fake.post(ContinueOnSetup(2))
     st = fake.db
@@ -606,6 +652,11 @@ def test_a_carried_mark_survives_the_session_file_and_an_older_file_takes_it_fro
     assert fake.state.lifecycle is Lifecycle.COMPLETED
 
 
+def stock_marked(store: Store, boot: str) -> tuple[int, tuple[tuple[int, int], ...]] | None:
+    marked = store.marked_rows(boot)
+    return (marked[0].mono_ns, tuple((row.core_id, row.value) for row in marked)) if marked else None
+
+
 def rows(r: LiveRig, sql: str, params: tuple = ()) -> list:
     return [dict(row) for row in r.store.db._execute_raw(sql, params).fetchall()]
 
@@ -614,8 +665,10 @@ def test_the_store_prunes_the_samples_of_tests_that_passed_more_than_their_kept_
     db = database(":memory:")
     pruned = []
     monkeypatch.setattr(db, "prune_tuner_samples", lambda verdict, before: pruned.append((verdict, before)))
+    store = Store(db, tmp_path / "state", IDENTITY)
+    assert pruned == []
     before = datetime.now(UTC) - timedelta(days=live.PASSED_SAMPLES_KEPT_DAYS)
-    Store(db, tmp_path / "state", IDENTITY)
+    store.prune_passed_samples()
     after = datetime.now(UTC) - timedelta(days=live.PASSED_SAMPLES_KEPT_DAYS)
     [(verdict, cutoff)] = pruned
     assert verdict == Group.PASS.value
@@ -644,16 +697,16 @@ def test_the_store_keeps_the_session_in_the_database_and_the_stock_marker_apart(
     assert (
         store.marker_boot(st.session_id),
         store.marker_boot(st.session_id + 1),
-        store.stock_marked("boot-a"),
-        store.stock_marked("boot-b"),
+        stock_marked(store, "boot-a"),
+        stock_marked(store, "boot-b"),
     ) == (("boot-a", True), ("boot-a", False), (5_000, ((0, 0), (8, 0))), None)
     store.clear_marker(st.session_id + 1)
     assert store.marker_boot(st.session_id) == ("boot-a", True)
     store.clear_marker(st.session_id + 1, st.session_id)
     store.clear_marker(st.session_id)
-    assert (store.marker_boot(st.session_id), store.stock_marked("boot-a")) == ((None, False), None)
+    assert (store.marker_boot(st.session_id), stock_marked(store, "boot-a")) == ((None, False), None)
     (tmp_path / "s" / "stock-marker.json").write_text(json.dumps({"boot": "boot-a"}))
-    assert (store.marker_boot(st.session_id), store.stock_marked("boot-a")) == (("boot-a", False), None)
+    assert (store.marker_boot(st.session_id), stock_marked(store, "boot-a")) == (("boot-a", False), None)
 
 
 @pytest.mark.req("L18.c.marker.earlier")
@@ -747,7 +800,7 @@ def quarantined_by_three_crashes(tmp_path) -> tuple[FakeHardware, LiveRig]:
     return hardware, r
 
 
-@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage")
+@pytest.mark.req("L18.b.quarantine", "L18.d.8.reengage", "L18.d.8.reengage.proof")
 def test_a_quarantined_session_resumes_only_when_reengaged_from_its_journal_s_survived_values(tmp_path):
     hardware, r = quarantined_by_three_crashes(tmp_path)
     r.store.db.journal_co_intent(1, 8, -1, True, boot_id="boot-d", mono_ns=1)
@@ -756,7 +809,7 @@ def test_a_quarantined_session_resumes_only_when_reengaged_from_its_journal_s_su
     assert "--reengage" in again.refused
     again = rig(tmp_path, hardware, db=r.store.db)
     again.resume(1, True)
-    assert (again.state.core(8).phase, again.state.core(8).value) == (Phase.PROVEN, -1)
+    assert (again.state.core(8).phase, again.state.core(8).value) == (Phase.PROVE, -1)
     assert again.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
 
 
@@ -825,10 +878,37 @@ def test_a_completed_profile_is_validated_in_a_later_boot_and_names_a_crash_of_i
     assert ("crashed" in opening) is not clean
 
 
+@pytest.mark.req("L30.e.moved")
+def test_an_abort_reads_the_setup_it_is_judged_on_and_a_pause_takes_the_values_back_without_waiting_for_it(tmp_path):
+    r = rig(tmp_path)
+    r.start(config(), 1, 7, True)
+    read = []
+    setup = r.hardware.setup
+    r.hardware.setup = lambda *of: read.append(dict(r.hardware.co)) or setup(*of)
+    r.post(PauseRequest())
+    assert (read, r.state.lifecycle) == ([], Lifecycle.PAUSED)
+    r.post(live.Abort())
+    assert (len(read), r.state.lifecycle) == (1, Lifecycle.ABORTED)
+
+
+@pytest.mark.req("L30.e.moved")
+def test_an_abort_of_a_validation_paused_on_a_new_bios_leaves_the_cores_at_stock(tmp_path):
+    r, said = completed_then_rebooted(tmp_path, clean=True)
+    r.hardware.setup_now = (("bios", "B"),)
+    r.setup = r.hardware.setup_now
+    r.validate(1)
+    assert r.run_until_rest(0.01).pause.reason is PauseReason.SETUP_CHANGED
+    r.post(live.Abort())
+    assert r.state.lifecycle is Lifecycle.COMPLETED
+    assert r.hardware.co == {0: 0, 1: 0, 8: 0}
+    assert said[-1].startswith("completed: validation aborted; the session stays completed and its values stay off")
+    assert "BIOS A to B" in said[-1]
+
+
 @pytest.mark.req("L30.b.crash")
 def test_a_crash_over_an_unproven_value_refuses_validation_naming_the_core(tmp_path):
     r, said = completed_then_rebooted(tmp_path, clean=False)
-    r.store.journal_confirm(r.store.journal_intent(1, 0, EDGES[0] - 3, "boot-a", 0))
+    r.store.journal_confirm(r.store.journal_intent(1, 0, EDGES[0] - 3, "boot-a", time.monotonic_ns()))
     r.validate(1)
     assert r.state.lifecycle is Lifecycle.IDLE
     assert r.hardware.co == {0: 0, 1: 0, 8: 0}
@@ -925,7 +1005,7 @@ def test_a_crash_in_a_session_started_after_another_s_database_failure_reads_no_
     assert (read.dirty_end, read.stale_db, again.state.incidents) == (True, False, ())
 
 
-STOCK_READS = "SELECT core_id, value FROM tuner_co_reads WHERE session_id = 1 AND mono_ns = ? ORDER BY core_id"
+STOCK_WRITES = "SELECT core_id, value FROM tuner_co_journal WHERE session_id = 1 AND mono_ns = ? ORDER BY core_id"
 
 
 @pytest.mark.req("L18.c.marker.landed")
@@ -934,10 +1014,10 @@ def test_an_abort_after_a_database_failure_stores_its_stock_moment_deletes_the_m
 ):
     hardware = FakeHardware()
     r = _database_failed(tmp_path, monkeypatch, hardware)
-    moment, stock = r.store.stock_marked("boot-a")
+    moment, stock = stock_marked(r.store, "boot-a")
     r.post(live.Abort())
     assert r.store.marker_boot(1) == (None, False)
-    assert rows(r, STOCK_READS, (moment,)) == [{"core_id": core, "value": value} for core, value in stock]
+    assert rows(r, STOCK_WRITES, (moment,)) == [{"core_id": core, "value": value} for core, value in stock]
     hardware.boot = "boot-b"
     read, again, _ = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
     assert (read.dirty_end, read.stale_db, again.state.incidents) == (True, False, ())
@@ -1003,13 +1083,13 @@ def test_a_resume_that_pauses_deletes_its_marker_so_a_later_dirty_boot_counts_no
 def test_a_resume_carried_onto_a_new_kernel_stores_the_stock_moment_and_deletes_its_marker(tmp_path, monkeypatch):
     hardware = FakeHardware(setup_now=KERNEL_WAS)
     r = _database_failed(tmp_path, monkeypatch, hardware)
-    moment, stock = r.store.stock_marked("boot-a")
+    moment, stock = stock_marked(r.store, "boot-a")
     hardware.setup_now = KERNEL_NOW
     again = rig(tmp_path, hardware, db=r.store.db)
     again.resume(1, carry=True)
     assert [(row["id"], row["status"]) for row in lineage(again)] == [(1, "superseded"), (2, "running")]
     assert again.store.marker_boot(1) == (None, False)
-    assert rows(again, STOCK_READS, (moment,)) == [{"core_id": core, "value": value} for core, value in stock]
+    assert rows(again, STOCK_WRITES, (moment,)) == [{"core_id": core, "value": value} for core, value in stock]
 
 
 @pytest.mark.req("L18.c.marker.session")
@@ -1088,23 +1168,30 @@ UNREADABLE_MARKERS = [
     b'{"boot": "boot-a", "session": true, "mono_ns": 1, "cores": [0]}',
     b'{"boot": "boot-b", "session": 1, "mono_ns": 1, "cores": 5}',
     b'{"boot": "boot-a", "mono_ns": 1, "cores": ["0"]}',
+    b'{"boot": "boot-a", "session": 1, "mono_ns": 1, "cores": [0], "no_failure": false}',
+    b'{"boot": "boot-a", "session": 1, "mono_ns": 1, "cores": [0], "no_failure": 1}',
+    b'{"boot": "boot-a", "mono_ns": 1, "cores": [0], "no_failure": true}',
 ]
 
 
 @pytest.mark.req("L18.c.marker.unreadable")
 @pytest.mark.parametrize("raw", UNREADABLE_MARKERS)
-def test_a_stock_marker_in_no_shape_a_build_writes_pauses_the_resume_as_database_naming_it(tmp_path, raw):
+def test_a_stock_marker_in_no_shape_a_build_writes_refuses_the_resume_naming_it(tmp_path, raw):
     hardware = FakeHardware()
     r = rig(tmp_path, hardware)
     in_flight(r)
     path = tmp_path / "state" / "stock-marker.json"
     path.write_bytes(raw)
-    hardware.boot = "boot-b"
+    hardware.boot, hardware.co = "boot-b", dict(BIOS_SET)
     again = rig(tmp_path, hardware, db=r.store.db)
+    before = left_as_it_was(again, hardware)
     again.resume(1)
-    assert again.state.pause.reason is PauseReason.DATABASE
-    assert f"the stock marker {path} holds {raw!r}, in no shape a build of this tool writes" in again.state.pause.detail
-    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert f"the stock marker {path} holds {raw!r}, in no shape a build of this tool writes" in again.refused
+    assert (again.state.lifecycle, left_as_it_was(again, hardware)) == (Lifecycle.IDLE, before)
+    path.rename(path.with_suffix(".aside"))
+    again.refused = None
+    again.resume(1)
+    assert (again.refused, again.state.lifecycle) == (None, Lifecycle.RUNNING)
 
 
 @pytest.mark.req("L18.c.marker.unreadable")
@@ -1449,9 +1536,27 @@ def test_a_stage_whose_crash_rule_reads_no_context_keeps_its_samples_in_memory_u
     while len(r.store.unwritten) < telemetry.TAIL_GROUP:
         r.step(0.01)
     hold.set()
-    assert r.test_row[2] is False
+    assert r.test_row[2].stage is Stage.SEARCH
     assert rows(r, "SELECT count(*) AS n FROM tuner_samples") == [{"n": 0}]
     assert rows(r, "SELECT count(*) AS n FROM tuner_sample_blocks") == [{"n": 0}]
+
+
+@pytest.mark.req("D88", "INV.L25")
+def test_the_rig_keeps_the_samples_of_every_all_core_stage_for_a_crash_and_of_no_other(tmp_path, monkeypatch):
+    r = rig(tmp_path)
+    kept = {}
+    monkeypatch.setattr(r.store, "sample", lambda row, sample, durable: kept.update({row: durable}))
+    for row, stage in enumerate(Stage):
+        r.test_row = (row, row, Spec(Klass.T1, 0, -3, (0,), 60.0, stage=stage))
+        r.inbox.put(live.Sampled(row, taken(0, 0)))
+        r.step(0.01)
+    assert {stage for row, stage in enumerate(Stage) if kept[row]} == {
+        Stage.STEADY,
+        Stage.TRANSIENT,
+        Stage.TIGHTEN,
+        Stage.ENDURANCE,
+        Stage.SOAK,
+    }
 
 
 @pytest.mark.req("SC.2")
@@ -1723,6 +1828,333 @@ def test_a_crash_s_durable_tail_is_packed_into_the_samples_its_test_left(tmp_pat
     assert [s["mono_ns"] for s in left] == [taken(tested.core, n).mono_ns for n in range(telemetry.TAIL_GROUP)]
 
 
+@pytest.mark.req("L18.d.4.3f", "L05.ruled_out")
+@pytest.mark.parametrize("dies", ["while the value is written", "before the test is stored"])
+def test_a_machine_that_dies_on_a_new_value_before_its_test_is_stored_rules_that_value_out(tmp_path, monkeypatch, dies):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    write, save = hardware.write_co, r.store.save
+
+    def write_and_die(core, value):
+        if value != 0 and dies == "while the value is written":
+            raise Killed
+        return write(core, value)
+
+    def save_or_die(st, *args, **kwargs):
+        if any(hardware.co.values()):
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    monkeypatch.setattr(hardware, "write_co", write_and_die)
+    monkeypatch.setattr(r.store, "save", save_or_die)
+    with pytest.raises(Killed):
+        r.start(config(), 1, 7, True)
+        stepped_until(r, r.at_rest)
+    [(core, value)] = [
+        (row["core_id"], row["value"]) for row in rows(r, "SELECT * FROM tuner_co_journal WHERE value != 0")
+    ]
+    again = rig(tmp_path, FakeHardware(boot="boot-b"), db=r.store.db)
+    again.resume(1)
+    crashed = again.state.core(core)
+    assert (again.state.lifecycle, again.state.pause) == (Lifecycle.RUNNING, None)
+    assert (crashed.phase, crashed.value, crashed.fb, crashed.crash_count) == (Phase.PROVE, value + 3, value, 1)
+    told = [row["message"] for row in rows(again, "SELECT message FROM tuner_events WHERE severity='judged'")]
+    assert told == [f"core {core} at {value}, last boot crashed, now at {value + 3}"]
+
+
+def named_by_the_next_boot(core: int) -> kernel.JournalHarvest:
+    return kernel.JournalHarvest((), (kernel.CoreMachineCheck(core, 5, False, f"core {core} bank 5", 1.0),), None)
+
+
+def judged_since(r: LiveRig, event: int) -> list[str]:
+    return [
+        row["message"]
+        for row in rows(r, "SELECT message FROM tuner_events WHERE severity='judged' AND id > ?", (event,))
+    ]
+
+
+def resumed_with_core_named(tmp_path, died: LiveRig, core: int) -> tuple[LiveRig, list[str]]:
+    again = rig(tmp_path, FakeHardware(boot="boot-b", records=named_by_the_next_boot(core)), db=died.store.db)
+    before = rows(again, "SELECT MAX(id) AS id FROM tuner_events")[0]["id"] or 0
+    again.resume(1)
+    return again, judged_since(again, before)
+
+
+def died_before_the_test_was_stored(tmp_path, monkeypatch, at) -> tuple[LiveRig, dict[int, int]]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    save = r.store.save
+
+    def save_or_die(st, *args, **kwargs):
+        if any(rec.in_test for rec in st.cores) and at(st):
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    monkeypatch.setattr(r.store, "save", save_or_die)
+    with pytest.raises(Killed):
+        r.start(config(), 1, 7, True)
+        stepped_until(r, r.at_rest)
+    return r, dict(hardware.co)
+
+
+@pytest.mark.req("L18.d.4.death", "L05.ruled_out")
+@pytest.mark.parametrize("stage", [Stage.STEADY, Stage.TRANSIENT, Stage.TIGHTEN, Stage.MEMORY, Stage.SOAK])
+def test_a_core_the_next_boot_names_fails_at_the_value_journaled_on_it_before_its_test_was_stored(
+    tmp_path, monkeypatch, stage
+):
+    died, held = died_before_the_test_was_stored(tmp_path, monkeypatch, lambda st: st.flow.stage is stage)
+    again, told = resumed_with_core_named(tmp_path, died, 0)
+    core = again.state.core(0)
+    assert held[0] < 0
+    assert (again.state.lifecycle, again.state.pause, again.state.incidents) == (Lifecycle.RUNNING, None, ())
+    assert (core.fb, core.crash_count) == (held[0], 1)
+    assert core.value > held[0]
+    assert told == [f"core 0 at {held[0]}, last boot crashed, now at {core.value}"]
+
+
+@pytest.mark.req("L18.d.4.death", "L05.ruled_out")
+def test_a_core_named_after_the_machine_died_on_its_repeated_proof_is_no_failure_at_stock(tmp_path, monkeypatch):
+    def repeated(st):
+        rec = next(rec for rec in st.cores if rec.in_test)
+        return st.flow.stage is Stage.SEARCH and rec.phase is Phase.PROVE and rec.count == 1
+
+    died, held = died_before_the_test_was_stored(tmp_path, monkeypatch, repeated)
+    [tested] = [core for core, value in held.items() if value]
+    again, told = resumed_with_core_named(tmp_path, died, tested)
+    core = again.state.core(tested)
+    assert (again.state.lifecycle, again.state.pause, again.state.incidents) == (Lifecycle.RUNNING, None, ())
+    assert (core.fb, core.crash_count) == (held[tested], 1)
+    assert told == [f"core {tested} at {held[tested]}, last boot crashed, now at {core.value}"]
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_core_named_while_its_failed_value_was_still_on_it_fails_at_that_value_not_the_next(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(
+        r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.state.slot is not None and r.timer
+    )
+    r.runner.group = Group.SILICON
+    seen = len(r.runner.seen)
+    stepped_until(r, lambda: len(r.runner.seen) > seen and r.worker is None)
+    ran = r.runner.seen[-1]
+    stood = r.state.core(ran.core)
+    assert (ran.stage, hardware.co[ran.core], stood.fb) == (Stage.LIVE1, ran.value, ran.value)
+    assert stood.value > ran.value
+    again, told = resumed_with_core_named(tmp_path, r, ran.core)
+    core = again.state.core(ran.core)
+    assert (core.fb, core.crash_count) == (ran.value, 1)
+    assert told == [f"core {ran.core} at {ran.value}, last boot crashed, now at {core.value}"]
+
+
+@pytest.mark.req("L18.d.4.death", "L18.d.4.charged")
+def test_a_core_named_while_every_core_was_written_back_to_stock_fails_at_no_tuned_value(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    ticks = itertools.count(20.0, 20.0)
+    r.clock = lambda: next(ticks)
+    r.start(config(wait_between_cores_s=15.0), 1, 7, True)
+    stepped_until(r, lambda: r.state.flow.stage is Stage.LIVE1 and r.worker is not None)
+    r.post(PauseRequest())
+    stepped_until(r, r.at_rest)
+    assert r.state.lifecycle is Lifecycle.PAUSED
+    r.resume(1)
+    stepped_until(r, lambda: isinstance(r.state.slot, Waiting) and r.state.slot.picked is not None)
+    if r.worker is not None:
+        r.worker.thread.join()
+    stood = r.state.core(0)
+    assert set(hardware.co.values()) == {0}
+    assert stood.value < 0
+    again, told = resumed_with_core_named(tmp_path, r, 0)
+    core = again.state.core(0)
+    assert (core.value, core.fb, core.crash_count) == (stood.value, stood.fb, 0)
+    assert told == [
+        "last boot crashed, no core named, incidents 1 of 2",
+        "core 0 at its stock value, uncorrected machine check, incidents 1 of 2",
+    ]
+
+
+class SteadyFailsOnce(FakeRunner):
+    failed = False
+
+    def run(self, spec, stop, sink=None):
+        report = super().run(spec, stop, sink)
+        held = {core for core, value in spec.vector if value}
+        if spec.stage is Stage.STEADY and not self.failed:
+            self.failed = True
+            return Report(Group.SILICON, 1.0)
+        if spec.stage is Stage.BISECT and held == {0, 1}:
+            return Report(Group.SILICON, 1.0)
+        return report
+
+
+@pytest.mark.req("L09.G4.universe", "L18.d.4.death")
+@pytest.mark.parametrize("named", [0, 1])
+def test_a_core_named_after_the_machine_died_on_a_finished_slot_s_values_ends_the_bisect_and_the_session_goes_on(
+    tmp_path, monkeypatch, named
+):
+    monkeypatch.setitem(EDGES, 1, -6)
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, SteadyFailsOnce(hardware))
+    write = hardware.write_co
+
+    def dies_writing_a_failed_slot_back(core, value):
+        flow = r.state.flow
+        failed = flow is not None and flow.stage is Stage.BISECT and ((0, 1), False) in flow.bisect.results
+        if failed and value == 0 and hardware.co[core] != 0:
+            raise Killed
+        return write(core, value)
+
+    monkeypatch.setattr(hardware, "write_co", dies_writing_a_failed_slot_back)
+    with pytest.raises(Killed):
+        r.start(config(), 1, 7, True)
+        stepped_until(r, r.at_rest)
+    died_at = hardware.co[named]
+    assert died_at < 0
+    after = FakeHardware(boot="boot-b", records=named_by_the_next_boot(named))
+    again = rig(tmp_path, after, SteadyFailsOnce(after, group=None), db=r.store.db)
+    again.runner.failed = True
+    again.resume(1)
+    assert (again.state.flow.stage, again.state.flow.bisect, again.state.core(named).fb) == (
+        Stage.STEADY,
+        None,
+        died_at,
+    )
+    after.records = type(after.records)((), (), None)
+    final = again.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+    assert final.core(named).value > died_at
+
+
+def failed_and_died_before_the_session_was_stored(tmp_path, monkeypatch) -> tuple[LiveRig, FakeHardware, dict]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.timer)
+    r.runner.group = Group.SILICON
+    save = r.store.save
+
+    def save_or_die(st, *args, **kwargs):
+        if not any(rec.in_test for rec in st.cores):
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    monkeypatch.setattr(r.store, "save", save_or_die)
+    with pytest.raises(Killed):
+        stepped_until(r, r.at_rest)
+    failed = rows(r, "SELECT core, value, verdict FROM tuner_tests ORDER BY id DESC LIMIT 1")[0]
+    assert failed["verdict"] == "silicon"
+    return r, hardware, failed
+
+
+@pytest.mark.req("L18.d.4.unstored", "L05.ruled_out")
+@pytest.mark.parametrize(
+    "ended",
+    [
+        "the machine died and the next boot names another core",
+        "the process was killed",
+        "the process was killed and the machine restarted cleanly",
+    ],
+)
+def test_a_failure_its_test_row_holds_counts_at_the_resume_though_the_session_state_never_reached_it(
+    tmp_path, monkeypatch, ended
+):
+    r, hardware, failed = failed_and_died_before_the_session_was_stored(tmp_path, monkeypatch)
+    after = hardware
+    if ended == "the process was killed and the machine restarted cleanly":
+        after = FakeHardware(boot="boot-b", clean=True)
+    elif ended != "the process was killed":
+        other = next(core for core, value in hardware.co.items() if core != failed["core"] and value < 0)
+        after = FakeHardware(boot="boot-b", records=named_by_the_next_boot(other))
+    again = rig(tmp_path, after, db=r.store.db)
+    before = rows(again, "SELECT MAX(id) AS id FROM tuner_events")[0]["id"] or 0
+    again.resume(1)
+    told = judged_since(again, before)
+    test = f"core {failed['core']} live1 test at {failed['value']}"
+    assert f"{test}, result stored and the session state not, failed" in told
+    assert again.state.core(failed["core"]).fb == failed["value"]
+    after.records = type(after.records)((), (), None)
+    again.run_until_rest(0.01)
+    ran = [(s.core, s.value) for s in again.runner.seen if s.stage in (Stage.LIVE1, Stage.SEARCH)]
+    assert (failed["core"], failed["value"]) not in ran
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_failure_the_session_state_holds_is_not_counted_again_for_the_test_that_followed_it(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.timer)
+    r.runner.group = Group.SILICON
+    start = r._start
+
+    def started_or_die(*args):
+        if rows(r, "SELECT 1 FROM tuner_tests WHERE verdict='silicon' AND stage='live1'"):
+            raise Killed
+        return start(*args)
+
+    monkeypatch.setattr(r, "_start", started_or_die)
+    with pytest.raises(Killed):
+        stepped_until(r, r.at_rest)
+    stored = r.store.load(1)[0][0]
+    assert any(rec.in_test for rec in stored.cores)
+    read, _, _ = resume_read(tmp_path, FakeHardware(boot="boot-b"), r.store.db, monkeypatch)
+    assert read.in_flight is not None and read.in_flight[1] is None
+
+
+@dataclass
+class SuspectRunner(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        self.seen.append(spec)
+        return Report(Group.SUSPECT, 1.0, suspect="aborted")
+
+
+@pytest.mark.req("L18.d.4.unstored", "SUSPECT.strike")
+@pytest.mark.parametrize("dies", ["as the retry's row is written", "once the retry's worker is due"])
+def test_a_first_suspect_counts_once_though_the_process_dies_as_its_retry_starts(tmp_path, monkeypatch, dies):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, SuspectRunner(hardware))
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    [struck] = r.state.strikes
+
+    def dead(*_, **__):
+        raise Killed
+
+    monkeypatch.setattr(*((r.store, "test_started") if dies.startswith("as") else (r, "_start")), dead)
+    with pytest.raises(Killed):
+        stepped_until(r, r.at_rest)
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    again.resume(1)
+    assert (again.state.strikes, again.state.pause) == ((struck,), None)
+    assert [record.fb for record in again.state.cores] == [None, None, None]
+
+
+@pytest.mark.req("PRELUDE.3")
+def test_a_test_a_stuck_stock_marker_keeps_from_starting_leaves_a_row_that_says_so(tmp_path, monkeypatch):
+    r = rig(tmp_path)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    monkeypatch.setattr(r.store, "clear_marker", broken)
+    assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    last = rows(r, "SELECT verdict, detail, ended_at IS NULL AS open FROM tuner_tests ORDER BY id")[-1]
+    assert (last["verdict"], last["open"], len(r.runner.seen)) == ("apparatus", 0, 1)
+    assert last["detail"].startswith("not started: the stock marker could not be settled")
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_last_test_row_that_cannot_be_read_back_refuses_the_resume_and_changes_nothing(tmp_path, monkeypatch):
+    r, _, _ = failed_and_died_before_the_session_was_stored(tmp_path, monkeypatch)
+    rows(r, "UPDATE tuner_tests SET evidence_json='{' WHERE id=(SELECT MAX(id) FROM tuner_tests)")
+    now = FakeHardware(boot="boot-b", co=dict(BIOS_SET))
+    again = rig(tmp_path, now, db=r.store.db)
+    before = left_as_it_was(again, now)
+    again.resume(1)
+    assert (again.state.lifecycle, left_as_it_was(again, now)) == (Lifecycle.IDLE, before)
+    assert "session 1 is unreadable: the result of its last test" in again.refused
+
+
 def test_a_crash_read_names_the_unproven_values_resident_at_death(tmp_path, monkeypatch):
     hardware = FakeHardware()
     r = rig(tmp_path, hardware)
@@ -1730,13 +2162,13 @@ def test_a_crash_read_names_the_unproven_values_resident_at_death(tmp_path, monk
     first_write = rows(r, "SELECT MIN(mono_ns) AS ns FROM tuner_co_journal WHERE session_id=1")[0]["ns"]
     hardware.boot = "boot-b"
     read, _, _ = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
-    assert read.suspects == (tested.core,)
+    assert read.suspects == ((tested.core, tested.value),)
     assert read.other_session_wrote is False
     assert hardware.harvests == [("boot-a", first_write, True)]
 
 
-@pytest.mark.req("PRELUDE.4e")
-def test_a_crash_read_starts_where_the_last_test_s_kernel_read_stopped(tmp_path, monkeypatch):
+@pytest.mark.req("PRELUDE.4e", "L18.d.3.between")
+def test_a_crash_read_starts_where_the_read_after_the_last_test_stopped(tmp_path, monkeypatch):
     hardware = FakeHardware()
     r = rig(tmp_path, hardware, FakeRunner(hardware, read_ns=123_456))
     r.start(config(), 1, 7, True)
@@ -1746,7 +2178,9 @@ def test_a_crash_read_starts_where_the_last_test_s_kernel_read_stopped(tmp_path,
         r.step(0.01)
     hardware.boot = "boot-b"
     resume_read(tmp_path, hardware, r.store.db, monkeypatch)
-    assert hardware.harvests == [("boot-a", 123_456, True)]
+    between, crash = hardware.harvests
+    assert between == ("boot-a", 123_456, False)
+    assert (crash[0], crash[2], crash[1] > 123_456) == ("boot-a", True, True)
 
 
 def stored_with_fb(fb: int | None) -> Stored:
@@ -2036,6 +2470,18 @@ def test_a_resume_in_the_same_boot_reads_only_this_boot_s_records(tmp_path, monk
     assert [(boot, next_boot) for boot, _, next_boot in hardware.harvests] == [("boot-a", False)]
 
 
+@pytest.mark.req("L18.d.4.death")
+def test_a_resume_in_the_same_boot_reads_no_value_a_core_died_at(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    in_flight(r)
+    r.signals.append(Close())
+    r.step(0.01)
+    assert rows(r, "SELECT count(*) AS n FROM tuner_co_journal WHERE confirmed=1 AND value != 0")[0]["n"]
+    read, _, _ = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
+    assert (read.same_boot, read.died_at) == (True, ())
+
+
 @dataclass
 class KernelLog(FakeHardware):
     logged: list = field(default_factory=list)
@@ -2290,11 +2736,12 @@ def test_a_cut_all_core_test_s_ignored_report_leaves_its_record_to_the_resume_af
 @dataclass
 class CutRunner(FakeRunner):
     cut: Group | None = None
+    stage: Stage = Stage.STEADY
 
     def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
-        if spec.stage is not Stage.STEADY or self.cut is None:
+        if spec.stage is not self.stage or self.cut is None:
             return super().run(spec, stop, sink)
-        assert stop.wait(10), "the pause never stopped the steady test"
+        assert stop.wait(10), f"the pause never stopped the {spec.stage} test"
         group, self.cut = self.cut, None
         if group is Group.SILICON:
             core = min(spec.vector, key=lambda pair: pair[1])[0]
@@ -2416,6 +2863,35 @@ def test_a_record_logged_while_the_resume_reads_is_judged_once_before_a_first_te
     assert (boot, since, next_boot, through > since) == ("boot-a", resumed[3], False, True)
 
 
+@pytest.mark.req("L18.d.3.between")
+def test_a_machine_check_logged_between_two_tests_is_read_from_the_last_read_point_and_judged_before_the_next(tmp_path):
+    hardware = KernelLog()
+    runner = ArmedRunner(hardware)
+    r = rig(tmp_path, hardware, runner)
+    live1_in_flight(r)
+    one_test(r)
+    core, read_point = runner.seen[-1].core, runner.read_ns
+    before = (r.state.core(core).value, r.state.core(core).fb)
+    hardware.machine_check(core, True)
+    seen = len(runner.seen)
+    stepped_until(r, lambda: len(runner.seen) > seen)
+    boot, since, next_boot, through = hardware.harvests[-1]
+    assert (since, next_boot, through > since) == (read_point, False, True)
+    assert (r.state.core(core).value, r.state.core(core).fb) != before
+
+
+@pytest.mark.req("L18.d.3.between")
+def test_a_test_without_a_read_point_leaves_nothing_to_read_before_the_next(tmp_path):
+    hardware = KernelLog()
+    r = rig(tmp_path, hardware, FakeRunner(hardware))
+    live1_in_flight(r)
+    one_test(r)
+    read = len(hardware.harvests)
+    seen = len(r.runner.seen)
+    stepped_until(r, lambda: len(r.runner.seen) > seen)
+    assert len(hardware.harvests) == read
+
+
 @pytest.mark.req("L18.d.3.unread")
 def test_a_failed_read_before_the_first_test_after_a_resume_pauses_before_any_test_and_loses_nothing(tmp_path, clock):
     hardware = KernelLog()
@@ -2431,7 +2907,7 @@ def test_a_failed_read_before_the_first_test_after_a_resume_pauses_before_any_te
     rested(r)
     assert (r.state.pause.reason, r.state.pause.detail, len(runner.seen)) == (
         PauseReason.KERNEL_LOG_UNREAD,
-        "the kernel log since the resume could not be read: journalctl -b exited 1",
+        "the kernel log since its last read could not be read: journalctl -b exited 1",
         seen,
     )
     hardware.problem = None
@@ -2470,10 +2946,11 @@ def test_a_resume_that_cannot_read_its_session_back_saves_no_read_point_an_earli
 
     monkeypatch.setattr(r.store, "save", save_fails_once)
     r.resume(1)
-    assert r.state.pause.reason is PauseReason.DATABASE
+    assert (r.state.lifecycle, "is not resumed" in r.refused, r.read_to) == (Lifecycle.IDLE, True, {})
+    r.refused = None
     monkeypatch.setattr(r.store, "load", second_load_fails)
     r.resume(1)
-    assert (len(loads), r.state.pause.reason) == (2, PauseReason.DATABASE)
+    assert (len(loads), r.state.lifecycle, r.read_to) == (2, Lifecycle.IDLE, {})
     r.post(Abort())
     again = rig(tmp_path, hardware, db=r.store.db)
     again.resume(1)
@@ -2496,7 +2973,7 @@ def test_a_session_carried_on_from_a_resume_in_its_boot_reads_nothing_from_its_p
     if carry == "restart":
         r.restart_on_setup(True)
     else:
-        r.continue_on_setup()
+        r.continue_on_setup(acknowledged=False)
     one_test(r)
     assert (r.state.session_id, hardware.harvests[reads:]) == (2, [])
 
@@ -2563,6 +3040,11 @@ def test_a_record_3_s_after_the_first_write_whose_window_reaches_past_the_start_
     assert (r.state.lifecycle, record.fb, record.value > value) == (Lifecycle.RUNNING, value, True)
 
 
+def charged(rows, core: int, logged_ns: int, window_s: int) -> tuple[int, bool] | None:
+    found = charge(rows, core, logged_ns, window_s)
+    return None if found is None else (found.value, not found.value or found.wrote is not None)
+
+
 @pytest.mark.req("L18.d.3.charged")
 def test_a_session_s_first_co_read_in_a_boot_stands_for_its_core_from_that_boot_s_start(tmp_path, clock):
     hardware = KernelLog(co={0: -3, 1: 0, 8: 0})
@@ -2573,9 +3055,9 @@ def test_a_session_s_first_co_read_in_a_boot_stands_for_its_core_from_that_boot_
     r = away(tmp_path, r, "close")
     r.resume(1)
     observed = r.store.observed("boot-a")
-    assert [read.value for read in observed if isinstance(read, CoRead) and read.core_id == 0][:2] == [-3, 0]
-    assert charged_value(observed, 0, before_the_read, 5) == -3
-    assert [charged_value(observed, 0, seconds * 1_000_000_000, 5) for seconds in (5, 3)] == [-3, None]
+    assert next(read.value for read in observed if isinstance(read, CoRead) and read.core_id == 0) == -3
+    assert charged(observed, 0, before_the_read, 5) == (-3, False)
+    assert [charged(observed, 0, seconds * 1_000_000_000, 5) for seconds in (5, 3)] == [(-3, False), None]
 
 
 def unplaced_notes(r: LiveRig) -> list[str]:
@@ -2617,7 +3099,14 @@ def test_a_placed_record_read_with_an_unplaced_one_is_applied_and_the_session_ru
         -3,
         -4,
     )
-    assert [effect.kind for effect in judged.effects if isinstance(effect, Announce)] == ["record_unplaced"]
+    assert [(effect.kind, effect.text) for effect in judged.effects if isinstance(effect, Announce)] == [
+        (
+            "record_unplaced",
+            "core 0's machine check is charged to its current value -2: the CO journal cannot place its moment",
+        ),
+        ("judged", "core 1 at -4, corrected machine check, now at -3"),
+        ("judged", "core 0 at -2, corrected machine check, now at -1"),
+    ]
 
 
 @pytest.mark.req("L18.d.3.repeat")
@@ -2649,7 +3138,7 @@ def test_a_carried_on_session_s_record_is_placed_by_the_co_its_parent_read_and_w
     if carry == "restart":
         r.restart_on_setup(True)
     else:
-        r.continue_on_setup()
+        r.continue_on_setup(acknowledged=False)
     child = r.state.session_id
     stepped_until(r, lambda: r.worker is not None)
     core, value = r.state.slot.spec.core, r.state.slot.spec.value
@@ -2681,7 +3170,7 @@ def test_a_record_logged_within_the_check_interval_and_the_timer_s_rounding_is_c
 
 
 @pytest.mark.req("L18.d.3.outside")
-def test_a_record_on_a_core_another_program_wrote_while_paused_is_charged_to_its_current_value_then_pauses(
+def test_a_record_the_journal_places_at_the_cut_test_on_a_core_another_program_wrote_fails_that_value_then_pauses(
     tmp_path, clock
 ):
     hardware = KernelLog()
@@ -2695,8 +3184,29 @@ def test_a_record_on_a_core_another_program_wrote_while_paused_is_charged_to_its
     r.resume(1)
     record = r.state.core(core)
     assert (r.state.pause.reason, record.fb, record.value > value) == (PauseReason.OUTSIDE_WRITE, value, True)
-    assert unplaced_notes(r) == [
-        f"core {core}'s machine check is charged to its current value {value}: another program wrote its CO"
+    assert (unplaced_notes(r), unjudged_notes(r)) == ([], [])
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_record_the_journal_places_at_no_value_of_the_tuner_s_on_a_core_another_program_wrote_fails_no_value(
+    tmp_path, clock
+):
+    hardware = KernelLog()
+    r = started_long_ago(tmp_path, hardware, clock)
+    stepped_until(r, lambda: r.worker is not None)
+    core = r.state.slot.spec.core
+    stood = r.state.core(core)
+    assert stood.value != 0
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    hardware.co[core] = -30
+    r.resume(1)
+    record = r.state.core(core)
+    assert (r.state.pause.reason, record.fb, record.value) == (PauseReason.OUTSIDE_WRITE, stood.fb, stood.value)
+    assert (unplaced_notes(r), stock_checks(r)) == ([], 0)
+    assert unjudged_notes(r) == [
+        f"core {core}'s machine check is not judged: another program wrote its CO, so the value it ran at is unknown"
     ]
 
 
@@ -2831,9 +3341,10 @@ def another_session_wrote(r: LiveRig, value) -> None:
 
 
 @pytest.mark.req("L18.d.3.charged")
+@pytest.mark.parametrize("record", [True, False], ids=["with a record to place", "with none"])
 @pytest.mark.parametrize("whose", ["another session's", "its own"])
-def test_a_resume_that_meets_a_corrupted_co_journal_row_in_its_boot_pauses_as_database_naming_the_session(
-    tmp_path, whose
+def test_a_resume_that_meets_a_corrupted_co_journal_row_in_its_boot_is_refused_naming_the_session(
+    tmp_path, whose, record
 ):
     hardware = KernelLog()
     r = rig(tmp_path, hardware)
@@ -2844,15 +3355,16 @@ def test_a_resume_that_meets_a_corrupted_co_journal_row_in_its_boot_pauses_as_da
         r.store.db._execute_raw("UPDATE tuner_co_journal SET value='x' WHERE id=(SELECT min(id) FROM tuner_co_journal)")
     else:
         another_session_wrote(r, "x")
-    hardware.machine_check(0, True)
+    if record:
+        hardware.machine_check(0, True)
     r.resume(1)
     named = 1 if whose == "its own" else 2
-    assert r.state.pause.reason is PauseReason.DATABASE
-    assert f"session {named} is unreadable: core 0 has CO journal value 'x'" in r.state.pause.detail
+    assert r.state.lifecycle is Lifecycle.IDLE
+    assert f"session {named} is unreadable: core 0 has CO journal value 'x'" in r.refused
 
 
 @pytest.mark.req("L18.d.3.charged")
-def test_a_resume_that_meets_a_corrupted_co_read_in_its_boot_pauses_as_database_naming_the_session(tmp_path):
+def test_a_resume_that_meets_a_corrupted_co_read_in_its_boot_is_refused_naming_the_session(tmp_path):
     hardware = KernelLog()
     r = rig(tmp_path, hardware)
     r.start(config(), 1, 7, True)
@@ -2861,8 +3373,8 @@ def test_a_resume_that_meets_a_corrupted_co_read_in_its_boot_pauses_as_database_
     r.store.db._execute_raw("UPDATE tuner_co_reads SET value='x' WHERE id=(SELECT min(id) FROM tuner_co_reads)")
     hardware.machine_check(0, True)
     r.resume(1)
-    assert r.state.pause.reason is PauseReason.DATABASE
-    assert "session 1 is unreadable: core 0 has CO read 'x'" in r.state.pause.detail
+    assert r.state.lifecycle is Lifecycle.IDLE
+    assert "session 1 is unreadable: core 0 has CO read 'x'" in r.refused
 
 
 @pytest.mark.req("L18.d.3.split")
@@ -3001,7 +3513,8 @@ def test_the_read_before_the_first_test_is_judged_only_while_that_test_waits():
 
 
 @pytest.mark.req("L18.d.4.3a")
-def test_a_record_from_a_dead_boot_whose_database_fell_behind_counts_at_stock_and_moves_no_core():
+@pytest.mark.parametrize("journaled", [False, True], ids=["charged to nothing", "charged to its last journaled value"])
+def test_a_record_from_a_dead_boot_whose_database_fell_behind_counts_at_stock_and_moves_no_core(journaled):
     fake = fresh(3, [-3, -1, -2], 1, max_offset=-5, k_1t=2, k_2t=1)
     start(fake)
     while fake.worker is None or fake.state.flow.stage is not Stage.LIVE1:
@@ -3009,7 +3522,7 @@ def test_a_record_from_a_dead_boot_whose_database_fell_behind_counts_at_stock_an
     tested = fake.worker.spec.core
     other = next(r for r in fake.state.cores if r.core != tested and r.value != 0)
     fake.marker, fake.behind = (fake.boot, 1), {(1, fake.boot)}
-    fake.crash((Evidence(other.core, True), Evidence(tested, True)))
+    fake.crash((Evidence(other.core, True, other.value if journaled else None), Evidence(tested, True)))
     fake.post(Resume(1))
     record = fake.state.core(other.core)
     assert (record.value, record.fb, fake.state.incidents) == (other.value, other.fb, (Incident.CRASH,))
@@ -3028,15 +3541,234 @@ def test_a_record_is_charged_to_the_latest_value_off_stock_its_core_held_over_th
         JournalRow(6, 1, 2, -4, "boot-a", 2 * s, False, False, False, ""),
         JournalRow(7, 1, 2, -6, "boot-a", None, True, False, False, ""),
     ]
-    assert [charged_value(rows, 0, 5 * s, window) for window in (2, 1, 4, 5)] == [-2, 0, -2, None]
-    assert [charged_value(rows, 0, logged, 0) for logged in (4 * s, 4 * s - 1)] == [0, -2]
-    assert [charged_value(rows, 2, 3 * s, 1), charged_value(rows, 2, 1 * s, 0)] == [None, -3]
+    own, stock = (-2, True), (0, True)
+    assert [charged(rows, 0, 5 * s, window) for window in (2, 1, 4, 5)] == [own, stock, own, None]
+    assert [charged(rows, 0, logged, 0) for logged in (4 * s, 4 * s - 1)] == [stock, own]
+    assert [charged(rows, 2, 3 * s, 1), charged(rows, 2, 1 * s, 0)] == [None, (-3, True)]
     reads_last = [
         JournalRow(1, 1, 5, -5, "boot-a", 3 * s, True, False, False, ""),
         CoRead(5, -2, 1 * s),
         CoRead(5, -9, s // 2),
     ]
-    assert charged_value(reads_last, 5, 4 * s, 3) == -5
+    assert charged(reads_last, 5, 4 * s, 3) == (-5, True)
+
+
+def wrote(row: int, value: int, second: int, confirmed: bool = True) -> JournalRow:
+    return JournalRow(row, 1, 0, value, "boot-a", second * 1_000_000_000, confirmed, False, False, "")
+
+
+def read(value: int, second: int) -> CoRead:
+    return CoRead(0, value, second * 1_000_000_000)
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize(
+    ("rows", "logged", "window", "charge"),
+    [
+        ([wrote(1, -5, 1)], 9, 2, (-5, True)),
+        ([wrote(1, -5, 1), read(-5, 4)], 9, 2, (-5, True)),
+        ([wrote(1, -5, 1), read(-7, 4)], 9, 2, (-7, False)),
+        ([wrote(1, -5, 1), read(-7, 4)], 3, 1, (-5, True)),
+        ([wrote(1, -5, 1), read(-7, 4), read(-7, 6)], 9, 2, (-7, False)),
+        ([wrote(1, -5, 1), read(-7, 4), wrote(2, -6, 6)], 9, 2, (-6, True)),
+        ([wrote(1, -5, 1), read(-7, 4), wrote(2, 0, 6)], 7, 4, (-7, False)),
+        ([wrote(1, -5, 1), read(-7, 4), read(-5, 6)], 9, 2, (-5, False)),
+        ([wrote(1, -5, 1), wrote(2, 0, 2), read(-5, 4)], 9, 2, (-5, False)),
+        ([wrote(1, -5, 1), wrote(2, 0, 2), read(0, 4)], 9, 2, (0, True)),
+        ([read(-2, 0)], 6, 3, (-2, False)),
+        ([read(-2, 0), wrote(1, 0, 5)], 6, 3, (-2, False)),
+        ([read(-2, 0), wrote(1, -2, 5)], 9, 3, (-2, True)),
+        ([wrote(1, -5, 1), wrote(2, -6, 2, confirmed=False), read(-5, 4)], 9, 2, (-5, True)),
+        ([wrote(1, -5, 1), wrote(2, -6, 2, confirmed=False), read(-6, 4)], 9, 2, (-6, True)),
+        ([wrote(1, -5, 1), wrote(2, -6, 2, confirmed=False), read(-9, 4)], 9, 2, (-9, False)),
+        ([wrote(1, -5, 1), wrote(2, -6, 2, confirmed=False), read(-9, 4)], 3, 2, None),
+        (
+            [
+                wrote(1, 0, 1),
+                wrote(2, -6, 2, confirmed=False),
+                read(-6, 4),
+                wrote(3, 0, 12, confirmed=False),
+                read(-6, 14),
+            ],
+            20,
+            2,
+            (-6, True),
+        ),
+        ([wrote(1, -5, 1), read(0, 10), read(-5, 20)], 30, 2, (-5, False)),
+        ([read(-30, 1), wrote(1, 0, 10, confirmed=False), wrote(2, 0, 11)], 12, 5, (-30, False)),
+        ([wrote(1, -5, 1), wrote(2, 0, 8, confirmed=False)], 9, 2, (-5, True)),
+        ([wrote(1, -5, 1), wrote(2, 0, 3, confirmed=False)], 20, 2, None),
+        ([wrote(1, -5, 1), read(-30, 5), wrote(2, 0, 6, confirmed=False), read(-30, 18)], 20, 6, (-30, False)),
+        ([wrote(1, -5, 1), wrote(2, -6, 6, confirmed=False), read(-6, 18)], 20, 6, (-6, True)),
+        ([wrote(1, -5, 1), wrote(2, 0, 6, confirmed=False), read(0, 18)], 20, 6, None),
+        ([wrote(1, -5, 1), wrote(2, -6, 6, confirmed=False)], 20, 6, None),
+    ],
+    ids=[
+        "the tool's write",
+        "a read that shows the tool's last write",
+        "a read of another value",
+        "logged before that read",
+        "a second read of the other value",
+        "the tool wrote over the other value",
+        "the tool sent the other value to stock inside the window",
+        "the tool's number again after a read of another value",
+        "a read of a number the tool wrote earlier but not last",
+        "a read of stock",
+        "the value the boot set",
+        "the boot's value before the tool's first write",
+        "the tool wrote the number the boot had set",
+        "a read of the value confirmed before an unconfirmed write",
+        "a read of an unconfirmed write",
+        "a read of another value after an unconfirmed write",
+        "an unconfirmed write in the window",
+        "a read of an unconfirmed write, then a refused write of 0",
+        "the tool's number again after a read of stock",
+        "a refused write of 0 inside the window, over a value only read",
+        "a refused write of 0 inside the window, over the tool's value",
+        "a refused write of 0 before the window",
+        "a read of another value inside the window after a refused write of 0 before it",
+        "a read inside the window of the tool's own refused write before it",
+        "a read of stock inside the window after a refused write of 0 before it",
+        "a refused write off stock before the window",
+    ],
+)
+def test_a_charge_is_the_tool_s_own_only_where_its_journal_put_that_value_on_the_core(rows, logged, window, charge):
+    assert charged(rows, 0, logged * 1_000_000_000, window) == charge
+
+
+NOT_WRITTEN = "the tuner did not write that value"
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_timer_read_names_a_record_at_a_value_the_tuner_did_not_write_and_neither_moves_a_core_nor_pauses():
+    s, world = fine_at(-3, None)
+    theirs = (Evidence(0, True, -7), Evidence(0, False, -7), Evidence(1, True, -9))
+    result = transition(s, KernelLogRead(s.slot.token, theirs=theirs), world)
+    assert result.state.cores == s.cores
+    assert (result.state.lifecycle, result.state.pause, result.state.incidents) == (Lifecycle.RUNNING, None, ())
+    assert notes(result, "judged") == []
+    assert notes(result, "record_unjudged") == [
+        unjudged(0, "corrected machine check charged to -7", NOT_WRITTEN),
+        unjudged(0, "uncorrected machine check charged to -7", NOT_WRITTEN),
+        unjudged(1, "corrected machine check charged to -9", NOT_WRITTEN),
+    ]
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_timer_read_judges_the_tuner_s_own_records_beside_one_at_a_value_it_did_not_write():
+    s, world = fine_at(-3, None)
+    alone = transition(s, KernelLogRead(s.slot.token, (Evidence(0, True, -3),)), world)
+    both = transition(s, KernelLogRead(s.slot.token, (Evidence(0, True, -3),), theirs=(Evidence(1, True, -9),)), world)
+    assert alone.state.core(0).fb == -3
+    assert both.state.cores == alone.state.cores
+    assert notes(both, "judged") == notes(alone, "judged")
+    assert (both.state.lifecycle, both.state.pause) == (alone.state.lifecycle, alone.state.pause)
+
+
+def read_after_a_clean_end(s: SessionState, world, *records: Evidence, same_boot: bool = False, **facts):
+    read = CrashEvidenceRead(
+        Resume(1), False, same_boot, True, evidence=records, co_now=((0, 0), (1, 0), (2, 0)), **facts
+    )
+    return transition(s, read, world)
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("same_boot", [True, False], ids=["same boot", "after a restart"])
+def test_a_resume_names_a_record_at_a_value_the_tuner_did_not_write_and_judges_the_others(same_boot):
+    s, world = resuming_from(Stage.LIVE1, {})
+    alone = read_after_a_clean_end(s, world, Evidence(1, True, -6), same_boot=same_boot)
+    both = read_after_a_clean_end(s, world, Evidence(1, True, -6), same_boot=same_boot, theirs=(Evidence(0, True, -9),))
+    assert alone.state.core(1).fb == -6
+    assert both.state.cores == alone.state.cores
+    assert notes(both, "judged") == notes(alone, "judged")
+    assert notes(both, "record_unjudged") == [unjudged(0, "corrected machine check charged to -9", NOT_WRITTEN)]
+    if same_boot:
+        assert (both.state.lifecycle, both.state.pause) == (alone.state.lifecycle, alone.state.pause)
+    else:
+        assert (both.state.pause.reason, both.state.pause.cores) == (PauseReason.HELD_KNOB, (0,))
+
+
+@pytest.mark.req("L18.d.4.charged")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_record_no_moment_places_on_a_core_the_tuner_held_is_judged_beside_one_at_a_value_it_did_not_write(stage):
+    s, world = resuming_from(stage, {})
+    died = ((0, -5), (1, -6), (2, 0))
+    alone = read_at_resume(s, world, Evidence(1, True), died_at=died)
+    both = read_at_resume(s, world, Evidence(1, True), died_at=died, theirs=(Evidence(1, False, -30),))
+    assert (alone.state.core(1).fb, both.state.core(1).fb) == (-6, -6)
+    assert notes(both, "record_unjudged") == [unjudged(1, "uncorrected machine check charged to -30", NOT_WRITTEN)]
+
+
+@pytest.mark.req("L18.d.4.3b")
+def test_an_uncorrected_record_at_a_value_the_tuner_did_not_write_is_the_crash_and_convicts_no_core_in_test():
+    s, world = resuming_from(Stage.SEARCH, {})
+    crash = read_at_resume(s, world)
+    theirs = read_at_resume(s, world, Evidence(0, True, -1), theirs=(Evidence(0, False, -9), Evidence(1, False, -9)))
+    assert crash.state.core(0).crash_count == 1
+    assert (theirs.state.core(0).crash_count, theirs.state.core(0).fb) == (0, -1)
+    assert theirs.state.pause.reason is PauseReason.HELD_KNOB
+    assert "core 0 crashed the machine at a value this session does not own" in theirs.state.pause.detail
+    assert theirs.state.pause.cores == (0, 1)
+    assert "core 0 logged a machine check" not in theirs.state.pause.detail
+    assert notes(theirs, "record_unjudged") == [
+        unjudged(0, "uncorrected machine check charged to -9", NOT_WRITTEN),
+        unjudged(1, "uncorrected machine check charged to -9", NOT_WRITTEN),
+    ]
+    corrected = read_at_resume(s, world, theirs=(Evidence(1, True, -9),))
+    assert corrected.state.cores == crash.state.cores
+    assert (corrected.state.pause.reason, corrected.state.pause.cores) == (PauseReason.HELD_KNOB, (1,))
+    assert "core 1 logged a machine check at a value this session does not own" in corrected.state.pause.detail
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_record_of_a_core_another_program_held_at_its_boot_s_end_counts_only_where_the_journal_places_it():
+    s, world = resuming_from(Stage.LIVE1, {})
+    not_ours = "its core held a value this session did not write when the last boot ended"
+    placed = read_after_a_clean_end(s, world, Evidence(1, True, -6), unowned_at_death=(1,))
+    unplaced = read_after_a_clean_end(s, world, Evidence(1, True), unowned_at_death=(1,))
+    behind = read_after_a_clean_end(s, world, Evidence(1, True, -6), unowned_at_death=(1,), stale_db=True)
+    assert s.core(1).fb < -6
+    assert (placed.state.core(1).fb, notes(placed, "record_unjudged")) == (-6, [])
+    assert 2 not in {r.core for r in s.cores}
+    outside = read_after_a_clean_end(s, world, Evidence(2, True, -6), unowned_at_death=(2,))
+    assert outside.state.cores == read_after_a_clean_end(s, world).state.cores
+    assert notes(outside, "record_unjudged") == [unjudged(2, "corrected machine check charged to -6", not_ours)]
+    assert (outside.state.pause.reason, outside.state.pause.cores) == (PauseReason.HELD_KNOB, (2,))
+    for result, at in ((unplaced, "with no charge"), (behind, "charged to 0")):
+        assert result.state.core(1) == s.core(1)
+        assert notes(result, "record_unjudged") == [unjudged(1, f"corrected machine check {at}", not_ours)]
+        assert (result.state.pause.reason, result.state.pause.cores) == (PauseReason.HELD_KNOB, (1,))
+
+
+@pytest.mark.req("L18.d.4.3a")
+def test_a_record_at_a_value_the_tuner_did_not_write_counts_at_stock_like_the_others_where_the_database_fell_behind():
+    s, world = resuming_from(Stage.LIVE1, {})
+    theirs = read_at_resume(s, world, stale_db=True, theirs=(Evidence(1, True, -9),))
+    ours = read_at_resume(s, world, Evidence(1, True, -9), stale_db=True)
+    assert (theirs.state, theirs.effects) == (ours.state, ours.effects)
+    assert theirs.state.incidents
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_machine_check_logged_after_a_resume_took_the_core_back_is_read_by_the_timer_as_another_program_s(
+    tmp_path, clock
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.SEARCH)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = -30
+    clock.advance(600)
+    r.resume(1, take_back=True)
+    stood = r.state.core(core)
+    assert (r.state.lifecycle, hardware.co[core]) == (Lifecycle.RUNNING, 0)
+    clock.advance(1)
+    hardware.machine_check(core, True)
+    last = last_event(r)
+    stepped_until(r, lambda: told_since(r, last, "record_unjudged"))
+    assert (r.state.lifecycle, r.state.incidents) == (Lifecycle.RUNNING, ())
+    assert (r.state.core(core).value, r.state.core(core).fb) == (stood.value, stood.fb)
+    assert told_since(r, last, "record_unjudged") == [
+        unjudged(core, "corrected machine check charged to -30", NOT_WRITTEN)
+    ]
 
 
 def fine_at(value: int, fb: int | None, stage: Stage = Stage.SEARCH) -> tuple[SessionState, object]:
@@ -3100,7 +3832,10 @@ def test_a_record_that_sets_a_fail_bound_outranks_a_counted_stock_record_that_ch
     for records in ((stock, bound), (bound, stock)):
         judged, aside = _evidence_applied(s, records)
         assert (judged.core(0).value, judged.core(0).fb, judged.incidents) == (-3, -5, (Incident.STOCK_MACHINE_CHECK,))
-        assert [note.text for note in aside] == [counted_aside(0, "corrected machine check charged to 0")]
+        assert [note.text for note in aside] == [
+            counted_aside(0, "corrected machine check charged to 0"),
+            "core 0 at -5, corrected machine check, now at -3",
+        ]
 
 
 @pytest.mark.req("L18.d.3.core")
@@ -3244,25 +3979,33 @@ def test_a_late_repeat_read_by_a_second_resume_after_one_that_paused_moves_its_c
     assert unjudged_notes(r) == [repeat_note(0, -3, -3)]
 
 
-@pytest.mark.req("L18.d.3.core")
-def test_the_core_a_same_boot_resume_fails_for_the_test_its_database_lost_is_judged_once():
+@pytest.mark.req("L18.d.3.core", "L18.d.4.unstored")
+@pytest.mark.parametrize(
+    ("lost", "how"),
+    [({"stale_db": True}, "the database lost"), ({}, "the session state never held")],
+)
+def test_the_core_a_same_boot_resume_fails_for_the_test_its_database_lost_is_judged_once(lost, how):
     fake = fresh(2, [-3, -2], 1, max_offset=-8, k_1t=1)
     start(fake)
     while fake.worker is None:
         assert fake.progress()
     core, value = fake.worker.spec.core, fake.worker.spec.value
-    cut = replace(fake.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.RESUMING, "reading"))
+    cut = replace(
+        fake.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
     stock = tuple((c, 0) for c, _ in fake.layout.cpus_of)
 
     def resumed(*records: Evidence):
         read = CrashEvidenceRead(
+            Resume(1),
             dirty_end=False,
             was_running=True,
             same_boot=True,
-            stale_db=True,
             marked_now=True,
             evidence=records,
             co_now=stock,
+            in_flight=held_in_flight(cut, None if lost else FAILED),
+            **lost,
         )
         return transition(cut, read, fake.world())
 
@@ -3276,7 +4019,7 @@ def test_the_core_a_same_boot_resume_fails_for_the_test_its_database_lost_is_jud
             unjudged(
                 core,
                 f"corrected machine check charged to {value}",
-                f"the fail verdict on core {core}'s test, whose result the database lost, decided its verdict",
+                f"the fail verdict on core {core}'s test, whose result {how}, decided its verdict",
             )
         ],
     )
@@ -3489,12 +4232,95 @@ def resuming_from(stage: Stage, values: dict[int, int]) -> tuple[SessionState, o
     s = fake.state
     for core, value in values.items():
         s = s.with_core(replace(s.core(core), value=value, fb=None))
-    return replace(s, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.RESUMING, "reading")), fake.world()
+    return replace(
+        s, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    ), fake.world()
 
 
-def read_at_resume(s: SessionState, world, *records: Evidence, same_boot: bool = False, **facts):
-    read = CrashEvidenceRead(not same_boot, same_boot, True, evidence=records, co_now=((0, 0), (1, 0), (2, 0)), **facts)
+FAILED = Report(Group.SILICON, 1.0)
+
+
+def held_in_flight(s: SessionState, report: Report | None = None) -> tuple[Spec, Report | None] | None:
+    """The row of the test a stored state holds in flight, as the driver reads it back with the result it holds."""
+    tested = next((record for record in s.cores if record.in_test), None)
+    if tested is None:
+        return None
+    stage = s.flow.stage
+    load = Load.MEMORY if stage is Stage.MEMORY else STAGE_CYCLES.get(stage, (Load.ONE_T,))[0]
+    vector = tuple((core, resident(s, core)) for core, _ in s.baseline)
+    value = resident(s, tested.core)
+    return Spec(Klass.T1, tested.core, value, (), 60.0, vector, stage, load), report
+
+
+def read_at_resume(
+    s: SessionState,
+    world,
+    *records: Evidence,
+    same_boot: bool = False,
+    dirty_end: bool | None = None,
+    reported: Report | None = None,
+    **facts,
+):
+    read = CrashEvidenceRead(
+        Resume(1),
+        not same_boot if dirty_end is None else dirty_end,
+        same_boot,
+        True,
+        evidence=records,
+        co_now=((0, 0), (1, 0), (2, 0)),
+        in_flight=held_in_flight(s, reported),
+        **facts,
+    )
     return transition(s, read, world)
+
+
+def in_a_one_core_test(stage: Stage):
+    if stage is Stage.SEARCH:
+        return two_of_three_in(stage), 0
+    fake = fresh(2, [-12, -6], 1, max_offset=-20, k_1t=2)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not Stage.LIVE1:
+        assert fake.progress()
+    fake.crash(())
+    fake.post(Resume(1))
+    while fake.worker is None or fake.worker.spec.stage is not stage or len(current_group(fake.state.flow.bisect)) != 1:
+        assert fake.progress()
+    return fake, current_group(fake.state.flow.bisect)[0]
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.BISECT])
+def test_a_crash_with_only_a_core_in_test_that_held_a_value_the_session_did_not_write_convicts_no_core(stage):
+    fake, core = in_a_one_core_test(stage)
+    s = replace(fake.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user"))
+    co_now = tuple((each, 0) for each, _ in fake.layout.cpus_of)
+    stood = s.core(core)
+
+    def after_a_crash(**facts) -> tuple[int | None, int]:
+        read = CrashEvidenceRead(Resume(1), True, False, True, co_now=co_now, **facts)
+        now = transition(s, read, fake.world()).state.core(core)
+        return now.fb, now.crash_count
+
+    assert after_a_crash() != (stood.fb, stood.crash_count)
+    assert after_a_crash(unowned_at_death=(core,)) == (stood.fb, stood.crash_count)
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_validation_owes_its_stage_again_after_a_machine_check_on_a_core_that_held_a_value_not_the_session_s():
+    fake = fresh(3, [-12, -6, -3], 1, max_offset=-20, k_1t=2)
+    start(fake)
+    run_to_rest(fake, 20_000)
+    fake.post(ValidateProfile(1))
+    while fake.worker is None:
+        assert fake.progress()
+    s = replace(fake.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user"))
+    co_now = tuple((r.core, 0) for r in s.cores)
+
+    def owed_after(**facts) -> tuple[Stage, ...]:
+        read = CrashEvidenceRead(Resume(1), False, False, True, evidence=(Evidence(0, True),), co_now=co_now, **facts)
+        return transition(s, read, fake.world()).state.flow.unreplayed
+
+    assert (owed_after(), owed_after(unowned_at_death=(0,))) == ((), (s.flow.stage,))
 
 
 HELD_CRASH = "core 2 crashed the machine at a value this session does not own"
@@ -3513,7 +4339,7 @@ HELD_CRASH = "core 2 crashed the machine at a value this session does not own"
         ),
         (
             {0: 0, 1: -6},
-            {"suspects": (0,)},
+            {"suspects": ((0, 0),)},
             (Evidence(1, True),),
             (PauseReason.STOCK_UNSTABLE, (0,), "core 0 crashed at 0"),
             (-5, -6, 0, 1, ()),
@@ -3572,7 +4398,7 @@ def test_a_resume_that_pauses_early_judges_the_other_records_of_its_read_first(v
             {"stale_db": True},
             "core 0 fails at stock with every core at 0; 2 crashes nobody could be blamed for",
         ),
-        ((Incident.CRASH, Incident.CRASH), {"suspects": (0,)}, "core 0 crashed at 0"),
+        ((Incident.CRASH, Incident.CRASH), {"suspects": ((0, 0),)}, "core 0 crashed at 0"),
     ],
 )
 def test_a_resume_that_pauses_early_names_the_incident_limit_only_when_its_own_crash_reaches_it(stored, facts, detail):
@@ -3618,7 +4444,7 @@ def test_a_dead_boot_s_uncorrected_record_on_a_tuned_core_convicts_it_beside_a_h
         (Stage.SEARCH, {}, (Evidence(2, False), Evidence(0, False)), {}),
         (Stage.STEADY, {}, (Evidence(2, False), Evidence(0, False)), {}),
         (Stage.SEARCH, {}, (Evidence(2, False), Evidence(0, False), Evidence(1, True)), {}),
-        (Stage.LIVE1, {0: 0}, (Evidence(1, True),), {"suspects": (0,)}),
+        (Stage.LIVE1, {0: 0}, (Evidence(1, True),), {"suspects": ((0, 0),)}),
     ],
 )
 def test_a_crash_that_brings_the_resume_streak_to_its_limit_quarantines_before_any_pause(stage, values, records, facts):
@@ -3681,8 +4507,8 @@ def test_every_uncorrected_record_of_a_convicted_core_is_judged_at_stock_or_name
 @pytest.mark.req("L18.d.4.charged", "L18.d.4.3b")
 def test_a_record_of_a_core_convicted_at_0_is_charged_before_it_is_set_aside_so_both_twins_are_stock_verdicts():
     s, world = resuming_from(Stage.LIVE1, {0: 0})
-    uncharged = read_at_resume(s, world, Evidence(0, True), suspects=(0,)).state
-    charged = read_at_resume(s, world, Evidence(0, True, 0), suspects=(0,)).state
+    uncharged = read_at_resume(s, world, Evidence(0, True), suspects=((0, 0),)).state
+    charged = read_at_resume(s, world, Evidence(0, True, 0), suspects=((0, 0),)).state
     assert (uncharged, uncharged.incidents) == (charged, (Incident.STOCK_MACHINE_CHECK,))
 
 
@@ -3694,6 +4520,289 @@ def test_a_record_set_aside_is_named_once_and_never_as_unplaced():
     lost = read_at_resume(s, world, Evidence(0, True), same_boot=True, stale_db=True)
     named = [(notes(result, "record_unplaced"), len(notes(result, "record_unjudged"))) for result in (convicted, lost)]
     assert named == [([], 2), ([], 1)]
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(
+    ("facts", "how"),
+    [
+        (
+            {"same_boot": True, "stale_db": True, "no_failure": True, "reported": FAILED},
+            "stored and the session state not",
+        ),
+        ({"stale_db": True, "no_failure": True, "reported": FAILED}, "stored and the session state not"),
+        ({"other_session_wrote": True, "reported": FAILED}, "stored and the session state not"),
+        (
+            {"other_session_wrote": True, "stale_db": True, "no_failure": True, "reported": FAILED},
+            "stored and the session state not",
+        ),
+        ({"same_boot": True, "stale_db": True, "reported": FAILED}, "lost with the database"),
+    ],
+    ids=[
+        "same boot, a marker that says no failure was due",
+        "a later boot, a marker that says no failure was due",
+        "another session wrote after it",
+        "another session wrote after it, and such a marker",
+        "the database lost it and its row holds it",
+    ],
+)
+def test_a_failure_of_the_test_in_flight_counts_whatever_else_the_resume_reads(facts, how):
+    s, world = resuming_from(Stage.LIVE1, {})
+    result = read_at_resume(s, world, **facts)
+    assert f"core 0 live1 test at -12, result {how}, failed" in notes(result, "judged")
+    assert result.state.core(0).fb == -12
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_stored_live1_failure_of_a_core_at_0_is_not_counted_beside_a_crash_that_convicts_another_core():
+    s, world = resuming_from(Stage.LIVE1, {0: 0})
+    result = read_at_resume(s, world, Evidence(1, False, None), reported=FAILED)
+    assert notes(result, "judged") == ["core 1 at -6, last boot crashed, now at -3"]
+    assert (result.state.flow.live1.solo, result.state.core(0).fb) == (None, None)
+    alone = read_at_resume(s, world, reported=FAILED)
+    assert alone.state.flow.live1.solo == 0
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(
+    ("stage", "values", "died_at", "judged"),
+    [
+        (
+            Stage.SEARCH,
+            {},
+            ((1, -3),),
+            [
+                "core 0 search test at -5, result stored and the session state not, failed",
+                "core 1 at -3, last boot crashed, now at -1",
+            ],
+        ),
+        (
+            Stage.LIVE1,
+            {},
+            (),
+            [
+                "core 0 live1 test at -12, result stored and the session state not, failed",
+                "core 1 at -6, last boot crashed, now at -3",
+            ],
+        ),
+        (
+            Stage.SOAK,
+            {0: 0},
+            ((1, -3),),
+            ["core 1 at -3, last boot crashed, now at 0"],
+        ),
+    ],
+    ids=["a search test", "a live1 test of a core at its own value", "an all-core test whose first core is at 0"],
+)
+def test_a_stored_failure_counts_beside_a_crash_that_convicts_another_core(stage, values, died_at, judged):
+    s, world = resuming_from(stage, values)
+    result = read_at_resume(s, world, Evidence(1, False, None), reported=FAILED, died_at=died_at)
+    assert notes(result, "judged") == judged
+
+
+def read_in_the_same_boot(s: SessionState, world, record: Evidence, co_now, **facts):
+    return transition(
+        s, CrashEvidenceRead(Resume(1), False, True, True, evidence=(record,), co_now=co_now, **facts), world
+    )
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize(
+    ("co_now", "facts", "pause"),
+    [
+        (((0, 0), (1, -6), (2, 0)), {"expected": ((0, 0), (1, -6), (2, 0))}, None),
+        (((0, None), (1, 0), (2, 0)), {}, PauseReason.SMU_READ),
+    ],
+    ids=["its core reads the value it is charged to, the session's own", "another core cannot be read"],
+)
+def test_a_record_of_a_core_no_other_program_wrote_is_judged_as_normal(co_now, facts, pause):
+    s, world = resuming_from(Stage.LIVE1, {})
+    result = read_in_the_same_boot(s, world, Evidence(1, True, -6), co_now, **facts)
+    assert notes(result, "judged") == ["core 1 at -6, corrected machine check, now at -5"]
+    assert (notes(result, "record_unjudged"), notes(result, "record_unplaced")) == ([], [])
+    assert (result.state.pause and result.state.pause.reason) == pause
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_failure_its_test_row_holds_counts_though_the_first_resume_could_not_store_its_state(tmp_path, monkeypatch):
+    r, hardware, failed = failed_and_died_before_the_session_was_stored(tmp_path, monkeypatch)
+    monkeypatch.undo()
+    again = rig(tmp_path, hardware, db=r.store.db)
+
+    def full(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as unwritable:
+        unwritable.setattr(again.store, "save", full)
+        again.resume(1)
+        assert (again.state.lifecycle, "is not resumed" in again.refused) == (Lifecycle.IDLE, True)
+    again.refused = None
+    again.resume(1)
+    assert again.state.core(failed["core"]).fb == failed["value"]
+    again.run_until_rest(0.01)
+    ran = [(s.core, s.value) for s in again.runner.seen if s.stage in (Stage.LIVE1, Stage.SEARCH)]
+    assert (failed["core"], failed["value"]) not in ran
+
+
+@pytest.mark.req("L18.d.4.unstored", "L05.G2")
+def test_a_failure_at_stock_its_test_row_holds_pauses_the_resume_as_stock_unstable(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and r.state.core(0).fb is not None)
+    hardware.boot, hardware.co = "boot-b", {0: 0, 1: 0, 8: 0}
+    again = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON), db=r.store.db)
+    again.resume(1)
+    stepped_until(again, lambda: again.worker is not None)
+    tested = again.state.core(0)
+    assert (again.state.flow.stage, tested.value, tested.in_test) == (Stage.SEARCH, 0, True)
+    save = again.store.save
+
+    def save_or_die(st, *args, **kwargs):
+        if not any(rec.in_test for rec in st.cores):
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    with monkeypatch.context() as dying:
+        dying.setattr(again.store, "save", save_or_die)
+        with pytest.raises(Killed):
+            stepped_until(again, again.at_rest)
+    failed = rows(again, "SELECT core, value, verdict FROM tuner_tests ORDER BY id DESC LIMIT 1")[0]
+    assert (failed["core"], failed["value"], failed["verdict"]) == (0, 0, "silicon")
+    last = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    last.resume(1)
+    pause = last.state.pause
+    assert pause is not None and (pause.reason, pause.detail, pause.cores) == (
+        PauseReason.STOCK_UNSTABLE,
+        "core 0 failed at its stock value",
+        (0,),
+    )
+    assert (last.worker, last.runner.seen) == (None, [])
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(
+    ("stage", "test"),
+    [
+        (Stage.SEARCH, "core 0 search test at -5"),
+        (Stage.LIVE1, "core 0 live1 test at -12"),
+        (Stage.STEADY, "steady test"),
+    ],
+)
+def test_a_machine_that_died_after_a_test_s_failure_was_stored_did_not_die_in_that_test(stage, test):
+    s, world = resuming_from(stage, {})
+    in_the_test = read_at_resume(s, world)
+    after_it = read_at_resume(s, world, reported=FAILED)
+    assert (in_the_test.state.incidents, in_the_test.state.resume_streak) == ((), 1)
+    assert (after_it.state.incidents, after_it.state.resume_streak) == ((Incident.CRASH,), 0)
+    assert notes(after_it, "judged") == [
+        f"{test}, result stored and the session state not, failed",
+        "last boot crashed, no core named, incidents 1 of 2",
+    ]
+
+
+@pytest.mark.req("L05.ruled_out", "L18.d.4.charged", "L18.d.3.core")
+@pytest.mark.parametrize("corrected", [True, False])
+@pytest.mark.parametrize(
+    ("facts", "stage"),
+    [
+        ({"suspects": ((0, -8),)}, Stage.SEARCH),
+        ({"suspects": ((0, -8),)}, Stage.LIVE1),
+        ({"suspects": ((0, -8),)}, Stage.STEADY),
+        ({"same_boot": True, "stale_db": True, "marked_now": True}, Stage.SEARCH),
+        ({"same_boot": True, "stale_db": True, "marked_now": True}, Stage.LIVE1),
+    ],
+)
+def test_a_record_at_a_milder_value_than_the_one_a_resume_fails_a_core_at_rules_that_value_out_too(
+    facts, stage, corrected
+):
+    s, world = resuming_from(stage, {0: -8})
+    alone = read_at_resume(s, world, **facts).state
+    steps = 1 if corrected else 3
+    for charged in range(-10, 0):
+        result = read_at_resume(s, world, Evidence(0, corrected, charged), **facts)
+        after, named = result.state.core(0), notes(result, "record_unjudged")
+        if charged <= -8:
+            assert (after, len(named)) == (alone.core(0), 1)
+        else:
+            landed = max(alone.core(0).value, min(0, charged + steps))
+            assert (after.value, after.fb, named) == (landed, charged, [])
+
+
+def at_rest_between_tests(stage: Stage, **core_0) -> tuple[SessionState, object]:
+    s, world = resuming_from(stage, {})
+    cores = tuple(replace(rec, in_test=False) for rec in s.cores)
+    s = replace(s, cores=cores)
+    return s.with_core(replace(s.core(0), **core_0)), world
+
+
+@pytest.mark.req("L18.d.4.3f", "L05.ruled_out")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1, Stage.STEADY, Stage.TIGHTEN])
+@pytest.mark.parametrize(
+    ("stands", "fb", "landed"),
+    [(-7, -8, -5), (-5, -8, -5), (-4, -8, -4), (0, None, 0), (-4, None, -4), (-4, -6, -4)],
+)
+def test_a_crash_between_tests_fails_a_core_at_the_value_on_it_and_never_deepens_where_it_stands(
+    stage, stands, fb, landed
+):
+    s, world = at_rest_between_tests(stage, phase=Phase.FINE, value=stands, fb=fb, best=None)
+    result = read_at_resume(s, world, suspects=((0, -8),))
+    after = result.state.core(0)
+    assert (result.state.lifecycle, result.state.pause, result.state.resume_streak) == (Lifecycle.RUNNING, None, 1)
+    assert (after.value, after.fb, after.crash_count) == (landed, -8 if fb is None else max(fb, -8), 1)
+    assert notes(result, "judged") == [f"core 0 at -8, last boot crashed, now at {landed}"]
+
+
+@pytest.mark.req("L18.d.4.3f", "L18.d.3.core")
+@pytest.mark.parametrize(("charged", "bound", "aside"), [(-6, -6, 0), (-8, -8, 1), (-9, -8, 1)])
+def test_a_record_of_a_suspect_is_weighed_against_the_journaled_value_the_core_is_failed_at(charged, bound, aside):
+    s, world = at_rest_between_tests(Stage.SEARCH, phase=Phase.FINE, value=-7, fb=None, best=None)
+    result = read_at_resume(s, world, Evidence(0, True, charged), suspects=((0, -8),))
+    after = result.state.core(0)
+    assert (after.value, after.fb) == (-5, bound)
+    assert len(notes(result, "record_unjudged")) == aside
+
+
+@pytest.mark.req("L18.d.4.3f")
+def test_a_journal_row_of_a_core_the_session_does_not_own_convicts_no_core():
+    s, world = at_rest_between_tests(Stage.SEARCH, phase=Phase.FINE, value=-7, fb=None, best=None)
+    assert 2 not in {record.core for record in s.cores}
+    result = read_at_resume(s, world, suspects=((2, -8),))
+    assert result.state.cores == s.cores
+    assert notes(result, "judged") == ["last boot crashed, no core named, incidents 1 of 2"]
+
+
+@pytest.mark.req("L18.d.4.death", "L18.d.4.3f")
+def test_a_record_that_names_one_core_leaves_another_core_with_an_unproven_value_as_it_stood():
+    s, world = at_rest_between_tests(Stage.STEADY, phase=Phase.PROVEN, value=-7, fb=None, best=None)
+    other = s.core(1)
+    held = ((0, -7), (1, other.value))
+    assert other.value < 0
+    result = read_at_resume(s, world, Evidence(0, False), suspects=held, died_at=held)
+    assert (result.state.core(0).fb, result.state.core(1)) == (-7, other)
+    assert notes(result, "judged") == ["core 0 at -7, last boot crashed, now at -4"]
+
+
+@pytest.mark.req("L18.d.4.3f", "K12.reclaim")
+def test_a_core_whose_first_value_killed_the_machine_before_its_walk_was_stored_lands_above_it():
+    s, world = at_rest_between_tests(Stage.SEARCH, phase=Phase.NOT_STARTED, value=0, fb=None, best=None, start=0)
+    after = read_at_resume(s, world, suspects=((0, -5),)).state.core(0)
+    assert (after.phase, after.value, after.fb, after.skipped, after.crash_count) == (Phase.PROVE, -2, -5, -5, 1)
+
+
+TESTS_OF_EVERY_CORE = (Stage.STEADY, Stage.TRANSIENT, Stage.TIGHTEN, Stage.MEMORY, Stage.SOAK)
+
+
+@pytest.mark.req("L18.d.3.core", "L05.ruled_out")
+@pytest.mark.parametrize("core", [0, 1], ids=["the first core in test", "another core"])
+@pytest.mark.parametrize("stage", TESTS_OF_EVERY_CORE)
+def test_a_lost_failure_of_a_test_of_every_core_sets_aside_no_record_of_a_core(stage, core):
+    s, world = resuming_from(stage, {0: -8, 1: -8})
+    for charged in (-10, -8, -6):
+        result = read_at_resume(s, world, Evidence(core, True, charged), same_boot=True, stale_db=True, marked_now=True)
+        after = result.state.core(core)
+        assert (after.value, after.fb) == (max(-8, charged + 1), charged)
+        assert notes(result, "record_unjudged") == []
 
 
 READ_ENDS = {"dead boot": (True, False), "same-boot resume": (False, True), "clean end": (False, False)}
@@ -3711,7 +4820,7 @@ def test_a_core_with_a_stock_record_and_a_tuned_one_counts_the_stock_incident_an
     else:
         s, world = resuming_from(Stage.LIVE1, {})
         dirty, same = READ_ENDS[kind]
-        read = CrashEvidenceRead(dirty, same, True, evidence=records, co_now=((0, 0), (1, 0), (2, 0)))
+        read = CrashEvidenceRead(Resume(1), dirty, same, True, evidence=records, co_now=((0, 0), (1, 0), (2, 0)))
         result = transition(s, read, world)
     after = result.state
     assert (after.incidents, after.core(1).value, after.core(1).fb) == (
@@ -3781,7 +4890,7 @@ def test_a_quarantine_names_every_cause_it_takes_over_from_the_pause():
     held = read_at_resume(replace(s, resume_streak=2), world, Evidence(2, False), Evidence(0, False))
     reverts = [effect for effect in held.effects if isinstance(effect, RevertAll)]
     s, world = resuming_from(Stage.LIVE1, {0: 0})
-    zero = read_at_resume(replace(s, resume_streak=2), world, suspects=(0,))
+    zero = read_at_resume(replace(s, resume_streak=2), world, suspects=((0, 0),))
     assert notes(held, "quarantined") == [f"{QUARANTINED}; {HELD_CRASH}"]
     assert notes(zero, "quarantined") == [f"{QUARANTINED}; core 0 crashed at 0"]
     assert reverts == [RevertAll(s.baseline, True)]
@@ -3994,7 +5103,9 @@ def test_a_dead_boot_s_record_the_journal_cannot_place_is_charged_to_its_core_s_
 def test_a_clean_end_s_record_is_charged_as_a_dead_boot_s_and_backs_its_tuned_core_off():
     s, world = resuming_from(Stage.SEARCH, {})
     held = s.core(0).value
-    clean = CrashEvidenceRead(False, False, True, evidence=(Evidence(0, True),), co_now=((0, 0), (1, 0), (2, 0)))
+    clean = CrashEvidenceRead(
+        Resume(1), False, False, True, evidence=(Evidence(0, True),), co_now=((0, 0), (1, 0), (2, 0))
+    )
     result = transition(s, clean, world)
     after = result.state
     assert (after.lifecycle, after.core(0).value, after.core(0).fb, after.resume_streak, after.incidents) == (
@@ -4023,9 +5134,9 @@ def test_every_other_record_of_the_held_core_whose_crash_pauses_a_dead_boot_is_n
 @pytest.mark.req("L18.d.7.convict")
 def test_a_dead_boot_convicts_every_core_its_crash_convicts_before_it_pauses_once_for_those_at_stock():
     s, world = resuming_from(Stage.LIVE1, {0: 0, 1: -6})
-    paused = read_at_resume(s, world, Evidence(1, True), suspects=(0, 1)).state
+    paused = read_at_resume(s, world, Evidence(1, True), suspects=((0, 0), (1, -6))).state
     s, world = resuming_from(Stage.LIVE1, {0: 0, 1: 0})
-    both = read_at_resume(s, world, suspects=(0, 1)).state.pause
+    both = read_at_resume(s, world, suspects=((0, 0), (1, 0))).state.pause
     convicted = paused.core(1)
     assert (paused.pause.reason, paused.pause.cores, paused.pause.detail) == (
         PauseReason.STOCK_UNSTABLE,
@@ -4155,15 +5266,17 @@ def test_a_record_the_journal_places_off_stock_on_a_moved_core_the_session_held_
         s,
         lifecycle=Lifecycle.PAUSED,
         slot=None,
-        pause=Pause(PauseReason.RESUMING, "reading"),
+        pause=Pause(PauseReason.USER, "paused by the user"),
         flow=replace(s.flow, stage=Stage.TIGHTEN, allcore=AllCore(floors=((0, -3), (1, -8)))),
     )
     read = CrashEvidenceRead(
+        Resume(1),
         dirty_end=False,
         was_running=True,
         same_boot=True,
         evidence=(Evidence(0, True, -1),),
         co_now=((0, moved), (1, 0)),
+        expected=((0, 0), (1, 0)),
     )
     resumed = transition(s, read, fake.world())
     assert (resumed.state.pause.reason, resumed.state.core(0).value, resumed.state.core(0).fb) == (reason, 0, -1)
@@ -4177,8 +5290,8 @@ def test_a_corrupted_co_journal_row_in_the_boot_stops_no_read_that_has_no_record
     r.start(config(), 1, 7, True)
     stepped_until(r, lambda: r.worker is not None)
     r = away(tmp_path, r, "close")
-    another_session_wrote(r, -300)
     r.resume(1)
+    another_session_wrote(r, -300)
     assert r.state.lifecycle is Lifecycle.RUNNING
     one_test(r)
     assert (r.state.lifecycle, len(hardware.harvests)) == (Lifecycle.RUNNING, 2)
@@ -4219,8 +5332,9 @@ def test_a_journal_that_cannot_be_written_stops_the_write_and_pauses_as_database
     hardware = FakeHardware()
     r = rig(tmp_path, hardware)
     writes = []
-    write = hardware.write_co
-    hardware.write_co = lambda core, value: writes.append((core, value)) or write(core, value)
+    put_back = hardware.put_back_co
+    hardware.write_co = lambda core, value: pytest.fail(f"a tuning write to core {core} went out")
+    hardware.put_back_co = lambda core, value: writes.append((core, value)) or put_back(core, value)
     monkeypatch.setattr(r.store, "journal_intent", broken)
     r.start(config(), 1, 7, True)
     final = r.run_until_rest(0.01)
@@ -4272,6 +5386,26 @@ def test_a_test_result_that_cannot_be_written_pauses_as_database(tmp_path, monke
     assert len(r.runner.seen) == 1
 
 
+@pytest.mark.req("L23.G11_G13")
+def test_a_database_failure_whose_stopped_test_cannot_be_stored_either_stays_as_it_paused(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.APPARATUS, 1.0, detail="cut_short: stopped before the end of its stress")
+
+    r = rig(tmp_path, hardware, Held(hardware))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    monkeypatch.setattr(r.store, "test_returned", broken)
+    r.post(live.DatabaseFailed("disk full"))
+    paused = r.state
+    assert (paused.pause, r.test_row is None) == (Pause(PauseReason.DATABASE, "disk full"), False)
+    stepped_until(r, lambda: r.test_row is None)
+    assert (r.state, hardware.co) == (paused, {0: 0, 1: 0, 8: 0})
+
+
 @pytest.mark.req("L29.d.log")
 def test_a_worker_that_outlives_its_bound_is_said_and_kept(tmp_path):
     from corecycler.tuner.machine.types import AwaitWorker
@@ -4318,6 +5452,33 @@ def test_a_worker_kept_past_its_bound_that_then_raises_lets_an_aborted_driver_co
 
 
 @pytest.mark.req("L29.f")
+@pytest.mark.parametrize("setup_now", [(("bios", "A"),), (("bios", "unreadable"),)], ids=["read", "unread"])
+def test_a_report_that_comes_after_its_stop_is_stored_as_it_is_and_the_driver_comes_to_rest(tmp_path, setup_now):
+    release = threading.Event()
+
+    class OutlivesItsStop(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            stop.wait()
+            release.wait()
+            return Report(Group.APPARATUS, 3.0, detail="cut")
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, OutlivesItsStop(hardware))
+    r.start(config(stop_bound_s=1.0), 1, 7, True)
+    while r.worker is None:
+        r.step(0.01)
+    r.signals.append(Close())
+    r.step(0.01)
+    assert (r.state.lifecycle, r.at_rest(), hardware.co) == (Lifecycle.IDLE, False, {0: 0, 1: 0, 8: 0})
+    hardware.setup_now = setup_now
+    release.set()
+    assert r.run_until_rest(0.01).lifecycle is Lifecycle.IDLE
+    assert rows(r, "SELECT verdict, seconds_run, detail FROM tuner_tests") == [
+        {"verdict": "apparatus", "seconds_run": 3.0, "detail": "cut"}
+    ]
+
+
+@pytest.mark.req("L29.f")
 def test_a_timer_still_set_keeps_an_ended_driver_from_rest(tmp_path):
     r = rig(tmp_path)
     r.timer = (1, 0.0)
@@ -4337,7 +5498,11 @@ def test_a_late_report_for_an_old_test_changes_no_row(tmp_path):
     assert rows(r, "SELECT * FROM tuner_tests ORDER BY id") == before
 
 
-def test_a_session_that_cannot_be_read_back_at_resume_pauses_as_database(tmp_path, monkeypatch):
+@pytest.mark.req("L18.c.resume")
+@pytest.mark.parametrize("abort", [False, True], ids=["a resume", "the resume of an abort"])
+def test_a_session_that_cannot_be_read_back_is_not_resumed_and_an_abort_still_sends_its_cores_to_stock(
+    tmp_path, monkeypatch, abort
+):
     hardware = FakeHardware()
     r = rig(tmp_path, hardware)
     pause_mid_test(r)
@@ -4353,8 +5518,14 @@ def test_a_session_that_cannot_be_read_back_at_resume_pauses_as_database(tmp_pat
         return load(session_id)
 
     monkeypatch.setattr(again.store, "load", second_read_fails)
-    again.resume(1)
-    assert again.state.pause.reason is PauseReason.DATABASE
+    hardware.co = dict(BIOS_SET)
+    if abort:
+        again.resume_for_abort(1, False)
+        assert (again.refused, again.state.pause.reason, hardware.co) == (None, PauseReason.DATABASE, AT_STOCK)
+    else:
+        again.resume(1)
+        assert "is not resumed, nothing was changed" in again.refused
+        assert (again.state.lifecycle, hardware.co) == (Lifecycle.IDLE, BIOS_SET)
     assert reads == [1, 1]
 
 
@@ -4465,6 +5636,7 @@ class FakeSmu:
         default_factory=lambda: SimpleNamespace(co_range=(-50, 10), get_curve_shaper_cmd=None, ccd_fuse_addr=None)
     )
     shaper: tuple | None = None
+    put_back: list = field(default_factory=list)
 
     def get_curve_shaper(self):
         return self.shaper
@@ -4483,6 +5655,10 @@ class FakeSmu:
             self.co[core] = value
         return self.accept
 
+    def put_back_co_offset(self, core, value):
+        self.put_back.append((core, value))
+        return self.set_co_offset(core, value)
+
 
 def sysfs(tmp_path: Path, scaling: int, top: int, boost: str | None, pstate: bool = True) -> Path:
     freq = tmp_path / "cpu" / "cpu0" / "cpufreq"
@@ -4499,8 +5675,12 @@ def sysfs(tmp_path: Path, scaling: int, top: int, boost: str | None, pstate: boo
 @pytest.mark.req("TERMS.kvw_refused", "TM.I_M3", "VERDICT.30")
 def test_the_smu_adapter_writes_only_when_asked_and_checks_the_read_back():
     said = []
-    dry = live_hw.SmuHardware(FakeSmu(), False, said.append, warm, vcache="none")
-    assert dry.write_co(3, -5) is None and dry.smu.co == {} and said == ["dry: core 3 would be set to -5"]
+    simulated = live_hw.SmuHardware(FakeSmu(co={3: -2, 4: -7}), False, said.append, warm, vcache="none")
+    assert (simulated.read_co(3), simulated.read_co(4)) == (-2, -7)
+    assert simulated.write_co(3, -5) is None
+    assert simulated.smu.co == {3: -2, 4: -7}
+    assert said == ["core 3 would be set to -5: not written"]
+    assert (simulated.read_co(3), simulated.read_co(4)) == (-5, -7)
     real = live_hw.SmuHardware(FakeSmu(), True, said.append, warm, vcache="none")
     assert real.write_co(3, -5) is None and real.read_co(3) == -5
     assert said[-1] == "core 3 set to -5, read back -5"
@@ -4508,6 +5688,73 @@ def test_the_smu_adapter_writes_only_when_asked_and_checks_the_read_back():
         3, -5
     )
     assert "-4" in live_hw.SmuHardware(FakeSmu(echo=-4), True, said.append, warm, vcache="none").write_co(3, -5)
+
+
+@pytest.mark.req("SMU.put_back")
+def test_the_smu_adapter_puts_a_core_back_through_the_driver_s_own_put_back_and_checks_the_read_back():
+    said = []
+    simulated = live_hw.SmuHardware(FakeSmu(co={3: -2}), False, said.append, warm, vcache="none")
+    assert simulated.put_back_co(3, 0) is None
+    assert (simulated.smu.co, simulated.smu.put_back, simulated.read_co(3)) == ({3: -2}, [], 0)
+    assert said == ["core 3 would be set to 0: not written"]
+    real = live_hw.SmuHardware(FakeSmu(co={3: -2}), True, said.append, warm, vcache="none")
+    assert real.put_back_co(3, 0) is None
+    assert (real.smu.put_back, real.read_co(3)) == ([(3, 0)], 0)
+    assert said[-1] == "core 3 set to 0, read back 0"
+    assert real.write_co(3, -5) is None
+    assert real.smu.put_back == [(3, 0)]
+    refusing = live_hw.SmuHardware(FakeSmu(accept=False), True, said.append, warm, vcache="none")
+    assert refusing.put_back_co(3, 0) == "the SMU refused the write"
+    echoing = live_hw.SmuHardware(FakeSmu(echo=-4), True, said.append, warm, vcache="none")
+    assert echoing.put_back_co(3, 0) == "the read-back gave -4"
+
+
+@pytest.mark.req("VERDICT.46", "SMU.put_back")
+def test_a_revert_through_the_real_driver_puts_back_what_it_can_prove_and_claims_nothing_else(tmp_path):
+    from corecycler.smu.driver import SMUResponse
+    from tests.test_smu_core_map import ZEN5, _mapped_smu
+
+    smu, silicon = _mapped_smu(ZEN5, {c: 0 for c in range(8)}, {0: set(range(8))})
+    answers = silicon._send
+
+    def core_3_takes_no_write(cmd, args=(0,) * 6):
+        if cmd == ZEN5.set_co_cmd and (args[0] >> 20) & 0xF == 3:
+            silicon.writes.append((0, 3, "dropped"))
+            return SMUResponse(success=True, args=(0,) * 6, raw=b"")
+        return answers(cmd, args)
+
+    smu._send_command = smu._send_rsmu_command = core_3_takes_no_write
+    silicon.store.update({(0, 0): -5, (0, 1): 525, (0, 2): -9, (0, 3): 525})
+    said = []
+    hardware = live_hw.SmuHardware(smu, True, lambda line: None, warm, vcache="none")
+    r = rig(tmp_path, hardware, runner=object())
+    r.say = said.append
+    r.resident = {0: -5, 1: -5, 2: -5, 3: -5}
+    assert hardware.write_co(1, -6) == "the SMU refused the write"
+    assert silicon.writes == []
+    assert r._apply(r.state, RevertAll(((0, 0), (1, 0), (2, 0), (3, 0)), journal=False)) is None
+    assert silicon.writes == [(0, 0, 0), (0, 1, 0), (0, 3, "dropped")]
+    assert [smu.get_co_offset(core) for core in range(4)] == [0, 0, -9, None]
+    assert r.resident == {0: 0, 1: 0, 2: -5, 3: None}
+    assert said == [
+        "co_left: core 2 reads -9, was -5: " + LEFT_AS_IT_IS + TOLD_BY_FLAG,
+        "revert_failed: core 3 could not be written back to 0 (the SMU refused the write); its value is unknown",
+    ]
+
+
+@pytest.mark.req("VERDICT.46", "SMU.put_back")
+def test_a_tuning_write_never_takes_the_put_back_and_a_revert_never_the_tuning_write(tmp_path):
+    hardware = FakeHardware(co={0: -5, 1: -5})
+    taken = []
+    write, put_back = hardware.write_co, hardware.put_back_co
+    hardware.write_co = lambda core, value: taken.append(("write", core)) or write(core, value)
+    hardware.put_back_co = lambda core, value: taken.append(("put back", core)) or put_back(core, value)
+    r = rig(tmp_path, hardware)
+    r.resident = {0: -5, 1: -5}
+    assert r._apply(r.state, RevertAll(((0, 0), (1, 0), (2, 0)), journal=False)) is None
+    assert taken == [("put back", 0), ("put back", 1), ("put back", 2)]
+    assert hardware.co == {0: 0, 1: 0, 2: 0}
+    assert hardware.write_co(9, -3) == "the SMU refused the write"
 
 
 @pytest.mark.req("TERMS.kvw_raised")
@@ -4666,7 +5913,23 @@ def test_the_qt_version_is_the_installed_pyside6_s_or_says_it_is_not_installed(m
     assert live_hw.qt_version() == "not installed"
 
 
-@pytest.mark.req("D49", "L24.c.keys", "L24.l24a.keys")
+class Programs:
+    def __init__(self, name, always=None, problem=lambda binary: None):
+        self.name, self.always, self.binary_problem = name, always, problem
+
+    def program_text(self, config):
+        assert config.mode is live_hw.StressMode.CUSTOM
+        return self.always or f"{self.name} for {config.binary or 'all cores'}"
+
+
+@pytest.mark.req("RUN.program")
+def test_a_program_that_runs_both_the_two_thread_and_the_other_loads_is_named_once():
+    tools = (Programs("y-cruncher", "19-ZN2 ~ Kagari 1a2b"), Programs("stressapptest", "stressapptest 3c4d"))
+    hw = live_hw.SmuHardware(FakeSmu(), False, print, warm, tools=tools, vcache="none")
+    assert dict(hw.setup((), ()))["stress_tools"] == "19-ZN2 ~ Kagari 1a2b, stressapptest 3c4d"
+
+
+@pytest.mark.req("D49", "L24.c.keys", "L24.l24a.keys", "RUN.program", "UI4.setup.names")
 def test_the_setup_holds_one_line_per_key_with_the_reason_for_what_could_not_be_read(tmp_path, monkeypatch):
     dmi = tmp_path / "dmi"
     dmi.mkdir()
@@ -4683,14 +5946,17 @@ def test_the_setup_holds_one_line_per_key_with_the_reason_for_what_could_not_be_
     monkeypatch.setattr(live_hw, "kernel_build", lambda: "7.2.7 build abc")
     monkeypatch.setattr(live_hw, "microcode", lambda: "0xb404023")
     monkeypatch.setattr(live_hw, "pm_table_version", lambda: "0x00620205")
+    monkeypatch.setattr(live_hw, "memory_clocks", lambda: "fclk 2033 uclk 3000 mclk 3000 MHz")
     monkeypatch.setattr(live_hw, "qt_version", lambda: "6.10.1")
-    hw = live_hw.SmuHardware(FakeSmu(), False, print, warm, cpu, vcache="ccd 0")
+    tools = (Programs("y-cruncher"), Programs("stressapptest"))
+    hw = live_hw.SmuHardware(FakeSmu(), False, print, warm, cpu, tools, vcache="ccd 0")
     setup = dict(hw.setup(((0, (0, 2)), (1, (1, 3))), ((0, 0), (1, 1))))
     assert setup == {
         "app": "1.2.3",
         "bios": "ASUS 2401 05/01/2026 unreadable: No such file or directory",
         "curve_shaper": "none on this generation",
         "kernel": "7.2.7 build abc",
+        "memory_clocks": "fclk 2033 uclk 3000 mclk 3000 MHz",
         "microcode": "0xb404023",
         "pbo": "ppt 200.0 tdc unreadable edc 230.0 scalar 10.0 boost unreadable",
         "pm_table": "0x00620205",
@@ -4698,13 +5964,71 @@ def test_the_setup_holds_one_line_per_key_with_the_reason_for_what_could_not_be_
         "qt": "6.10.1",
         "ryzen_smu": "unreadable: No such file or directory unreadable: No such file or directory",
         "smu_firmware": "unreadable: No such file or directory",
+        "stress_tools": "y-cruncher for all cores, y-cruncher for 19-ZN2 ~ Kagari, stressapptest for all cores",
         "topology": "online 0-3; 0: 0,2 l3 0; 1: 1,3 l3 1",
         "vcache": "ccd 0",
         "zenpower": "not loaded",
     }
+    assert set(setup) == set(FACT_NAMES)
     (tmp_path / "modules" / "zenpower").mkdir(parents=True)
     (tmp_path / "modules" / "zenpower" / "version").write_text("0.4.0\n")
     assert dict(hw.setup((), ()))["zenpower"] == "0.4.0 unreadable: No such file or directory"
+
+
+@pytest.mark.req("L24.c.memory")
+@pytest.mark.parametrize(
+    ("table", "fact"),
+    [
+        (
+            SimpleNamespace(is_calibrated=True, fclk_mhz=2033.4, uclk_mhz=2999.6, mclk_mhz=3000.0),
+            "fclk 2033 uclk 3000 mclk 3000 MHz",
+        ),
+        (
+            SimpleNamespace(is_calibrated=False, pm_table_version=0x00380804),
+            "not read: no calibrated PM table",
+        ),
+        *(
+            (
+                SimpleNamespace(
+                    **{"fclk_mhz": 2033.0, "uclk_mhz": 3000.0, "mclk_mhz": 3000.0, gone: 0.0},
+                    is_calibrated=True,
+                    pm_table_version=0x00620205,
+                ),
+                "unreadable: the PM table gave no plausible memory clocks",
+            )
+            for gone in ("fclk_mhz", "uclk_mhz", "mclk_mhz")
+        ),
+    ],
+    ids=["calibrated", "uncalibrated", "no fclk", "no uclk", "no mclk"],
+)
+def test_the_memory_clocks_fact_reads_a_calibrated_pm_table_to_the_whole_mhz(monkeypatch, table, fact):
+    monkeypatch.setattr(live_hw, "PMTableReader", lambda: SimpleNamespace(read=lambda: table))
+    assert live_hw.memory_clocks() == fact
+
+
+@pytest.mark.req("L24.c.memory", "G12.live")
+@pytest.mark.parametrize(
+    ("version", "table", "fact"),
+    [
+        (None, None, "not read: no calibrated PM table"),
+        (0x00380804, b"\x00" * 2000, "not read: no calibrated PM table"),
+        (0x00620205, b"", "unreadable: the PM table gave no values"),
+        (None, b"\x00" * 2000, "unreadable: the PM table gave no version"),
+        (0x00620205, b"\x00" * 2000, "unreadable: the PM table gave no plausible memory clocks"),
+    ],
+    ids=["no table", "a table nobody mapped", "an empty read", "no version", "a table of zeros"],
+)
+def test_the_memory_clocks_read_as_unreadable_only_when_this_cpu_s_table_should_have_given_them(
+    tmp_path, monkeypatch, version, table, fact
+):
+    from corecycler.smu import pmtable
+
+    if table is not None:
+        (tmp_path / "pm_table").write_bytes(table)
+    if version is not None:
+        (tmp_path / "pm_table_version").write_bytes(version.to_bytes(4, "little"))
+    monkeypatch.setattr(live_hw, "PMTableReader", lambda: pmtable.PMTableReader(tmp_path))
+    assert live_hw.memory_clocks() == fact
 
 
 @pytest.mark.req("TM.A2.x3d")
@@ -4731,8 +6055,11 @@ def test_a_resume_in_the_same_boot_after_another_tool_wrote_a_core_pauses_as_an_
     again.resume(1)
     final = again.run_until_rest(0.01)
     assert final.pause.reason is PauseReason.OUTSIDE_WRITE
-    assert f"core 1 reads -19, the session left it at {left[1]}" in final.pause.detail
-    assert hardware.co[1] == 0
+    assert final.pause.detail == f"core 1 {left[1]} to -19"
+    assert hardware.co == {**left, 1: -19}
+    assert rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'") == [
+        {"message": f"core 1 reads -19, was {left[1]}: {LEFT_AS_IT_IS}"}
+    ]
 
 
 @pytest.mark.req("D17", "L17.G11", "L23.h")
@@ -4769,7 +6096,7 @@ def test_a_session_resumed_on_a_changed_setup_pauses_before_any_test_and_names_t
     again.resume(1)
     final = again.run_until_rest(0.01)
     assert final.pause.reason is PauseReason.SETUP_CHANGED
-    assert "bios was A, is now B" in final.pause.detail
+    assert final.pause.detail.startswith("BIOS A to B")
     assert again.worker is None
 
 
@@ -4790,7 +6117,7 @@ def test_a_resume_where_only_recorded_only_facts_changed_notes_them_and_goes_on(
         again.step(0.01)
     assert again.state.pause is None
     noted = [e["message"] for e in again.store.db.get_tuner_events(1) if e["severity"] == "setup_noted"]
-    assert noted == ["python was 3.14.6, is now 3.14.7", "qt was absent, is now 6.10.1"]
+    assert noted == ["Python was 3.14.6, is now 3.14.7", "Qt was absent, is now 6.10.1"]
     assert dict(again.state.setup) == {"bios": "A", "python": "3.14.7", "qt": "6.10.1"}
 
 
@@ -4832,13 +6159,18 @@ def test_the_adapter_reads_the_kernel_facts_it_needs(monkeypatch):
         (Outcome.THERMAL, Group.THERMAL),
         (Outcome.UNATTRIBUTED_MCE, Group.ENVIRONMENT),
         (Outcome.STALL, Group.APPARATUS),
+        (Outcome.ABORTED, Group.SUSPECT),
+        (Outcome.HUNG, Group.SUSPECT),
+        (Outcome.SOFT_LOCKUP, Group.SUSPECT),
     ],
 )
-def test_each_outcome_becomes_its_verdict_group(outcome, group):
+@pytest.mark.req("SUSPECT.group")
+def test_each_outcome_becomes_its_verdict_group_and_a_suspect_names_its_outcome(outcome, group):
     result = StressResult(core_id=0, outcome=outcome, detail="d", duration_seconds=2.0)
     report = live_hw.report_from(result, [], (0,), {0: 0})
     assert report.group is group
-    assert report.detail == ("" if outcome is Outcome.PASS else f"{outcome.value}: d")
+    assert report.detail == ("d" if outcome is Outcome.PASS else f"{outcome.value}: d")
+    assert report.suspect == (outcome.value if group is Group.SUSPECT else "")
 
 
 @pytest.mark.req("L27.e.uncorrected")
@@ -4927,7 +6259,7 @@ def test_the_driver_hands_its_invoking_user_s_heartbeat_to_the_supervisor_of_eac
     monkeypatch.setattr(live_hw.kernel, "ErrorDetector", FakeDetector)
     monkeypatch.setattr(live_hw.kernel, "mce_settle_s", lambda: 0.0)
     args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--cores", "0", "--max-offset", "-8"])
-    kagari = SimpleNamespace(binary_problem=lambda name: None)
+    kagari = Programs("y-cruncher")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "moved-home"))
     db = database(Path("history") / "hb.db")
@@ -5074,6 +6406,7 @@ def test_the_verdict_s_commit_the_co_writes_and_the_read_before_a_resumed_test_a
     r.store.test_returned = watched("verdict", r.store.test_returned)
     r.store.save = watched("commit", r.store.save)
     hardware.write_co = watched("co write", hardware.write_co)
+    hardware.put_back_co = watched("co write", hardware.put_back_co)
     hardware.harvest = watched("kernel read", hardware.harvest)
 
     def stepped(steps: int) -> None:
@@ -5225,14 +6558,14 @@ def test_the_close_after_an_error_between_tests_runs_watched_and_ends_idle(tmp_p
     )
     closing = []
     during_close = []
-    write_co = hardware.write_co
+    put_back_co = hardware.put_back_co
 
     def recording(core, value):
         if closing:
             during_close.append(beat_of(heartbeat).get("state"))
-        return write_co(core, value)
+        return put_back_co(core, value)
 
-    hardware.write_co = recording
+    hardware.put_back_co = recording
 
     def broken(wait=1.0):
         with r.heartbeat.driven():
@@ -5263,7 +6596,7 @@ def test_the_rig_reads_the_pm_core_arrays_only_for_the_measured_core_layout(tmp_
     layout = {core: SimpleNamespace(logical_cpus=cpus, ccd=0) for core, cpus in cores}
     topo = SimpleNamespace(cores=layout, model_name="cpu-1", is_x3d=False, vcache_ccd=None)
     args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--cores", "0,1", "--max-offset", "-8"])
-    kagari = SimpleNamespace(binary_problem=lambda name: None)
+    kagari = Programs("y-cruncher")
     built = live_hw.build_rig(
         args, topo, FakeSmu(), lambda: kagari, lambda line: None, database(tmp_path / "pm.db"), IDENTITY, 300
     )
@@ -5293,7 +6626,7 @@ def test_the_command_line_starts_or_resumes_and_reports_where_it_came_to_rest(tm
         ]
     )
     db = database(tmp_path / "built.db")
-    kagari = SimpleNamespace(binary_problem=lambda name: f"the y-cruncher binary {name!r} is not in /nowhere")
+    kagari = Programs("y-cruncher", problem=lambda name: f"the y-cruncher binary {name!r} is not in /nowhere")
     built = live_hw.build_rig(args, topology(), FakeSmu(), lambda: kagari, lines.append, db, IDENTITY, 7)
     assert built.hardware.write is True and built.cpus_of == CPUS and built.domain_of == DOMAINS
     assert built.check_interval_s == 7
@@ -5324,7 +6657,7 @@ def test_the_identity_names_the_run_context_it_recorded(tmp_path, monkeypatch):
     monkeypatch.setattr(
         context, "capture_system_context", lambda smu, n: TuningContextRecord(bios_version="2401", co_hash="h")
     )
-    identity = live_hw.read_identity(db, FakeSmu(), topology())
+    identity = live_hw.read_identity(db, FakeSmu(), topology(), lambda line: None)
     assert (identity.bios_version, identity.cpu_model) == ("2401", "cpu-1")
     assert db.get_context(identity.context_id).bios_version == "2401"
 
@@ -5400,8 +6733,8 @@ def test_a_restart_refused_at_start_s_gates_is_a_refusal(tmp_path):
     again.say = said.append
     resume = again.resume
 
-    def resume_then_lose_the_kernel_log(session_id, reengage, carry):
-        resume(session_id, reengage, carry)
+    def resume_then_lose_the_kernel_log(session_id, reengage, carry, take_back):
+        resume(session_id, reengage, carry, take_back)
         hardware.refusal = "the kernel log /dev/kmsg cannot be read"
 
     again.resume = resume_then_lose_the_kernel_log
@@ -5435,7 +6768,7 @@ def test_a_continued_session_inherits_its_parent_s_proven_values_and_a_restart_d
         again.resume(1)
         again.run_until_rest(0.01)
         if choice == "continue":
-            again.continue_on_setup()
+            again.continue_on_setup(acknowledged=False)
         else:
             again.restart_on_setup(True)
         inherited = rows(
@@ -5453,13 +6786,33 @@ def test_a_continued_session_inherits_its_parent_s_proven_values_and_a_restart_d
             assert inherited == []
 
 
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("choice", ["continue", "restart"])
+def test_carrying_a_session_onto_a_new_setup_stores_what_it_read_on_the_cores_under_the_session_it_ends(
+    tmp_path, choice
+):
+    hardware, again = paused_then_moved_to_a_new_setup(tmp_path)
+    again.resume(1)
+    again.run_until_rest(0.01)
+    hardware.co[0] = -30
+    stored = len(rows(again, "SELECT id FROM tuner_co_reads"))
+    if choice == "continue":
+        again.continue_on_setup(acknowledged=True)
+    else:
+        again.restart_on_setup(True)
+    assert rows(again, "SELECT status FROM tuner_sessions WHERE id=1") == [{"status": "superseded"}]
+    read = rows(again, "SELECT session_id, core_id, value FROM tuner_co_reads ORDER BY id")[stored:]
+    assert {"session_id": 1, "core_id": 0, "value": -30} in read
+    assert {row["session_id"] for row in read} == {1}
+
+
 @pytest.mark.req("L24.G11")
 def test_a_supersede_that_cannot_be_written_pauses_as_database_and_leaves_the_parent_paused(tmp_path, monkeypatch):
     hardware, again = paused_then_moved_to_a_new_setup(tmp_path)
     again.resume(1)
     again.run_until_rest(0.01)
     monkeypatch.setattr(again.store, "supersede", broken)
-    again.continue_on_setup()
+    again.continue_on_setup(acknowledged=False)
     final = again.run_until_rest(0.01)
     assert final.pause.reason is PauseReason.DATABASE
     assert "session 1 could not be superseded" in final.pause.detail
@@ -5506,10 +6859,7 @@ def test_a_resume_that_finds_only_the_kernel_changed_carries_the_session_into_a_
     ]
     said = [e["message"] for e in again.store.db.get_tuner_events(2) if e["severity"] == "continued"]
     assert len(said) == 1
-    assert said[0].startswith(
-        "the kernel changed (7.2.8 build a1 to 7.2.11 build b2): session 2 continues session 1 under it by itself; "
-    )
-    assert "every core is tested alone on the new setup before the session completes" in said[0]
+    assert said[0] == "Kernel 7.2.8 to 7.2.11: continues as session 2 and retests every core."
     assert dict(live.read_stored(again.store.db, 2)[0].setup) == dict(KERNEL_NOW)
 
 
@@ -5578,7 +6928,7 @@ def test_a_rig_resume_that_asks_for_no_carry_pauses_on_a_kernel_only_change(tmp_
     again.resume(1)
     final = again.run_until_rest(0.01)
     assert (final.session_id, final.pause.reason) == (1, PauseReason.SETUP_CHANGED)
-    assert "kernel was 7.2.8 build a1, is now 7.2.11 build b2" in final.pause.detail
+    assert final.pause.detail == "kernel 7.2.8 to 7.2.11. Put it back and Resume, or Continue or Restart."
     assert lineage(again) == [{"id": 1, "status": "paused", "parent_session_id": None, "origin": None}]
 
 
@@ -5597,7 +6947,7 @@ def begun_by(tmp_path, began: str) -> tuple[FakeHardware, LiveRig, int]:
     again.resume(1)
     again.run_until_rest(0.01)
     if began == "continue":
-        again.continue_on_setup()
+        again.continue_on_setup(acknowledged=False)
     else:
         again.restart_on_setup(True)
     again.post(Close())
@@ -5736,7 +7086,7 @@ def test_the_boot_resume_of_a_session_stored_without_its_base_co_is_refused_by_n
 
 
 @pytest.mark.req("UNREAD.readback")
-def test_a_session_that_turns_unreadable_before_the_resume_reads_it_back_pauses_as_database_naming_it(
+def test_a_session_that_turns_unreadable_before_the_resume_reads_it_back_refuses_the_resume_naming_it(
     tmp_path, monkeypatch
 ):
     hardware = FakeHardware()
@@ -5761,17 +7111,109 @@ def test_a_session_that_turns_unreadable_before_the_resume_reads_it_back_pauses_
     monkeypatch.setattr(again.store, "load", unreadable_at_the_second_read)
     again.resume(1)
     assert reads == [1, 1]
-    assert (again.state.pause.reason, again.state.pause.detail) == (PauseReason.DATABASE, UNREAD_BASE_CO)
+    assert again.refused == f"session 1 is not resumed, nothing was changed: {UNREAD_BASE_CO}"
     tail = (
         "SELECT (SELECT count(*) FROM tuner_samples WHERE test_id = ?) AS tail,"
         " (SELECT count(*) FROM tuner_sample_blocks WHERE test_id = ?) AS blocks"
     )
     assert rows(again, tail, (open_test, open_test)) == [{"tail": telemetry.TAIL_GROUP, "blocks": 0}]
-    assert hardware.co == {0: 0, 1: 0, 8: 0}
-    assert again.store.marker_boot(1) == ("boot-b", True)
-    assert rows(again, "SELECT severity, message FROM tuner_events WHERE boot_id = 'boot-b'") == [
-        {"severity": "database_failed", "message": f"{UNREAD_BASE_CO}; every owned core is sent back to stock"}
-    ]
+    assert (again.state.lifecycle, hardware.co) == (Lifecycle.IDLE, {0: -4, 1: -4, 8: -4})
+    assert again.store.marker_boot(1)[0] is None
+    assert rows(again, "SELECT severity, message FROM tuner_events WHERE boot_id = 'boot-b'") == []
+
+
+@pytest.mark.req("KC.7")
+def test_the_command_line_asks_before_a_validation_writes_over_a_co_its_session_did_not_leave(tmp_path):
+    r, said = completed_then_rebooted(tmp_path, clean=True)
+    r.hardware.co[8] = -9
+    base = ["--state-dir", str(tmp_path / "s"), "--session", "1", "--validate"]
+    assert live_hw.run(live_hw.parse(base), r, said.append) == live_hw.EXIT_ASKS
+    assert r.asks == ("CO this session did not leave on core 8 (-9); Validate replaces it with its own values.",)
+    assert (r.hardware.co[8], r.runner.seen) == (-9, [])
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    assert live_hw.run(live_hw.parse([*base, "--acknowledge"]), again, lambda line: None) == live_hw.EXIT_COMPLETED
+    assert again.hardware.co == EDGES
+
+
+@pytest.mark.req("L01.2.stored")
+def test_a_validation_is_refused_while_a_newer_session_is_held(tmp_path):
+    r, _ = completed_then_rebooted(tmp_path, clean=True)
+    newer = rig(tmp_path, r.hardware, db=r.store.db)
+    newer.start(config(), 2, 7, True)
+    newer.signals.append(PauseRequest())
+    stepped_until(newer, newer.at_rest)
+    assert newer.state.lifecycle is Lifecycle.PAUSED
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    again.validate(1)
+    assert (again.refused, again.runner.seen) == ("Session 2 is paused: Resume or Abort it first.", [])
+
+
+@pytest.mark.req("KC.7")
+def test_the_command_line_asks_before_a_validation_under_another_bios_sends_back_a_co_its_session_did_not_leave(
+    tmp_path,
+):
+    r, said = completed_then_rebooted(tmp_path, clean=True)
+    r.hardware.co[8] = -9
+    r.hardware.setup_now = (("bios", "B"),)
+    base = ["--state-dir", str(tmp_path / "s"), "--session", "1", "--validate"]
+    assert live_hw.run(live_hw.parse(base), r, said.append) == live_hw.EXIT_ASKS
+    assert r.asks == ("CO this session did not leave on core 8 (-9); Validate replaces it with its own values.",)
+    assert (r.hardware.co[8], r.runner.seen) == (-9, [])
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    live_hw.run(live_hw.parse([*base, "--acknowledge"]), again, lambda line: None)
+    assert (again.state.pause.reason, again.hardware.co[8]) == (PauseReason.SETUP_CHANGED, 0)
+    assert rows(again, "SELECT message FROM tuner_events WHERE severity='acknowledged'") == [{"message": r.asks[0]}]
+
+
+@pytest.mark.req("L01.2.stored")
+@pytest.mark.parametrize("asked", ["validate", "start"])
+def test_a_validation_and_a_start_are_refused_while_an_older_session_is_held(tmp_path, asked):
+    hardware = FakeHardware()
+    db = None
+    for session in (1, 2):
+        r = rig(tmp_path, hardware, db=db)
+        r.start(config(), session, 7, True)
+        assert r.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+        db = r.store.db
+    older = rig(tmp_path, hardware, db=db)
+    older.validate(1, acknowledged=True)
+    older.signals.append(PauseRequest())
+    stepped_until(older, older.at_rest)
+    assert older.state.lifecycle is Lifecycle.PAUSED
+    again = rig(tmp_path, hardware, db=db)
+    if asked == "validate":
+        again.validate(2, acknowledged=True)
+    else:
+        again.start(config(), 3, 7, True)
+    assert (again.refused, again.runner.seen) == ("Session 1 is paused: Resume or Abort it first.", [])
+
+
+VALIDATED_OVER = {"the BIOS's -2": {0: -2, 1: -2, 8: -2}, "another program's -9": {0: -9, 1: 0, 8: -9}, "0": {}}
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("named", [0, 8])
+@pytest.mark.parametrize("held", sorted(VALIDATED_OVER))
+def test_a_core_named_after_a_validation_died_before_its_first_write_fails_at_no_value_of_the_session_s(
+    tmp_path, monkeypatch, named, held
+):
+    r, _ = completed_then_rebooted(tmp_path, clean=True)
+    r.hardware.co.update(VALIDATED_OVER[held])
+    stood = r.store.load(1)[0][0].cores
+    killed_at_the_first_co_write(r.hardware, monkeypatch)
+    with pytest.raises(Killed):
+        r.validate(1, acknowledged=True)
+    after = FakeHardware(boot="boot-z", co=dict(r.hardware.co), records=named_by_the_next_boot(named))
+    again = rig(tmp_path, after, FakeRunner(after), db=r.store.db)
+    again.resume(1)
+    assert tuple((rec.value, rec.fb) for rec in again.state.cores) == tuple((rec.value, rec.fb) for rec in stood)
+    if held == "0":
+        assert (again.state.incidents, again.state.pause) == ((Incident.CRASH,), None)
+    else:
+        assert (again.state.pause.reason, again.state.pause.detail) == (
+            PauseReason.HELD_KNOB,
+            f"core {named} crashed the machine at a value this session does not own",
+        )
 
 
 def test_the_command_line_validates_a_completed_session(tmp_path):
@@ -5868,8 +7310,8 @@ def driver_home(tmp_path, monkeypatch):
 
     monkeypatch.setattr(paths, "user_home", lambda: tmp_path / "home")
     monkeypatch.setattr(corecycler.engine.topology, "detect_topology", topology)
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: FakeSmu())
-    monkeypatch.setattr(live_hw, "read_identity", lambda db, smu, topo: IDENTITY)
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: FakeSmu())
+    monkeypatch.setattr(live_hw, "read_identity", lambda db, smu, topo, say: IDENTITY)
     monkeypatch.setattr(corecycler.engine.backends, "load_all", lambda: None)
     monkeypatch.setattr(live_hw, "install_signals", lambda r: None)
     monkeypatch.setattr(live_hw.SmuHardware, "power", lambda self: UNCAPPED)
@@ -5882,14 +7324,111 @@ def driver_home(tmp_path, monkeypatch):
 @pytest.mark.req("L01.3", "TM.A1.co")
 def test_main_refuses_without_an_smu_and_runs_with_one(tmp_path, driver_home, monkeypatch, capsys):
     _, notified = driver_home
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: None)
-    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--session", "1", "--resume"]
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: None)
+    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--session", "1", "--resume", "--write"]
     assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     assert "unavailable" in capsys.readouterr().err
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: FakeSmu())
+    opened = []
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: opened.append(writes) or FakeSmu())
     assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     assert "refused: session 1 is not stored" in capsys.readouterr().out
-    assert notified == [live_hw.EXIT_REFUSED, live_hw.EXIT_REFUSED]
+    assert notified == [live_hw.EXIT_REFUSED] * 2
+    assert opened == [True]
+
+
+DRIVER_COMMANDS = [
+    ["--start", "--cores", "0,1"],
+    ["--session", "1", "--resume"],
+    ["--session", "1", "--validate"],
+    ["--session", "1", "--continue"],
+    ["--session", "1", "--restart"],
+    ["--session", "1", "--abort"],
+]
+
+
+@pytest.mark.req("L01.write")
+@pytest.mark.parametrize("command", DRIVER_COMMANDS, ids=[command[-1] for command in DRIVER_COMMANDS])
+def test_main_refuses_every_command_at_once_without_write_and_opens_nothing(
+    tmp_path, driver_home, monkeypatch, capsys, command
+):
+    _, notified = driver_home
+    touched = []
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: touched.append("smu"))
+    monkeypatch.setattr(live_hw, "co_writer", lambda **_: touched.append("writer lock"))
+    monkeypatch.setattr(live_hw, "take_heavy_test_lock", lambda name: touched.append("test lock"))
+    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), *command]
+    assert live_hw.main(argv) == live_hw.EXIT_REFUSED
+    told = capsys.readouterr()
+    assert told.err == f"{live_hw.MODULE_COMMAND}: {live_hw.NOT_ALLOWED_TO_WRITE}\n"
+    assert "--write is not given" in told.err and "nothing was read, written or started" in told.err
+    monkeypatch.setattr(sys, "argv", ["live_hw", *argv])
+    assert (live_hw.main(), capsys.readouterr().err) == (live_hw.EXIT_REFUSED, told.err)
+    assert (told.out, touched, notified) == ("", [], [])
+    assert not (tmp_path / "s").exists() and not (tmp_path / "h.db").exists()
+
+
+@pytest.mark.req("L01.write")
+@pytest.mark.parametrize(
+    "command",
+    [["--start", "--cores", "0", "--simulate", "--write"], ["--session", "1", "--resume", "--simulate"]],
+    ids=["with write", "not a start"],
+)
+def test_a_simulation_goes_with_a_start_alone_and_never_with_write(capsys, command):
+    with pytest.raises(SystemExit):
+        live_hw.parse(["--state-dir", "s", *command])
+    assert "--simulate goes with a new session, which it walks through without writing" in capsys.readouterr().err
+
+
+@pytest.mark.req("L01.write")
+def test_a_simulated_start_opens_the_smu_for_reads_keeps_its_records_apart_and_labels_every_line(
+    tmp_path, driver_home, monkeypatch, capsys
+):
+    _, notified = driver_home
+    opened, driven = [], []
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: opened.append(writes) or FakeSmu())
+
+    def run(args, rig, say):
+        say("a line of the session")
+        assert rig.hardware.write_co(0, -5) is None
+        driven.append((args.state_dir, args.db, rig.store.db.path, rig.hardware.write, rig.hardware.smu.co))
+        assert args.db.exists()
+        return live_hw.EXIT_COMPLETED
+
+    monkeypatch.setattr(live_hw, "run", run)
+    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--start", "--cores", "0", "--simulate"]
+    assert live_hw.main(argv) == live_hw.EXIT_COMPLETED
+    ((state_dir, db, opened_db, writes, co),) = driven
+    assert (opened, writes, co, notified) == ([False], False, {}, [])
+    assert state_dir.parent == db.parent == opened_db.parent != tmp_path
+    assert state_dir.parent.name.startswith("corecycler-simulated-") and not state_dir.parent.exists()
+    assert not (tmp_path / "s").exists() and not (tmp_path / "h.db").exists()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        f"simulated: no CO is written and nothing is kept: the records go to {state_dir.parent} and are deleted"
+    )
+    said = [line.split(" ", 1)[1] for line in lines[1:]]
+    assert all(line.startswith("simulated: ") for line in said)
+    assert said[-2:] == ["simulated: a line of the session", "simulated: core 0 would be set to -5: not written"]
+
+
+@pytest.mark.req("L01.write")
+def test_a_written_run_keeps_its_own_database_and_state_and_labels_no_line(tmp_path, driver_home, monkeypatch, capsys):
+    _, notified = driver_home
+    driven = []
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: FakeSmu())
+
+    def run(args, rig, say):
+        say("a line of the session")
+        driven.append((args.state_dir, args.db, rig.hardware.write))
+        return live_hw.EXIT_COMPLETED
+
+    monkeypatch.setattr(live_hw, "run", run)
+    assert live_hw.main(driver_argv(tmp_path, ["--start", "--cores", "0"])) == live_hw.EXIT_COMPLETED
+    assert driven == [(tmp_path / "s", tmp_path / "h.db", True)]
+    said = [line.split(" ", 1)[1] for line in capsys.readouterr().out.splitlines()]
+    assert said[-1] == "a line of the session"
+    assert not any("simulated" in line for line in said)
+    assert notified == [live_hw.EXIT_COMPLETED]
 
 
 @pytest.mark.req("E6.lock", "TM.I_M9", "WRITER.owned")
@@ -5897,14 +7436,15 @@ def test_one_co_writer_at_a_time_on_a_machine(tmp_path, driver_home, writer_dir,
     from corecycler.smu.writer_lock import co_writer, running_driver
 
     _, notified = driver_home
-    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "other.db"), "--session", "1", "--resume"]
+    argv = driver_argv(tmp_path, ["--session", "1", "--resume"])
     with co_writer():
         assert live_hw.main(argv) == live_hw.EXIT_LOCKED
-    assert f"live: another CO writer holds {writer_dir / 'tuner.lock'}" in capsys.readouterr().err
+    held = f"another CO writer holds {writer_dir / 'tuner.lock'}"
+    assert f"{live_hw.MODULE_COMMAND}: {held}" in capsys.readouterr().err
     assert notified == []
     seen = []
     drive = live_hw._drive
-    live_hw._drive = lambda args: seen.append(running_driver()) or drive(args)
+    live_hw._drive = lambda *given: seen.append(running_driver()) or drive(*given)
     try:
         assert live_hw.main(argv) == live_hw.EXIT_REFUSED
     finally:
@@ -5933,13 +7473,38 @@ def test_the_driver_refuses_to_drive_while_another_tool_holds_the_shared_lock_an
 ):
     _, notified = driver_home
     built, ran = [], []
-    monkeypatch.setattr(live_hw, "build_smu", lambda topo: built.append(topo) or FakeSmu())
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: built.append(topo) or FakeSmu())
     monkeypatch.setattr(live_hw, "run", lambda args, rig, say: ran.append(args) or live_hw.EXIT_COMPLETED)
     with held_by_another_tool(heavy_lock, f"{GPU_LINE}\n".encode()):
         assert live_hw.main(driver_argv(tmp_path, command)) == live_hw.EXIT_REFUSED
-    assert capsys.readouterr().err == f"live: another heavy test holds the shared lock: {GPU_LINE}\n"
+    held = f"another heavy test holds the shared lock: {GPU_LINE}"
+    assert capsys.readouterr().err == f"{live_hw.MODULE_COMMAND}: {held}\n"
     assert (built, ran, notified) == ([], [], [])
     assert not (tmp_path / "h.db").exists() and not (tmp_path / "s").exists()
+
+
+@pytest.mark.req("E6.words")
+def test_a_refusal_before_a_session_opens_is_told_under_the_command_that_was_typed(
+    tmp_path, driver_home, writer_dir, heavy_lock, monkeypatch, capsys
+):
+    from corecycler.smu.writer_lock import co_writer
+
+    typed = "corecycler resume"
+    order = ["--session", "1", "--resume"]
+    argv = driver_argv(tmp_path, order)
+    assert live_hw.main(["--state-dir", str(tmp_path / "s"), *order], typed) == live_hw.EXIT_REFUSED
+    with co_writer():
+        assert live_hw.main(argv, typed) == live_hw.EXIT_LOCKED
+    with held_by_another_tool(heavy_lock, f"{GPU_LINE}\n".encode()):
+        assert live_hw.main(argv, typed) == live_hw.EXIT_REFUSED
+    monkeypatch.setattr(live_hw, "build_smu", lambda topo, writes: None)
+    assert live_hw.main(argv, typed) == live_hw.EXIT_REFUSED
+    assert capsys.readouterr().err.splitlines() == [
+        f"{typed}: {live_hw.NOT_ALLOWED_TO_WRITE}",
+        f"{typed}: another CO writer holds {writer_dir / 'tuner.lock'}",
+        f"{typed}: another heavy test holds the shared lock: {GPU_LINE}",
+        f"{typed}: the SMU or its core map is unavailable",
+    ]
 
 
 @pytest.mark.req("HEAVY.driver")
@@ -5955,7 +7520,8 @@ def test_the_boot_resume_is_refused_while_another_tool_holds_the_shared_lock_wit
     monkeypatch.setattr(cli, "drive", lambda argv: live_hw.main(driver_argv(tmp_path, argv)))
     with held_by_another_tool(heavy_lock, f"{GPU_LINE}\n".encode()):
         assert cli.cmd_resume_interrupted([], listed) == cli.EXIT_REFUSED
-    assert capsys.readouterr().err == f"live: another heavy test holds the shared lock: {GPU_LINE}\n"
+    held = f"another heavy test holds the shared lock: {GPU_LINE}"
+    assert capsys.readouterr().err == f"{live_hw.MODULE_COMMAND}: {held}\n"
     assert ran == [] and not (tmp_path / "h.db").exists()
 
 
@@ -6009,8 +7575,7 @@ def test_the_driver_runs_its_session_inside_a_raised_machine_check_poll(tmp_path
     monkeypatch.setattr(
         live_hw, "run", lambda args, rig, say: events.append(("ran", rig.check_interval_s)) or live_hw.EXIT_REFUSED
     )
-    argv = ["--state-dir", str(tmp_path / "s"), "--db", str(tmp_path / "h.db"), "--session", "1", "--resume"]
-    assert live_hw.main(argv) == live_hw.EXIT_REFUSED
+    assert live_hw.main(driver_argv(tmp_path, ["--session", "1", "--resume"])) == live_hw.EXIT_REFUSED
     assert events == ["raised", ("ran", 120), "restored"]
 
 
@@ -6028,11 +7593,11 @@ def test_the_state_directory_defaults_under_the_user_s_data(driver_home):
 @pytest.mark.parametrize(
     ("argv", "problem"),
     [
-        (["--start"], "--start needs --config FILE or --cores"),
+        (["--start"], "a new session needs --config FILE, --cores or --both SESSION_ID"),
         (["--start", "--config", "c.json", "--cores", "0"], "--config holds the whole configuration"),
         (["--start", "--config", "c.json", "--k1", "3"], "--config holds the whole configuration"),
-        (["--resume", "--session", "1", "--config", "c.json"], "go with --start only"),
-        (["--validate", "--session", "1", "--max-offset", "-9"], "go with --start only"),
+        (["--resume", "--session", "1", "--config", "c.json"], "go with a new session only"),
+        (["--validate", "--session", "1", "--max-offset", "-9"], "go with a new session only"),
     ],
 )
 @pytest.mark.req("E6.config")
@@ -6043,7 +7608,7 @@ def test_a_start_has_exactly_one_configuration_source(argv, problem, capsys):
 
 
 def test_the_flags_build_the_spec_s_config_with_only_what_was_given():
-    args = live_hw.parse(["--state-dir", "s", "--start", "--cores", "0,8", "--k1", "3"])
+    args = live_hw.parse(["--state-dir", "s", "--start", "--cores", "0,8,", "--k1", "3"])
     built = live_hw.start_config(args, DOMAINS)
     assert built == MachineConfig(Mode.CO, built.method, (0, 8), k_1t=3)
     assert built.max_offset == MachineConfig(Mode.CO, built.method, (0, 8)).max_offset
@@ -6094,8 +7659,18 @@ def test_starts_survive_the_stored_configuration_and_a_configuration_stored_befo
     assert live.config_from_json(raw).starts == ()
 
 
-@pytest.mark.parametrize("content", [None, "{", '{"mode": "co"}', "[]"])
-def test_a_config_that_cannot_be_read_refuses_the_start(tmp_path, content):
+@pytest.mark.req("E6.words")
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (None, "[Errno 2] No such file or directory: "),
+        ("{", "Expecting property name"),
+        ("[]", "a configuration is a JSON object"),
+        ("{}", "a configuration gives mode, method, selected, stage_seconds"),
+        (json.dumps({**live.config_to_json(config()), "k3": 1, "core": 0}), "no setting is named core, k3"),
+    ],
+)
+def test_a_config_that_cannot_be_read_refuses_the_start_and_says_what_is_wrong_with_it(tmp_path, content, reason):
     path = tmp_path / "c.json"
     if content is not None:
         path.write_text(content)
@@ -6103,7 +7678,7 @@ def test_a_config_that_cannot_be_read_refuses_the_start(tmp_path, content):
     args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--config", str(path)])
     r = rig(tmp_path)
     assert live_hw.run(args, r, said.append) == live_hw.EXIT_REFUSED
-    assert said[-1].startswith("refused: the start configuration: ")
+    assert said[-1].startswith(f"refused: the start configuration: {reason}")
     assert r.store.db.list_machine_sessions() == []
 
 
@@ -6164,7 +7739,22 @@ class TestBuildSmu:
         topo = CPUTopology(model_name="AMD Ryzen 9 9950X3D 16-Core Processor", family=26, model=0x44)
         topo.cores = {cid: PhysicalCore(core_id=cid, ccd=cid // 8, ccx=None, logical_cpus=(cid,)) for cid in range(16)}
         monkeypatch.setattr(live_hw.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+        from corecycler.smu.driver import SMUResponse
+
+        read = SMUResponse(success=True, args=(0,) * 6, raw=b"")
+        monkeypatch.setattr(live_hw.RyzenSMU, "check_writable", lambda self: (True, "OK"))
+        monkeypatch.setattr(live_hw.RyzenSMU, "_send_command", lambda self, cmd, args=(0,) * 6: read)
         assert live_hw.build_smu(topo) is not None
+
+    @pytest.mark.req("SMU.read_first")
+    def test_none_and_the_reason_when_the_first_co_read_cannot_be_made(self, monkeypatch, capsys):
+        from corecycler.engine.topology import CPUTopology, PhysicalCore
+
+        topo = CPUTopology(model_name="AMD Ryzen 9 9950X3D 16-Core Processor", family=26, model=0x44)
+        topo.cores = {cid: PhysicalCore(core_id=cid, ccd=cid // 8, ccx=None, logical_cpus=(cid,)) for cid in range(16)}
+        monkeypatch.setattr(live_hw.RyzenSMU, "is_available", staticmethod(lambda *a, **k: True))
+        assert live_hw.build_smu(topo) is None
+        assert "per-core CO disabled: the ZEN5_GRANITE_RIDGE CO read has to be checked first" in capsys.readouterr().err
 
 
 def test_the_live_module_exports_the_controls():
@@ -6234,7 +7824,7 @@ def test_a_sleep_between_tests_makes_the_rig_rewrite_every_core(tmp_path):
             break
         r.step(0.01)
     before = r.state.slot.token
-    hardware.co = {0: -3, 1: -3, 8: -3}
+    hardware.co = {0: 0, 1: 0, 8: 0}
     slept[0] = 600.0
     for _ in range(10_000):
         if isinstance(r.state.slot, InFlight) and r.state.slot.token != before:
@@ -6245,6 +7835,26 @@ def test_a_sleep_between_tests_makes_the_rig_rewrite_every_core(tmp_path):
     r.run_until_rest(0.01)
     assert r.state.lifecycle is Lifecycle.COMPLETED
     assert hardware.co == EDGES
+
+
+@pytest.mark.req("ENTRY_READS.3", "VERDICT.sleep", "G7.slept")
+def test_another_program_s_value_written_right_after_a_test_the_machine_slept_through_is_left_as_it_is(tmp_path):
+    hardware = FakeHardware()
+    slept = [0.0]
+    hardware.asleep_seconds = lambda: slept[0]
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: isinstance(r.state.slot, InFlight))
+    hardware.co = {0: 0, 1: 0, 8: 0}
+    slept[0] = 600.0
+    tested = r.state.slot.spec.core
+    stepped_until(r, lambda: isinstance(r.state.slot, Waiting))
+    assert (r.state.streaks.apparatus, set(r.resident)) == (1, {tested})
+    other = next(core for core in hardware.co if core != tested)
+    hardware.co[other] = -9
+    r.run_until_rest(0.01)
+    assert (r.state.pause.reason, r.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, (other,))
+    assert hardware.co[other] == -9
 
 
 def test_a_start_the_machine_s_preflight_refuses_writes_nothing_and_says_why(tmp_path):
@@ -6264,7 +7874,10 @@ def test_preflight_warnings_become_session_events_when_it_starts(tmp_path):
 
 
 def proc_tree(
-    root: Path, processes: dict[int, tuple[str, tuple[str, ...]]], argv: dict[int, tuple[str, ...]] | None = None
+    root: Path,
+    processes: dict[int, tuple[str, tuple[str, ...]]],
+    argv: dict[int, tuple[str, ...]] | None = None,
+    own: int = 1,
 ) -> Path:
     for pid, (comm, targets) in processes.items():
         fd = root / str(pid) / "fd"
@@ -6275,8 +7888,21 @@ def proc_tree(
         )
         for n, target in enumerate(targets):
             (fd / str(n)).symlink_to(target)
-    (root / "self").mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "self").symlink_to(str(own))
     return root
+
+
+@pytest.mark.req("D84.own")
+def test_the_smu_holder_gate_skips_the_process_proc_names_as_itself_and_no_other(tmp_path):
+    driver = ("/sys/kernel/ryzen_smu_drv/smu_args",)
+    itself = proc_tree(tmp_path / "itself", {50: ("python3", driver)}, own=50)
+    assert live_hw.smu_holder(itself) == (None, 0)
+    ours = proc_tree(tmp_path / "ours", {os.getpid(): ("ryzenadj", ())}, own=os.getpid() + 1)
+    assert live_hw.smu_holder(ours) == (
+        f"ryzenadj (pid {os.getpid()}) is a known SMU tool, so its writes and this session's could collide",
+        0,
+    )
 
 
 class Tool:
@@ -6304,19 +7930,22 @@ def preflight(
     sched_ext=None,
     lane=None,
     mce=None,
+    corrected=None,
     load=None,
     power=UNCAPPED,
     budget=None,
+    tctl=60.0,
 ):
     monkeypatch.setattr(live_hw.kernel, "kernel_log_problem", lambda: None)
     monkeypatch.setattr(live_hw.kernel, "mce_poll_problem", mce or (lambda: None))
+    monkeypatch.setattr(live_hw.kernel, "mce_corrected_problem", corrected or (lambda: None))
     monkeypatch.setattr(live_hw, "lane_problem", lane or (lambda: None))
     monkeypatch.setattr(live_hw, "scheduling_problem", scheduling or (lambda: None))
     proc = proc_tree(tmp_path / "proc", procs or {})
     unreadable(monkeypatch, proc, *unread)
     return live_hw.preflight(
         smu or FakeSmu(),
-        lambda: SensorRead(hottest=temp),
+        lambda: SensorRead(hottest=temp, tctl=tctl),
         tools,
         budget or (lambda n, floor: SimpleNamespace(usable_mb=usable)),
         power,
@@ -6434,6 +8063,24 @@ def test_the_first_failing_gate_wins_and_the_later_ones_never_run(tmp_path, monk
 
     refusal, _ = preflight(tmp_path, monkeypatch, temp=None, scheduling=never)
     assert "no CPU temperature" in refusal
+
+
+@pytest.mark.req("L01.6.tctl")
+@pytest.mark.parametrize(
+    ("temp", "refused"),
+    [
+        (60.0, "Tctl gives no reading, so the hold of the warm load would have no release point"),
+        (None, "no CPU temperature can be read, so nothing would stop a load that overheats"),
+    ],
+)
+def test_a_cpu_whose_tctl_gives_no_reading_is_refused_at_the_start_after_the_gate_for_any_temperature(
+    tmp_path, monkeypatch, temp, refused
+):
+    def never():
+        raise AssertionError("a later gate ran")
+
+    refusal, _ = preflight(tmp_path, monkeypatch, temp=temp, tctl=None, scheduling=never)
+    assert refusal == refused
 
 
 @pytest.mark.req("L01.10")
@@ -6698,6 +8345,18 @@ def test_a_slow_machine_check_poll_refuses_the_start(tmp_path, monkeypatch):
     assert preflight(tmp_path, monkeypatch, mce=lambda: late, tools=(Tool("y-cruncher"),)) == (late, ())
 
 
+@pytest.mark.req("L18.d.4.ce")
+def test_corrected_machine_checks_switched_off_refuse_the_start_after_the_poll_and_before_the_lane(
+    tmp_path, monkeypatch
+):
+    off = "corrected machine checks are ignored (x is 1), so a core that makes them could pass"
+    late = "machine-check poll every 300 s, above 5 s"
+    lane = "a test scope limited to CPU 0 ran on CPUs 0-9"
+    assert preflight(tmp_path / "alone", monkeypatch, corrected=lambda: off, tools=(Tool("y-cruncher"),)) == (off, ())
+    assert preflight(tmp_path / "poll", monkeypatch, mce=lambda: late, corrected=lambda: off)[0] == late
+    assert preflight(tmp_path / "lane", monkeypatch, corrected=lambda: off, lane=lambda: lane)[0] == off
+
+
 @pytest.mark.req("A2.coverage")
 def test_coverage_counts_each_core_s_seconds_per_clock_and_ccd_temperature_cell_while_the_load_runs():
     second = 1_000_000_000
@@ -6770,17 +8429,22 @@ def test_the_rig_takes_each_core_s_physical_ccd_from_the_driver_s_core_map(tmp_p
         vcache_ccd=None,
     )
     args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--start", "--cores", "0", "--max-offset", "-8"])
-    kagari = SimpleNamespace(binary_problem=lambda name: None)
+    kagari = Programs("y-cruncher")
     db = database(tmp_path / "vermeer.db")
     built = live_hw.build_rig(args, vermeer, pr23_5600x(), lambda: kagari, lambda line: None, db, IDENTITY, 300)
     assert built.domain_of == tuple((core, 0) for core in range(6))
     assert built.physical_ccd_of == tuple((core, 1) for core in range(6))
 
 
-def single_core_row(stage, core, value, verdict, cells, ended=True, recorded_core=None, records=(), unblamed=False):
+def single_core_row(
+    stage, core, value, verdict, cells, ended=True, recorded_core=None, records=(), unblamed=False, row=0, vector=None
+):
     record = {str(core if recorded_core is None else recorded_core): {"cells": cells, "unreadable_s": 0.0}}
     evidence = {"records": [asdict(found) for found in records], "unblamed_corrected": unblamed}
     return {
+        "id": row,
+        "vector_json": json.dumps([[core, value]] if vector is None else vector),
+        "named_json": "[]" if ended else None,
         "stage": stage,
         "core": core,
         "value": value,
@@ -6806,7 +8470,8 @@ def test_the_margin_map_keeps_per_clock_the_deepest_pass_above_the_shallowest_fa
             single_core_row("search", 9, -26, "pass", None),
             single_core_row("search", 9, -25, "pass", [[5400, 55, 20.0]], recorded_core=3),
             single_core_row("search", 4, -39, "pass", [[4800, 55, 20.0]]),
-        ]
+        ],
+        (),
     )
     assert list(found) == [4, 9]
     assert found[9] == {
@@ -6867,7 +8532,7 @@ def test_a_pass_with_a_record_on_its_own_core_is_the_failure_the_machine_graded_
     run_to_rest(fake, 20000)
     assert (fake.state.lifecycle, injected) == (Lifecycle.COMPLETED, [-5])
     assert [(record.core, record.value, record.fb) for record in fake.db.cores][0] == (0, -4, -5)
-    cell = margins(tests)[0]["bins"][5500]
+    cell = margins(tests, ())[0]["bins"][5500]
     assert (cell["passed"], cell["failed"]) == (-4, -5)
 
 
@@ -6880,7 +8545,8 @@ def test_an_environment_verdict_with_an_unblamed_corrected_record_is_a_failure_a
             single_core_row("search", 9, -28, "environment", cells),
             single_core_row("search", 9, -30, "pass", cells),
             single_core_row("live1", 9, -31, "environment", cells, unblamed=True),
-        ]
+        ],
+        (),
     )
     assert found[9]["bins"][5400] == {
         "passed": -30,
@@ -6900,7 +8566,8 @@ def test_a_record_on_another_core_leaves_the_tested_core_s_pass_a_pass_and_one_o
         [
             single_core_row("search", 9, -30, "pass", cells, records=(Evidence(3, corrected=True),)),
             single_core_row("search", 9, -31, "thermal", cells, records=(Evidence(9, corrected=False),)),
-        ]
+        ],
+        (),
     )
     cell = found[9]["bins"][5400]
     assert (cell["passed"], cell["failed"], cell["seconds"]) == (-30, -31, 40.0)
@@ -6915,7 +8582,8 @@ def test_a_record_on_the_tested_core_fails_its_pass_wherever_it_stands_among_the
             single_core_row(
                 "search", 9, -31, "pass", cells, records=(Evidence(3, corrected=True), Evidence(9, corrected=True))
             ),
-        ]
+        ],
+        (),
     )
     cell = found[9]["bins"][5400]
     assert (cell["passed"], cell["failed"]) == (-30, -31)
@@ -6939,6 +8607,2061 @@ def test_a_test_the_machine_slept_through_is_reported_slept_first(tmp_path, asle
     hardware.asleep_seconds = lambda: asleep_after
     reported = r.slept_through(WorkerReported(1, Report(Group.PASS, 60.0, detail="y-cruncher passed")))
     assert (reported.report.group, reported.report.detail) == (group, detail)
+
+
+@pytest.mark.req("VERDICT.44")
+@pytest.mark.parametrize(
+    ("now", "reason", "detail", "cores"),
+    [
+        ({0: 0, 1: -3, 8: 0}, PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", (0,)),
+        ({0: -5, 1: None, 8: 0}, PauseReason.SMU_READ, "the CO of core 1 could not be read", (1,)),
+    ],
+    ids=["reset", "unread"],
+)
+def test_a_test_whose_co_did_not_hold_while_it_ran_is_not_judged_and_names_what_was_read(
+    tmp_path, now, reason, detail, cores
+):
+    from corecycler.tuner.machine.types import CoNotHeld, WorkerReported
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.co_at_worker_start = ((0, -5), (1, -3), (8, 0))
+    hardware.co = now
+    seen = (Evidence(0, True),)
+    said = f"not judged: {reason.value}: {detail}"
+    passed = WorkerReported(1, Report(Group.PASS, 60.0, evidence=seen, detail="y-cruncher passed", output="raw"))
+    reported, not_held = r.moved_during(passed, World())
+    assert reported.report == replace(passed.report, group=Group.APPARATUS, detail=f"{said}; y-cruncher passed")
+    assert not_held == CoNotHeld(1, reason, detail, cores, seen)
+    bare, bare_not_held = r.moved_during(WorkerReported(1, Report(Group.SILICON, 60.0)), World())
+    assert (bare.report.group, bare.report.detail) == (Group.APPARATUS, said)
+    assert bare_not_held == CoNotHeld(1, reason, detail, cores, ())
+
+
+@pytest.mark.req("VERDICT.44", "VERDICT.sleep")
+@pytest.mark.parametrize(
+    ("now", "group"),
+    [
+        ({0: -5, 1: -3, 8: 0}, Group.PASS),
+        ({0: 0, 1: -3, 8: 0}, Group.SLEPT),
+        ({0: -7, 1: 0, 8: 0}, Group.SLEPT),
+    ],
+    ids=["held", "slept, one core at 0", "slept, one core at its boot value"],
+)
+def test_a_test_whose_co_held_or_that_slept_is_left_as_it_came(tmp_path, now, group):
+    from corecycler.tuner.machine.types import WorkerReported
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.state = SessionState(baseline=((0, 0), (1, 0), (8, 0)), base_co=((0, -7), (1, 0), (8, 0)))
+    r.co_at_worker_start = ((0, -5), (1, -3), (8, 0))
+    hardware.co = now
+    came = WorkerReported(1, Report(group, 60.0, detail="as it came"))
+    reported, not_held = r.moved_during(came, World())
+    assert reported is came
+    assert not_held is None
+
+
+@pytest.mark.req("VERDICT.44", "VERDICT.sleep")
+def test_a_sleep_excuses_only_the_values_it_can_leave_and_its_report_waits_for_the_next_check_of_the_setup(tmp_path):
+    from corecycler.tuner.machine.types import CoNotHeld, WorkerReported
+
+    hardware = FakeHardware()
+    hardware.co[0] = -7
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    assert (dict(r.state.base_co)[0], r.state.setup) == (-7, (("bios", "A"),))
+    r.co_at_worker_start = ((0, -5), (1, -3), (8, 0))
+    came = WorkerReported(1, Report(Group.SLEPT, 60.0, detail="the machine slept 600 s during the test"))
+    moved_setup = World(setup=(("bios", "B"),))
+    hardware.co = {0: -7, 1: 0, 8: 0}
+    assert r.moved_during(came, moved_setup) == (came, None)
+    hardware.co = {0: -9, 1: 0, 8: 0}
+    reported, not_held = r.moved_during(came, World())
+    assert reported.report == replace(
+        came.report,
+        group=Group.APPARATUS,
+        detail="not judged: outside_write: core 0 -5 to -9; the machine slept 600 s during the test",
+    )
+    assert not_held == CoNotHeld(1, PauseReason.OUTSIDE_WRITE, "core 0 -5 to -9", (0,), ())
+
+
+@pytest.mark.req("VERDICT.44")
+def test_a_revert_while_a_test_runs_moves_each_core_s_start_reading_to_what_it_wrote(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.co_at_worker_start = ((0, -5), (1, -3), (8, 0))
+    hardware.refuse = 1
+    r._apply(r.state, RevertAll(((8, -2), (1, -10)), journal=False))
+    assert r.co_at_worker_start == ((0, -5), (1, -10), (8, None))
+
+
+@dataclass
+class ResetsTheCore(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        report = super().run(spec, stop, sink)
+        self.hardware.co[spec.core] = 0
+        return report
+
+
+@pytest.mark.req("VERDICT.44")
+@pytest.mark.parametrize("seen", [(), (Evidence(1, True),)], ids=["clean", "with a machine check"])
+def test_a_co_reset_while_a_test_ran_is_not_judged_and_pauses_at_once_owing_the_test(tmp_path, seen):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, ResetsTheCore(hardware, evidence=seen))
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert len(r.runner.seen) == 1
+    assert r.state.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", (0,))
+    assert (r.state.slot, r.worker, r.timer, r.test_row) == (None, None, None, None)
+    assert r.state.flow.owed == 0
+    assert r.state.incidents == ()
+    assert [(record.in_test, record.fb, record.best, record.crash_count) for record in r.state.cores] == [
+        (False, None, None, 0)
+    ] * 3
+    (ended,) = rows(r, "SELECT value, verdict, seconds_run, detail, evidence_json FROM tuner_tests")
+    assert (ended["value"], ended["verdict"], ended["seconds_run"], ended["detail"]) == (
+        -5,
+        "apparatus",
+        1.0,
+        "not judged: outside_write: core 0 -5 to 0",
+    )
+    assert json.loads(ended["evidence_json"])["records"] == [asdict(record) for record in seen]
+    noted = "core 1's corrected machine check with no charge is not judged: the CO did not hold while its test ran"
+    assert rows(r, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='record_unjudged'") == [
+        {"message": noted} for _ in seen
+    ]
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert rows(r, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'") == [
+        {"message": f"core 0 reads 0, was -5: {LEFT_AS_IT_IS}"}
+    ]
+    assert rows(r, "SELECT status FROM tuner_sessions") == [{"status": "paused"}]
+
+
+@dataclass
+class MovesTheSetup(SamplingRunner):
+    now: tuple = (("bios", "A"),)
+    epp: str = UNCAPPED.epp
+
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        report = super().run(spec, stop, sink)
+        self.hardware.setup_now = self.now
+        self.hardware.power_state = replace(UNCAPPED, epp=self.epp)
+        return report
+
+
+@pytest.mark.req("G12.live", "G12.row")
+@pytest.mark.parametrize(
+    ("moves", "reason", "detail"),
+    [
+        (
+            {"now": (("bios", "A"), ("pbo", "ppt 230.0"))},
+            PauseReason.SETUP_CHANGED,
+            "PBO. Put it back and Resume, or Continue or Restart.",
+        ),
+        ({"now": (("bios", "unreadable: refused"),)}, PauseReason.SMU_READ, "the BIOS could not be read"),
+        ({"epp": "power"}, PauseReason.SETUP_CHANGED, "EPP balance_performance to power. Put it back and Resume."),
+    ],
+    ids=["PBO moved", "BIOS unread", "EPP moved"],
+)
+def test_a_test_whose_setup_did_not_hold_is_stored_unjudged_and_gives_no_margin(tmp_path, moves, reason, detail):
+    seen = (Evidence(1, True),)
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, MovesTheSetup(hardware, evidence=seen, **moves))
+    said: list[str] = []
+    r.say = said.append
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert r.state.pause == Pause(reason, detail)
+    (ended,) = r.store.db.list_tuner_tests(1)
+    told = f"not judged: {reason.value}: {detail}"
+    assert (ended["verdict"], ended["seconds_run"], ended["detail"]) == ("apparatus", 1.0, told)
+    assert [line.partition(": ")[2] for line in said if line.startswith("verdict ")] == [f"apparatus after 1 s {told}"]
+    assert json.loads(ended["evidence_json"])["records"] == [asdict(record) for record in seen]
+    assert margins([ended], ()) == {0: {"bins": {}, "open": [], "unrecorded": 0}}
+    noted = "core 1's corrected machine check with no charge is not judged: the setup did not hold while its test ran"
+    assert rows(r, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='record_unjudged'") == [
+        {"message": noted}
+    ]
+
+
+@pytest.mark.req("G12.row")
+def test_a_test_whose_setup_held_is_stored_as_it_came_and_gives_its_margin(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, MovesTheSetup(hardware))
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    ended = r.store.db.list_tuner_tests(1)[0]
+    assert (ended["verdict"], ended["detail"]) == ("pass", "")
+    assert [each["passed"] for each in margins([ended], ())[0]["bins"].values()] == [ended["value"]]
+
+
+@dataclass
+class MovedForOneRead(FakeHardware):
+    moved: bool = False
+
+    def power(self) -> PowerState:
+        read = replace(UNCAPPED, epp="power") if self.moved else UNCAPPED
+        self.moved = False
+        return read
+
+
+@dataclass
+class MovesThePowerOnce(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        report = super().run(spec, stop, sink)
+        self.hardware.moved = True
+        return report
+
+
+@pytest.mark.req("G12.row")
+def test_the_row_and_the_machine_judge_a_test_on_the_same_reading_of_its_setup(tmp_path):
+    hardware = MovedForOneRead()
+    r = rig(tmp_path, hardware, MovesThePowerOnce(hardware))
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert r.state.pause.detail == "EPP balance_performance to power. Put it back and Resume."
+    assert [row["verdict"] for row in rows(r, "SELECT verdict FROM tuner_tests")] == ["apparatus"]
+
+
+@pytest.mark.req("G12.row", "U22.named")
+def test_a_core_a_cut_all_core_test_names_is_left_alone_when_the_setup_did_not_hold(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, CutRunner(hardware, cut=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and r.state.flow.stage is Stage.STEADY)
+    cut, held = r.state.slot, [(record.value, record.fb) for record in r.state.cores]
+    hardware.setup_now = (("bios", "A"), ("pbo", "ppt 230.0"))
+    r.signals.append(PauseRequest())
+    r.run_until_rest(0.01)
+    [row] = rows(r, "SELECT verdict, detail FROM tuner_tests WHERE token=?", (cut.token,))
+    core = min(cut.spec.vector, key=lambda pair: pair[1])[0]
+    told = "not judged: setup_changed: PBO. Put it back and Resume, or Continue or Restart."
+    assert row == {"verdict": "apparatus", "detail": f"{told}; computation: core {core}"}
+    assert ([(record.value, record.fb) for record in r.state.cores], r.state.pause.reason) == (held, PauseReason.USER)
+    assert rows(r, "SELECT id FROM tuner_events WHERE severity='cut_judged'") == []
+
+
+def moved_once_the_row_is_open(
+    r: LiveRig, hardware: FakeHardware, core: int, now: int | None, due=lambda spec, unwritten: True
+) -> list[Spec]:
+    started, wrote = r.store.test_started, hardware.write_co
+    written: list[int] = []
+    moved_at: list[Spec] = []
+
+    def write(target: int, value: int):
+        written.append(target)
+        return wrote(target, value)
+
+    def begin(session_id, token, spec, *rest):
+        row = started(session_id, token, spec, *rest)
+        unwritten = not written
+        written.clear()
+        if due(spec, unwritten):
+            r.store.test_started = started
+            hardware.co[core] = now
+            moved_at.append(spec)
+        return row
+
+    hardware.write_co = write
+    r.store.test_started = begin
+    return moved_at
+
+
+LEFT_AS_IT_IS = (
+    "left as it is, the tuner writes back only what still holds its own value; a resume takes it back only when told to"
+)
+TOLD_BY_FLAG = ", with --take-back"
+REFUSED_STARTS = [
+    (0, 0, PauseReason.OUTSIDE_WRITE, "core 0 -5 to 0", 0),
+    (8, -3, PauseReason.OUTSIDE_WRITE, "core 8 0 to -3", -3),
+    (0, None, PauseReason.SMU_READ, "the CO of core 0 could not be read", 0),
+    (8, None, PauseReason.SMU_READ, "the CO of core 8 could not be read", 0),
+]
+REFUSED_IDS = ["tested core reset", "other core moved", "tested core unread", "other core unread"]
+
+
+@pytest.mark.req("VERDICT.45", "VERDICT.46")
+@pytest.mark.parametrize(("core", "now", "reason", "detail", "after"), REFUSED_STARTS, ids=REFUSED_IDS)
+def test_a_co_that_moved_or_is_unread_once_the_test_row_is_open_starts_no_test_and_pauses_owing_it(
+    tmp_path, core, now, reason, detail, after
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, core, now)
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert r.runner.seen == []
+    assert (r.worker, r.timer, r.test_row) == (None, None, None)
+    assert (r.state.lifecycle, r.state.slot) == (Lifecycle.PAUSED, None)
+    assert r.state.pause == Pause(reason, detail, (core,))
+    assert r.state.flow.owed == 0
+    assert [(record.in_test, record.fb, record.best, record.crash_count) for record in r.state.cores] == [
+        (False, None, None, 0)
+    ] * 3
+    assert rows(r, "SELECT value, verdict, seconds_run, detail, ended_at IS NOT NULL AS ended FROM tuner_tests") == [
+        {
+            "value": -5,
+            "verdict": "apparatus",
+            "seconds_run": None,
+            "detail": f"not started: {reason.value}: {detail}",
+            "ended": 1,
+        }
+    ]
+    assert rows(r, "SELECT status FROM tuner_sessions") == [{"status": "paused"}]
+    assert rows(r, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='paused'") == [
+        {"message": f"{reason.value}: {detail}"}
+    ]
+    assert hardware.co == {0: 0, 1: 0, 8: 0, core: after}
+    assert len(rows(r, "SELECT id FROM tuner_events WHERE session_id=1 AND severity='co_left'")) == int(
+        reason is PauseReason.OUTSIDE_WRITE
+    )
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_revert_leaves_a_core_that_reads_other_than_the_tuner_wrote_and_writes_every_other(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    said = []
+    r.say = said.append
+    r.resident = {0: -5, 1: None, 2: -4, 3: -6}
+    r.stood = {0: -1, 8: -2}
+    hardware.co = {0: -9, 1: -9, 3: -6, 8: -9, 9: -9}
+    values = ((0, 0), (1, 0), (2, 0), (3, 0), (8, 0), (9, 0))
+    assert r._apply(r.state, RevertAll(values, journal=False)) is None
+    assert hardware.co == {0: -9, 1: 0, 2: 0, 3: 0, 8: -9, 9: 0}
+    assert r.resident == {0: -5, 1: 0, 2: 0, 3: 0, 9: 0}
+    assert said == ["co_left: core 0 reads -9, was -5; core 8 reads -9, was -2: " + LEFT_AS_IT_IS + TOLD_BY_FLAG]
+    assert rows(r, "SELECT id FROM tuner_events") == []
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_revert_the_user_asked_for_writes_every_core_and_a_sleep_makes_no_other_revert_do_so(tmp_path):
+    from corecycler.tuner.machine.types import ForgetResident
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    said = []
+    r.say = said.append
+    r.resident = {0: -5}
+    r.stood = {8: -2}
+    hardware.co = {0: -9, 1: -9, 8: -9}
+    r._apply(r.state, RevertAll(((0, 0), (8, 0)), journal=False))
+    assert hardware.co == {0: -9, 1: -9, 8: -9}
+    r._apply(r.state, RevertAll(((0, 0), (8, 0)), journal=False, asked=True))
+    assert hardware.co == {0: 0, 1: -9, 8: 0}
+    r.resident = {0: -5}
+    hardware.co = {0: -9, 1: -9, 8: -9}
+    r._apply(r.state, ForgetResident())
+    assert (r.resident, r.stood) == ({}, {0: -5, 8: -2})
+    r._apply(r.state, RevertAll(((0, 0), (8, 0)), journal=False))
+    assert hardware.co == {0: -9, 1: -9, 8: -9}
+    assert len(said) == 2
+
+
+@pytest.mark.req("VERDICT.46", "VERDICT.sleep")
+def test_a_revert_after_a_sleep_since_the_last_test_started_writes_a_core_that_reads_its_boot_value_or_0(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.state = SessionState(base_co=((0, -9), (1, -9), (8, -9)))
+    r.asleep_at_worker_start = 4.0
+    r.resident = {0: -5, 1: -5, 8: -5}
+    values = ((0, -1), (1, -1), (8, -1))
+    hardware.co = {0: -9, 1: 0, 8: -8}
+    hardware.asleep_seconds = lambda: 4.0 + live.SLEEP_GAP_S
+    r._apply(r.state, RevertAll(values, journal=False))
+    assert hardware.co == {0: -9, 1: 0, 8: -8}
+    hardware.asleep_seconds = lambda: 4.0 + live.SLEEP_GAP_S + 0.5
+    r._apply(r.state, RevertAll(values, journal=False))
+    assert hardware.co == {0: -1, 1: -1, 8: -8}
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_core_left_as_it_is_that_cannot_be_recorded_is_a_database_failure(tmp_path, monkeypatch):
+    from corecycler.tuner.machine.types import DatabaseFailed
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.resident = {0: -5}
+    hardware.co = {0: -9, 1: 0, 8: 0}
+    monkeypatch.setattr(r.store, "event", broken)
+    failed = r._apply(r.state, RevertAll(((0, 0),), journal=True))
+    assert isinstance(failed, DatabaseFailed)
+    assert failed.error.startswith("the cores left as they are could not be recorded: ")
+    assert hardware.co[0] == -9
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_revert_whose_journal_failed_records_no_core_it_left(tmp_path, monkeypatch):
+    from corecycler.tuner.machine.types import DatabaseFailed
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.resident = {0: -5, 1: -4}
+    hardware.co = {0: -9, 1: -4, 8: 0}
+    recorded = []
+    monkeypatch.setattr(r, "_journal", broken)
+    monkeypatch.setattr(r.store, "event", lambda *said: recorded.append(said))
+    failed = r._apply(r.state, RevertAll(((0, 0), (1, 0)), journal=True))
+    assert isinstance(failed, DatabaseFailed)
+    assert failed.error.startswith("the CO journal failed during a revert: ")
+    assert recorded == []
+    assert hardware.co == {0: -9, 1: 0, 8: 0}
+
+
+def paused_after_one_test(tmp_path) -> tuple[FakeHardware, LiveRig]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    assert (r.state.lifecycle, hardware.co) == (Lifecycle.PAUSED, {0: 0, 1: 0, 8: 0})
+    return hardware, r
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_write_the_smu_never_confirmed_is_not_what_the_tuner_wrote_when_a_resume_reverts(tmp_path):
+    hardware, r = paused_after_one_test(tmp_path)
+    r.store.db.journal_co_intent(1, 1, -3, False, boot_id="boot-a", mono_ns=time.monotonic_ns())
+    hardware.co[8] = -19
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.run_until_rest(0.01).pause.reason is PauseReason.OUTSIDE_WRITE
+    assert hardware.co == {0: 0, 1: 0, 8: -19}
+    assert rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'") == [
+        {"message": f"core 8 reads -19, was 0: {LEFT_AS_IT_IS}"}
+    ]
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_resume_in_a_later_boot_takes_no_core_as_another_program_s_from_the_last_boot_s_journal(tmp_path):
+    hardware, r = paused_after_one_test(tmp_path)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, {0: -2, 1: -2, 8: -2}
+    hardware.setup_now = (("bios", "B"),)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.run_until_rest(0.01).pause.reason is PauseReason.SETUP_CHANGED
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert rows(again, "SELECT id FROM tuner_events WHERE session_id=1 AND severity='co_left'") == []
+
+
+@pytest.mark.req("VERDICT.46")
+def test_an_aborted_validation_sends_every_value_back_on_the_user_s_order_and_journals_it(tmp_path):
+    r, _ = completed_then_rebooted(tmp_path, clean=True)
+    r.validate(1)
+    stepped_until(r, lambda: r.worker is not None)
+    profile = dict(r.hardware.co)
+    assert profile == EDGES
+    r.hardware.co[8] = profile[8] + 1
+    journaled = len(rows(r, "SELECT id FROM tuner_co_journal"))
+    r.post(live.Abort())
+    final = r.run_until_rest(0.01)
+    assert final.lifecycle is Lifecycle.COMPLETED
+    assert r.hardware.co == profile
+    assert len(rows(r, "SELECT id FROM tuner_co_journal")) == journaled + len(profile)
+    assert rows(r, "SELECT id FROM tuner_events WHERE severity='co_left'") == []
+
+
+def left_as_another_program_wrote(tmp_path, selected=(0, 1, 8), core=8, now=-3) -> tuple[FakeHardware, LiveRig]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, core, now)
+    r.start(config(selected=selected), 1, 7, True)
+    rested(r)
+    assert (r.runner.seen, hardware.co[core]) == ([], now)
+    return hardware, r
+
+
+@pytest.mark.req("VERDICT.49")
+def test_a_resume_told_to_take_back_writes_the_core_another_program_wrote_and_runs_the_owed_test(tmp_path):
+    hardware, r = left_as_another_program_wrote(tmp_path)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1, take_back=True)
+    one_test(again)
+    assert [(spec.core, spec.value) for spec in again.runner.seen] == [(0, -5)]
+    assert hardware.co[8] == 0
+    assert rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='taken_back'") == [
+        {"message": "core 8 0 to -3: taken back on the user's order and written again"}
+    ]
+    assert rows(again, "SELECT core_id, value, confirmed FROM tuner_co_journal WHERE core_id=8 ORDER BY id")[-1] == {
+        "core_id": 8,
+        "value": 0,
+        "confirmed": 1,
+    }
+    assert [(record.fb, record.crash_count) for record in again.state.cores] == [(None, 0)] * 3
+
+
+@pytest.mark.req("VERDICT.49")
+@pytest.mark.parametrize(
+    ("selected", "core", "now", "pause", "after"),
+    [
+        ((0, 8), 1, -3, Pause(PauseReason.OUTSIDE_WRITE, "core 1 0 to -3", (1,)), -3),
+        ((0, 1, 8), 8, None, Pause(PauseReason.SMU_READ, "the CO of core 8 could not be read", (8,)), 0),
+    ],
+    ids=["a core the session does not own", "a core that cannot be read"],
+)
+def test_a_resume_told_to_take_back_still_pauses_over_a_core_it_does_not_own_or_cannot_read(
+    tmp_path, selected, core, now, pause, after
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(selected=selected), 1, 7, True)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    hardware.co[core] = now
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1, take_back=True)
+    assert again.run_until_rest(0.01).pause == pause
+    assert (again.runner.seen, hardware.co[core]) == ([], after)
+    assert rows(again, "SELECT id FROM tuner_events WHERE severity='taken_back'") == []
+
+
+@pytest.mark.req("VERDICT.49")
+def test_a_resume_told_to_take_back_with_nothing_to_take_resumes_as_any_other_and_says_nothing(tmp_path):
+    hardware, r = paused_after_one_test(tmp_path)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1, take_back=True)
+    one_test(again)
+    assert again.state.lifecycle is Lifecycle.RUNNING
+    assert rows(again, "SELECT id FROM tuner_events WHERE severity IN ('taken_back', 'bios_co')") == []
+
+
+@pytest.mark.req("VERDICT.49")
+@pytest.mark.parametrize(("flag", "ends"), [((), Lifecycle.PAUSED), (("--take-back",), Lifecycle.COMPLETED)])
+def test_the_driver_takes_a_core_back_only_when_its_resume_says_take_back(tmp_path, flag, ends):
+    hardware, r = left_as_another_program_wrote(tmp_path)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--session", "1", "--resume", "--write", *flag])
+    assert live_hw.run(args, again, lambda line: None) == live_hw.EXIT_OF[ends]
+    assert again.state.lifecycle is ends
+    assert (hardware.co[8] == -3) is (ends is Lifecycle.PAUSED)
+
+
+@pytest.mark.req("VERDICT.49")
+@pytest.mark.parametrize(
+    "command", [["--start", "--cores", "0"], ["--session", "1", "--validate"], ["--session", "1", "--abort"]]
+)
+def test_take_back_goes_with_a_resume_alone(capsys, command):
+    with pytest.raises(SystemExit):
+        live_hw.parse(["--state-dir", "s", *command, "--write", "--take-back"])
+    assert "--take-back goes with resume: it takes back the cores another program wrote" in capsys.readouterr().err
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_pause_leaves_the_core_another_program_wrote_until_the_user_aborts(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 8, -3)
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert hardware.co == {0: 0, 1: 0, 8: -3}
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.run_until_rest(0.01).pause == Pause(PauseReason.OUTSIDE_WRITE, "core 8 0 to -3", (8,))
+    assert hardware.co == {0: 0, 1: 0, 8: -3}
+    assert (
+        rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'")
+        == [{"message": f"core 8 reads -3, was 0: {LEFT_AS_IT_IS}"}] * 2
+    )
+    again.post(live.Abort())
+    again.run_until_rest(0.01)
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert again.state.lifecycle is Lifecycle.ABORTED
+    assert again.runner.seen == []
+
+
+LATER_STARTS = [
+    ("search", None, "2t", False),
+    ("live1", None, "1t", True),
+    ("steady", "hot", "1t", False),
+    ("transient", "burst", "1t", False),
+    ("tighten", "hot", "1t", False),
+    ("memory", "memory", "1t", False),
+    ("soak", "soak", "1t", False),
+]
+LATER_IDS = ["sibling search", "live1 after no write", "steady", "transient", "tighten", "memory", "soak"]
+
+
+@pytest.mark.req("VERDICT.45")
+@pytest.mark.parametrize(("stage", "load", "klass", "after_no_write"), LATER_STARTS, ids=LATER_IDS)
+def test_a_co_that_moved_once_the_row_is_open_starts_no_test_in_any_stage_or_after_no_write(
+    tmp_path, stage, load, klass, after_no_write
+):
+    def due(spec: Spec, unwritten: bool) -> bool:
+        named = (spec.stage.value, None if spec.load is None else spec.load.value, spec.klass.value)
+        return named == (stage, load, klass) and unwritten == after_no_write
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_at = moved_once_the_row_is_open(r, hardware, 8, 7, due)
+    r.start(config(), 1, 7, True)
+    rested(r)
+    (spec,) = moved_at
+    detail = f"core 8 {dict(spec.vector)[8]} to 7"
+    assert r.state.pause == Pause(PauseReason.OUTSIDE_WRITE, detail, (8,))
+    tests = rows(r, "SELECT stage, verdict, seconds_run, detail FROM tuner_tests ORDER BY id")
+    assert tests[-1] == {
+        "stage": stage,
+        "verdict": "apparatus",
+        "seconds_run": None,
+        "detail": f"not started: outside_write: {detail}",
+    }
+    assert len(r.runner.seen) == len(tests) - 1
+    assert hardware.co == {0: 0, 1: 0, 8: 7}
+    assert rows(r, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'") == [
+        {"message": f"core 8 reads 7, was {dict(spec.vector)[8]}: {LEFT_AS_IT_IS}"}
+    ]
+
+
+@pytest.mark.req("VERDICT.45")
+def test_a_core_the_session_does_not_own_that_moved_once_the_row_is_open_starts_no_test_and_is_left_alone(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 1, -3)
+    r.start(config(selected=(0, 8)), 1, 7, True)
+    rested(r)
+    assert r.runner.seen == []
+    assert r.state.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 1 0 to -3", (1,))
+    assert hardware.co == {0: 0, 1: -3, 8: 0}
+
+
+@pytest.mark.req("VERDICT.45")
+def test_a_refused_start_runs_its_owed_test_on_resume_and_only_that_run_counts(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 8, -3)
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert (r.runner.seen, hardware.co, r.failure_due) == ([], {0: 0, 1: 0, 8: -3}, False)
+    r.resume(1)
+    again = r.run_until_rest(0.01)
+    assert (r.runner.seen, hardware.co) == ([], {0: 0, 1: 0, 8: -3})
+    assert again.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 8 0 to -3", (8,))
+    hardware.co[8] = 0
+    r.resume(1)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    assert [(spec.core, spec.value) for spec in r.runner.seen] == [(0, -5)]
+    assert rows(r, "SELECT value, verdict FROM tuner_tests WHERE ended_at IS NOT NULL ORDER BY id") == [
+        {"value": -5, "verdict": "apparatus"},
+        {"value": -5, "verdict": "pass"},
+    ]
+
+
+def refused_then_the_database_failed(tmp_path, monkeypatch, at: str) -> tuple[FakeHardware, LiveRig]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 8, -3)
+    save = r.store.save
+
+    def full(st, *rest):
+        if st.status == "paused":
+            raise sqlite3.OperationalError("database or disk is full")
+        return save(st, *rest)
+
+    if at == "the row close":
+        monkeypatch.setattr(r.store, "test_refused", broken)
+    else:
+        monkeypatch.setattr(r.store, "save", full)
+    r.start(config(), 1, 7, True)
+    final = r.run_until_rest(0.01)
+    assert r.runner.seen == []
+    assert (final.pause.reason, r.worker, r.timer, r.test_row) == (PauseReason.DATABASE, None, None, None)
+    return hardware, r
+
+
+@pytest.mark.req("VERDICT.45", "VERDICT.46", "VERDICT.47")
+@pytest.mark.parametrize("at", ["the row close", "the pause commit"])
+def test_a_refused_start_the_database_cannot_record_marks_what_it_stocked_and_its_resume_reads_no_lost_verdict(
+    tmp_path, monkeypatch, at
+):
+    hardware, r = refused_then_the_database_failed(tmp_path, monkeypatch, at)
+    assert hardware.co == {0: 0, 1: 0, 8: -3}
+    marker = json.loads((r.store.root / "stock-marker.json").read_text())
+    assert (marker["cores"], marker["no_failure"]) == ([0, 1], True)
+    for _ in range(2):
+        again = rig(tmp_path, hardware, db=r.store.db)
+        again.resume(1)
+        final = again.run_until_rest(0.01)
+        assert final.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 8 0 to -3", (8,))
+        assert (again.runner.seen, hardware.co) == ([], {0: 0, 1: 0, 8: -3})
+        assert [(record.in_test, record.fb, record.best, record.crash_count) for record in final.cores] == [
+            (False, None, None, 0)
+        ] * 3
+        assert final.flow.owed == 0
+    hardware.co[8] = 0
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    one_test(last)
+    assert [(spec.core, spec.value) for spec in last.runner.seen] == [(0, -5)]
+
+
+@pytest.mark.req("VERDICT.47")
+@pytest.mark.parametrize("group", [Group.SILICON, Group.PASS])
+def test_a_failure_the_database_could_not_store_is_restored_by_its_resume_and_a_pass_is_run_again(
+    tmp_path, monkeypatch, group
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=group))
+    monkeypatch.setattr(r.store, "test_returned", broken)
+    r.start(config(), 1, 7, True)
+    final = r.run_until_rest(0.01)
+    assert (final.pause.reason, len(r.runner.seen)) == (PauseReason.DATABASE, 1)
+    passed = group is Group.PASS
+    assert ("no_failure" in json.loads((r.store.root / "stock-marker.json").read_text())) is passed
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.state.core(0).fb == (None if passed else -5)
+    one_test(again)
+    ran = again.runner.seen[0]
+    assert ((ran.core, ran.value) == (0, -5)) is passed
+
+
+def markers_written(r: LiveRig) -> list[bool]:
+    """Whether each stock marker the rig writes from here on says that nothing had failed."""
+    said = []
+    write = r.store.write_marker
+
+    def written(boot, session, stocked, cores, no_failure):
+        said.append(no_failure)
+        write(boot, session, stocked, cores, no_failure)
+
+    r.store.write_marker = written
+    return said
+
+
+@pytest.mark.req("VERDICT.47")
+@pytest.mark.parametrize("failed", [False, True], ids=["cut short", "failed as it was stopped"])
+def test_a_test_the_database_failure_itself_stopped_has_failed_only_when_its_report_says_so(tmp_path, failed):
+    hardware = FakeHardware()
+    cut = Report(Group.APPARATUS, 1.0, detail="cut_short: stopped before the end of its stress")
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.SILICON, 1.0, detail="computation: a wrong result") if failed else cut
+
+    r = rig(tmp_path, hardware, Held(hardware))
+    marked = markers_written(r)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    r.post(live.DatabaseFailed("disk full"))
+    assert r.state.pause.reason is PauseReason.DATABASE
+    assert r.store.marked_no_failure(1)
+    stepped_until(r, lambda: r.test_row is None)
+    assert r.store.marked_no_failure(1) is not failed
+    assert marked == ([True, True, False] if failed else [True, True])
+    assert (r.state.pause.reason, r.hardware.co) == (PauseReason.DATABASE, {0: 0, 1: 0, 8: 0})
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert [record.fb for record in again.state.cores] == [-5 if failed else None, None, None]
+    one_test(again)
+    assert ((again.runner.seen[0].core, again.runner.seen[0].value) == (0, -5)) is not failed
+
+
+@pytest.mark.req("VERDICT.47")
+def test_a_test_that_fails_as_any_other_pause_stops_it_leaves_no_stock_marker(tmp_path):
+    hardware = FakeHardware()
+
+    class FailsAsItStops(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.SILICON, 1.0, detail="computation: a wrong result")
+
+    r = rig(tmp_path, hardware, FailsAsItStops(hardware))
+    marked = markers_written(r)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    r.post(live.InternalError("bug"))
+    stepped_until(r, lambda: r.test_row is None)
+    assert (r.state.pause.reason, r.failure_due, marked) == (PauseReason.INTERNAL, True, [])
+
+
+@pytest.mark.req("VERDICT.47")
+def test_a_report_that_comes_after_an_abort_is_no_failure_and_stops_nothing(tmp_path):
+    hardware = FakeHardware()
+
+    class Late(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.ENVIRONMENT, 1.0, unblamed_corrected=True, detail="a corrected error on no core")
+
+    r = rig(tmp_path, hardware, Late(hardware))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    r.post(live.Abort())
+    stepped_until(r, lambda: r.test_row is None)
+    assert (r.state.lifecycle, r.failure_due) == (Lifecycle.ABORTED, False)
+    assert rows(r, "SELECT status FROM tuner_sessions") == [{"status": "aborted"}]
+
+
+@pytest.mark.req("VERDICT.47")
+def test_a_resume_the_database_cannot_store_counts_the_test_a_killed_tuner_left_as_no_failure(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    stay = threading.Event()
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stay.wait(10)
+            return Report(Group.PASS, 1.0)
+
+    killed = rig(tmp_path, hardware, Held(hardware))
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None)
+    [left] = [record for record in killed.store.load(1)[0][0].cores if record.in_test]
+    second = rig(tmp_path, hardware, db=killed.store.db)
+    with monkeypatch.context() as patch:
+        patch.setattr(second.store, "save", broken)
+        second.resume(1)
+        assert (second.state.lifecycle, "is not resumed" in second.refused) == (Lifecycle.IDLE, True)
+    assert not (second.store.root / "stock-marker.json").exists()
+    third = rig(tmp_path, hardware, db=killed.store.db)
+    third.resume(1)
+    assert third.state.core(left.core) == replace(left, in_test=False)
+    stay.set()
+
+
+@pytest.mark.req("VERDICT.47")
+def test_a_failure_the_database_stored_is_not_due_again_when_it_fails_later(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON))
+    marked = markers_written(r)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    assert (r.state.core(0).fb, r.failure_due, marked) == (-5, False, [])
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, "test_started", broken)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    stored = r.store.load(1)[0][0].cores
+    assert not any(record.in_test for record in stored)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.state.cores == stored
+
+
+@pytest.mark.req("VERDICT.47")
+def test_the_word_that_nothing_failed_is_written_only_when_said_and_read_only_from_this_session_s_marker(tmp_path):
+    r = rig(tmp_path)
+    assert (r.failure_due, r.store.marked_no_failure(1)) == (False, False)
+    r.store.write_marker("boot-a", 1, 5, (0,))
+    assert "no_failure" not in json.loads((r.store.root / "stock-marker.json").read_text())
+    assert r.store.marked_no_failure(1) is False
+    r.store.write_marker("boot-a", 1, 5, (0,), True)
+    assert json.loads((r.store.root / "stock-marker.json").read_text())["no_failure"] is True
+    assert (r.store.marked_no_failure(1), r.store.marked_no_failure(2)) == (True, False)
+
+
+@pytest.mark.req("VERDICT.48")
+@pytest.mark.parametrize("now", [0, -9], ids=["reset", "deeper"])
+def test_a_crash_while_a_core_is_left_as_another_program_wrote_it_convicts_no_core_at_the_tuner_s_value(tmp_path, now):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 0, now)
+    r.start(config(), 1, 7, True)
+    rested(r)
+    assert r.state.pause == Pause(PauseReason.OUTSIDE_WRITE, f"core 0 -5 to {now}", (0,))
+    assert rows(r, "SELECT core_id, value FROM tuner_co_reads ORDER BY id")[-1] == {"core_id": 0, "value": now}
+    hardware.boot, hardware.clean, hardware.co = "boot-b", False, {0: 0, 1: 0, 8: 0}
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert [(record.fb, record.crash_count) for record in again.state.cores] == [(None, 0)] * 3
+    assert (again.state.lifecycle, again.state.pause) == (Lifecycle.RUNNING, None)
+    assert rows(again, "SELECT id FROM tuner_events WHERE message LIKE 'stock_unstable%'") == []
+
+
+def journaled(row: int, core: int, value: int, mono_ns: int | None, confirmed: bool = True) -> JournalRow:
+    return JournalRow(row, 1, core, value, "boot-a", mono_ns, confirmed, False, False, "")
+
+
+def died_at(entries) -> tuple[tuple[int, int], ...]:
+    ends = {core: at_end(may, 1).value for core, may in may_hold(entries).items()}
+    return tuple(sorted((core, value) for core, value in ends.items() if value is not None))
+
+
+def not_ours(entries) -> set[int]:
+    return {core for core, may in may_hold(entries).items() if at_end(may, 1).not_ours}
+
+
+def suspected(entries) -> tuple[tuple[int, int], ...]:
+    left = {core: unproven(may, 1) for core, may in may_hold(entries).items()}
+    return tuple(sorted((core, held.value) for core, held in left.items() if held is not None))
+
+
+@pytest.mark.req("KC.2")
+@pytest.mark.parametrize(
+    ("read", "wrote", "wrote_first"),
+    [(-12, -12, {0: -12}), (-10, -10, {}), (-3, -10, {}), (None, -10, {})],
+    ids=["it reads that", "it reads the one before", "it reads another", "it cannot be read"],
+)
+def test_a_write_the_tuner_died_in_counts_as_its_own_only_where_the_core_reads_it(read, wrote, wrote_first):
+    rows = [journaled(1, 0, -10, 10), journaled(2, 0, -12, 20, confirmed=False)]
+    assert last_written(rows, {0: read}) == {0: wrote}
+    assert last_written(rows[1:], {0: read}) == wrote_first
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_core_died_at_the_value_journaled_unproven_on_it_else_the_last_one_confirmed():
+    passed = replace(journaled(4, 2, -6, 10), survived=True)
+    written = [
+        journaled(1, 0, -5, 10),
+        journaled(2, 0, -4, 20),
+        journaled(3, 1, 0, 10),
+        passed,
+        journaled(5, 2, 0, 20, confirmed=False),
+        replace(passed, id=6, core_id=3),
+        journaled(7, 3, -7, 20, confirmed=False),
+        journaled(8, 4, -3, None, confirmed=False),
+        journaled(9, 5, 0, 10, confirmed=False),
+        replace(passed, id=10, core_id=6, value=-2),
+        journaled(11, 7, -9, 10),
+    ]
+    assert died_at(written) == ((0, -4), (1, 0), (2, -6), (3, -7), (4, -3), (6, -2), (7, -9))
+    assert died_at([*written, CoRead(7, -1, 30), CoRead(0, -4, 30)]) == (
+        (0, -4),
+        (1, 0),
+        (2, -6),
+        (3, -7),
+        (4, -3),
+        (6, -2),
+        (7, -1),
+    )
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_core_the_journal_confirmed_nothing_on_died_at_the_last_value_read_on_it():
+    written = [journaled(1, 0, -5, 10), journaled(2, 5, 0, 10, confirmed=False)]
+    reads = [CoRead(5, -2, 3), CoRead(5, -3, 5), CoRead(9, -1, 4), CoRead(0, -5, 4)]
+    assert died_at([*written, *reads]) == ((0, -5), (5, -3), (9, -1))
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_value_read_on_a_core_is_the_tool_s_only_where_it_is_0_or_the_tool_last_confirmed_it_in_that_boot():
+    mine = [
+        journaled(1, 0, -5, 10),
+        journaled(2, 5, 0, 10, confirmed=False),
+        journaled(6, 4, -8, 10, confirmed=False),
+        journaled(7, 3, -5, 10),
+        JournalRow(8, 1, 2, -5, "boot-a", 10, True, True, False, ""),
+        JournalRow(9, 1, 2, 0, "boot-a", 11, False, True, False, ""),
+        journaled(10, 10, 0, 10),
+    ]
+    of_its_parent = JournalRow(3, 9, 7, -4, "boot-a", 2, True, True, False, "")
+    earlier = JournalRow(4, 9, 8, -3, "boot-a", 1, True, True, False, "")
+    later = JournalRow(5, 9, 8, -6, "boot-a", 2, True, True, False, "")
+    of_others = [CoRead(5, -2, 3), CoRead(9, -1, 4), CoRead(8, -3, 4)]
+    of_the_tool = [CoRead(0, -5, 4), CoRead(6, 0, 4), CoRead(7, -4, 4), CoRead(4, -8, 12), CoRead(3, -9, 12)]
+    of_the_tool += [CoRead(2, -9, 5), CoRead(10, -7, 5)]
+    reads = [*of_others, *of_the_tool]
+    set_over_the_tool_s = 3
+    assert not_ours([*mine, of_its_parent, earlier, later, *reads]) == {5, 8, 9, set_over_the_tool_s}
+    assert not_ours([*mine, of_its_parent, earlier, later]) == set()
+
+
+BIOS_CO = {0: -2, 1: -2, 8: -2}
+
+
+def killed_at_the_first_co_write(hardware, monkeypatch):
+    def die(_core, _value):
+        raise Killed
+
+    monkeypatch.setattr(hardware, "write_co", die)
+
+
+def resumed_over_the_bios_co(tmp_path, db, named) -> tuple[LiveRig, list[str]]:
+    after = FakeHardware(boot="boot-z", co=dict(BIOS_CO), records=named_by_the_next_boot(named))
+    again = rig(tmp_path, after, FakeRunner(after), db=db)
+    before = rows(again, "SELECT MAX(id) AS id FROM tuner_events")[0]["id"] or 0
+    again.resume(1)
+    return again, judged_since(again, before)
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("named", [0, 8])
+def test_a_core_named_after_a_start_died_before_its_first_write_is_failed_at_no_value_the_bios_set(
+    tmp_path, monkeypatch, named
+):
+    hardware = FakeHardware(co=dict(BIOS_CO))
+    r = rig(tmp_path, hardware)
+    killed_at_the_first_co_write(hardware, monkeypatch)
+    with pytest.raises(Killed):
+        r.start(config(), 1, 7, True)
+    again, told = resumed_over_the_bios_co(tmp_path, r.store.db, named)
+    assert (again.state.core(named).fb, told) == (None, [])
+    assert (again.state.pause.reason, again.state.pause.detail) == (
+        PauseReason.HELD_KNOB,
+        f"core {named} crashed the machine at a value this session does not own",
+    )
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("named", [0, 8])
+def test_a_core_named_after_a_resume_died_before_its_first_write_is_failed_at_no_value_the_bios_set(
+    tmp_path, monkeypatch, named
+):
+    first = FakeHardware()
+    r = rig(tmp_path, first)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.timer)
+    tuned = {rec.core: (rec.value, rec.fb) for rec in r.state.cores}
+    second = FakeHardware(boot="boot-b", co=dict(BIOS_CO), clean=True)
+    b = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    killed_at_the_first_co_write(second, monkeypatch)
+    with pytest.raises(Killed):
+        b.resume(1)
+    again, told = resumed_over_the_bios_co(tmp_path, r.store.db, named)
+    now = again.state.core(named)
+    assert ((now.value, now.fb), told) == (tuned[named], [])
+    assert (again.state.pause.reason, again.state.pause.detail) == (
+        PauseReason.HELD_KNOB,
+        f"core {named} crashed the machine at a value this session does not own",
+    )
+
+
+def in_a_test_below_minus_1(tmp_path, clock, stage) -> tuple[LiveRig, KernelLog, int, int]:
+    hardware = KernelLog()
+    r = started_long_ago(tmp_path, hardware, clock)
+    stepped_until(r, lambda: r.worker is not None and r.state.flow.stage is stage and r.state.slot.spec.value < -1)
+    return r, hardware, r.state.slot.spec.core, r.state.slot.spec.value
+
+
+def told_since(r: LiveRig, last: int, kind: str) -> list[str]:
+    said = rows(r, f"SELECT message FROM tuner_events WHERE id > {last} AND severity='{kind}'")
+    return [row["message"] for row in said]
+
+
+def last_event(r: LiveRig) -> int:
+    return rows(r, "SELECT MAX(id) AS id FROM tuner_events")[0]["id"] or 0
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_record_at_the_tuner_s_own_value_counts_though_another_program_wrote_that_value_on_its_core_later(
+    tmp_path, clock, stage
+):
+    r, hardware, core, value = in_a_test_below_minus_1(tmp_path, clock, stage)
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(1)
+    r = away(tmp_path, r, "close")
+    assert hardware.co[core] == 0
+    clock.advance(600)
+    hardware.co[core] = value
+    last = last_event(r)
+    r.resume(1)
+    assert r.state.pause.reason is PauseReason.OUTSIDE_WRITE
+    assert r.state.core(core).fb == value
+    assert told_since(r, last, "record_unjudged") == []
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("theirs", [-1, -30])
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_machine_check_under_another_program_s_value_the_tuner_had_read_fails_no_value(
+    tmp_path, clock, stage, theirs
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = theirs
+    clock.advance(600)
+    r.resume(1)
+    assert r.state.pause.reason is PauseReason.OUTSIDE_WRITE
+    stood = r.state.core(core)
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(600)
+    last = last_event(r)
+    r.resume(1)
+    now = r.state.core(core)
+    assert (now.value, now.fb) == (stood.value, stood.fb)
+    assert told_since(r, last, "judged") == []
+    assert [f"charged to {theirs} " in said for said in told_since(r, last, "record_unjudged")] == [True]
+    assert (r.state.pause.reason, core in r.state.pause.cores) == (PauseReason.OUTSIDE_WRITE, True)
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("then", ["same boot", "clean restart"])
+def test_a_machine_check_under_another_program_s_value_costs_the_core_nothing_to_the_end_of_the_session(
+    tmp_path, clock, then
+):
+    r, hardware, core, value = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = -1
+    clock.advance(600)
+    r.resume(1)
+    assert r.state.pause.reason is PauseReason.OUTSIDE_WRITE
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(600)
+    if then == "same boot":
+        r.resume(1, take_back=True)
+        assert hardware.co[core] != -1
+    else:
+        hardware.boot, hardware.clean, hardware.co = "boot-b", True, {0: 0, 1: 0, 8: 0}
+        r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+        r.resume(1)
+        assert (r.state.pause.reason, r.state.pause.cores) == (PauseReason.HELD_KNOB, (core,))
+        r = away(tmp_path, r, "close")
+        r.resume(1)
+    final = r.run_until_rest(0.01)
+    assert (final.lifecycle, final.core(core).value) == (Lifecycle.COMPLETED, value)
+    assert unjudged_notes(r) == [unjudged(core, "corrected machine check charged to -1", NOT_WRITTEN)]
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("corrected", [True, False])
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+@pytest.mark.parametrize("then", ["same boot", "clean restart", "crash"])
+def test_a_machine_check_before_the_tuner_read_another_program_s_value_on_an_idle_core_fails_nothing_at_stock(
+    tmp_path, clock, then, stage, corrected
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r.worker.thread.join()
+    if stage is Stage.LIVE1:
+        r = away(tmp_path, r, "close")
+        clock.advance(600)
+        r.resume(1)
+        r.timer = None
+    other = next(c for c in (8, 1, 0) if c != core)
+    clock.advance(600)
+    hardware.co[other] = -30
+    clock.advance(600)
+    hardware.machine_check(other, corrected)
+    clock.advance(60)
+    r = away(tmp_path, r, "close")
+    assert hardware.co[other] == -30
+    clock.advance(600)
+    if then != "same boot":
+        hardware.boot, hardware.clean, hardware.co = "boot-b", then == "clean restart", {0: 0, 1: 0, 8: 0}
+        r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    last = last_event(r)
+    r.resume(1)
+    assert told_since(r, last, "judged") == []
+    assert r.state.incidents == ()
+    assert r.state.pause.reason is (PauseReason.OUTSIDE_WRITE if then == "same boot" else PauseReason.HELD_KNOB)
+    is_the_crash = then == "crash" and not corrected
+    assert ("crashed the machine at a value this session does not own" in r.state.pause.detail) == is_the_crash
+    assert len(told_since(r, last, "record_unjudged")) == (0 if is_the_crash else 1)
+
+
+@dataclass
+class ReadBackFails(KernelLog):
+    """The SMU takes one write and then stops answering: its read-back fails, and so does the write back to stock."""
+
+    armed: int | None = None
+    down: bool = False
+
+    def write_co(self, core, value):
+        if self.armed == core and value < -1:
+            self.armed, self.down = None, True
+            self.co[core] = value
+            return "the read-back gave None"
+        return super().write_co(core, value)
+
+    def put_back_co(self, core, value):
+        if self.down:
+            return "the SMU refused the write"
+        return super().put_back_co(core, value)
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_machine_check_under_the_tuner_s_own_value_a_failing_smu_left_on_the_core_fails_that_value(tmp_path, clock):
+    hardware = ReadBackFails()
+    r = started_long_ago(tmp_path, hardware, clock)
+    stepped_until(r, lambda: r.worker is not None)
+    hardware.armed = 1
+    stepped_until(r, r.at_rest)
+    value = hardware.co[1]
+    assert value < -1
+    clock.advance(600)
+    hardware.machine_check(1, True)
+    clock.advance(2)
+    hardware.down = False
+    last = last_event(r)
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    r.resume(1)
+    assert told_since(r, last, "record_unjudged") == []
+    assert (r.state.core(1).fb, r.state.lifecycle, hardware.co[1]) == (value, Lifecycle.RUNNING, 0)
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_number_another_program_wrote_after_a_database_failure_sent_the_core_to_0_is_not_the_tuner_s(
+    tmp_path, clock, monkeypatch, stage
+):
+    r, hardware, core, value = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r.worker.thread.join()
+    clock.advance(30)
+    with monkeypatch.context() as filling:
+        filling.setattr(r.store, "save", database_full)
+        filling.setattr(r.store, "journal_intent", database_full)
+        r.step(0.01)
+        for _ in range(20):
+            if r.at_rest():
+                break
+            r.step(0.01)
+    assert hardware.co[core] == 0
+    clock.advance(600)
+    hardware.co[core] = value
+    hardware.setup_now = (("bios", "B"),)
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    r.resume(1)
+    stood = r.state.core(core)
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(2)
+    last = last_event(r)
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    r.resume(1)
+    now = r.state.core(core)
+    assert (now.value, now.fb) == (stood.value, stood.fb)
+    assert told_since(r, last, "judged") == []
+
+
+def paused_by_a_full_database(r: LiveRig, monkeypatch) -> None:
+    with monkeypatch.context() as filling:
+        filling.setattr(r.store, "save", database_full)
+        filling.setattr(r.store, "journal_intent", database_full)
+        r.step(0.01)
+        for _ in range(20):
+            if r.at_rest():
+                break
+            r.step(0.01)
+    assert r.state.pause.reason is PauseReason.DATABASE
+
+
+def marker_file(r: LiveRig) -> dict:
+    return json.loads((r.store.root / "stock-marker.json").read_text())
+
+
+def nothing_stored(patch, r: LiveRig) -> None:
+    for name in ("save", "journal_intent", "test_returned", "event"):
+        patch.setattr(r.store, name, database_full)
+
+
+def resumed_while_nothing_can_be_stored(tmp_path, monkeypatch, r: LiveRig, hardware: FakeHardware) -> LiveRig:
+    again = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, again)
+        again.resume(1)
+        assert (again.state.lifecycle, "is not resumed" in again.refused) == (Lifecycle.IDLE, True)
+    return again
+
+
+@pytest.mark.req("L18.c.marker")
+@pytest.mark.parametrize("logged", ["after the resume", "while the session rests"])
+@pytest.mark.parametrize("landed", [False, True], ids=["refused", "acknowledged and not read back"])
+def test_a_core_whose_write_back_failed_at_a_database_failure_is_not_marked_at_stock(
+    tmp_path, clock, monkeypatch, logged, landed
+):
+    r, hardware, tested, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    core = next(c.core for c in r.state.cores if c.core != tested and c.value < 0)
+    value = hardware.co[core]
+    puts = hardware.put_back_co
+
+    def unproven(c, v):
+        if c != core:
+            return puts(c, v)
+        return puts(c, v) or "the read-back gave None" if landed else "the SMU refused the write"
+
+    hardware.put_back_co = unproven
+    paused_by_a_full_database(r, monkeypatch)
+    hardware.put_back_co = puts
+    assert hardware.co[core] == (0 if landed else value)
+    back = tuple((c.core, 0) for c in r.state.cores if c.core != core)
+    assert stock_marked(r.store, hardware.boot)[1] == back
+    kept = sent_to_stock(1, hardware.boot, marker_file(r)["mono_ns"], [c for c, _ in back])
+    assert [entry for entry in r.unstored[1] if isinstance(entry, JournalRow)] == kept
+    clock.advance(600)
+    if logged == "while the session rests":
+        hardware.machine_check(core, True)
+        clock.advance(600)
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    last = last_event(r)
+    r.resume(1)
+    if logged == "after the resume":
+        clock.advance(1)
+        hardware.machine_check(core, True)
+        clock.advance(1)
+        for _ in range(3):
+            r.step(0.01)
+    assert told_since(r, last, "record_unjudged") == []
+    assert (r.state.core(core).fb, r.state.incidents) == (value, ())
+
+
+@pytest.mark.req("L18.d.3.charged")
+def test_the_charge_sees_what_the_driver_read_in_this_boot_and_no_store_holds_yet(tmp_path):
+    hardware = KernelLog()
+    r = rig(tmp_path, hardware)
+    r.unstored = {1: (CoRead(0, -7, 5),)}
+    assert [(row.core_id, row.value, row.mono_ns) for row in r.observed(hardware.boot)] == [(0, -7, 5)]
+    assert r.observed("another boot") == []
+
+
+@pytest.mark.req("L18.c.marker")
+def test_a_write_back_that_fails_after_the_database_came_back_writes_no_stock_marker(tmp_path, clock, monkeypatch):
+    r, hardware, tested, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    paused_by_a_full_database(r, monkeypatch)
+    clock.advance(600)
+    r.resume(1)
+    assert r.store.marker_boot(1) == (None, False)
+    stepped_until(r, lambda: r.worker is not None)
+    puts = hardware.put_back_co
+    hardware.put_back_co = lambda c, v: "the SMU refused the write" if c == tested else puts(c, v)
+    r = away(tmp_path, r, "pause")
+    assert (rested(r).lifecycle, hardware.co[tested] != 0) == (Lifecycle.PAUSED, True)
+    assert r.store.marker_boot(1) == (None, False)
+    twice = "SELECT core_id FROM tuner_co_reads GROUP BY core_id, mono_ns HAVING COUNT(*) > 1"
+    assert rows(r, twice) == []
+
+
+@pytest.mark.req("L18.c.marker")
+@pytest.mark.parametrize("later_failures", [0, 1])
+def test_a_failed_report_during_a_database_pause_keeps_the_marker_s_cores_and_moment(tmp_path, later_failures):
+    hardware = FakeHardware()
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.SILICON, 1.0, detail="computation: a wrong result")
+
+    r = rig(tmp_path, hardware, Held(hardware))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    puts = hardware.put_back_co
+    hardware.put_back_co = lambda c, v: "the SMU refused the write" if c == 8 else puts(c, v)
+    r.post(live.DatabaseFailed("disk full"))
+    marked = stock_marked(r.store, hardware.boot)
+    assert [core for core, _ in marked[1]] == [0, 1]
+    for _ in range(later_failures):
+        r.post(live.DatabaseFailed("disk full", unstored=True))
+        marked, earlier = stock_marked(r.store, hardware.boot), marked
+        assert (marked[0] > earlier[0], marked[1]) == (True, earlier[1])
+    assert r.store.marked_no_failure(1)
+    stepped_until(r, lambda: r.test_row is None)
+    assert (stock_marked(r.store, hardware.boot), r.store.marked_no_failure(1)) == (marked, False)
+
+
+@pytest.mark.req("L18.c.marker")
+@pytest.mark.parametrize("unstored_resumes", [0, 1, 2])
+def test_a_failure_the_database_lost_still_counts_after_resumes_that_could_not_be_stored(
+    tmp_path, monkeypatch, unstored_resumes
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, r)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    first = marker_file(r)
+    assert "no_failure" not in first
+    for _ in range(unstored_resumes):
+        resumed_while_nothing_can_be_stored(tmp_path, monkeypatch, r, hardware)
+        assert marker_file(r) == first
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    assert last.state.core(0).fb == -5
+
+
+@pytest.mark.req("L18.c.marker")
+def test_a_failure_the_process_knows_of_reaches_the_marker_of_its_next_database_failure(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10)
+            return Report(Group.SILICON, 1.0, detail="computation: a wrong result")
+
+    r = rig(tmp_path, hardware, Held(hardware))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, r)
+        r.post(live.DatabaseFailed("disk full"))
+        filling.setattr(r.store, "write_marker", lambda *_: (_ for _ in ()).throw(OSError(28, "No space left")))
+        stepped_until(r, lambda: r.test_row is None)
+    assert r.store.marked_no_failure(1)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, r)
+        r.resume(1)
+    assert "is not resumed" in r.refused
+    assert (r.state.pause.reason, r.store.marked_no_failure(1)) == (PauseReason.DATABASE, False)
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    assert last.state.core(0).fb == -5
+
+
+@pytest.mark.req("L18.c.marker")
+def test_a_marker_written_while_the_one_before_it_cannot_be_read_leaves_the_failure_due(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        nothing_stored(filling, r)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    path = r.store.root / "stock-marker.json"
+    read = type(path).read_bytes
+
+    def unreadable(self):
+        if self.name == "stock-marker.json":
+            raise OSError(5, "Input/output error")
+        return read(self)
+
+    second = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as failing:
+        failing.setattr(type(path), "read_bytes", unreadable)
+        second.resume_for_abort(1, False)
+    assert (second.state.pause.reason, "no_failure" in marker_file(r)) == (PauseReason.DATABASE, False)
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    assert last.state.core(0).fb == -5
+
+
+def journal_corrupt(*_args, **_kwargs):
+    raise CorruptSessionError(1, "a journal row holds no value")
+
+
+@pytest.mark.req("L18.c.marker")
+@pytest.mark.parametrize(
+    ("there", "due"),
+    [
+        ("no JSON", True),
+        ("an earlier build's, and the CO journal cannot be read", True),
+        ("an earlier build's, and the CO journal is corrupt", True),
+        ("the session's, a failure due", True),
+        ("the session's, no failure due", False),
+        ("another session's, a failure due", False),
+    ],
+)
+def test_a_new_stock_marker_says_no_test_failed_only_where_the_one_before_it_lets_it(
+    tmp_path, clock, monkeypatch, there, due
+):
+    r, hardware, _, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    path = r.store.root / "stock-marker.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if there == "no JSON":
+        path.write_text("{")
+    elif there.startswith("an earlier build's"):
+        path.write_text(json.dumps({"boot": hardware.boot, "mono_ns": 5, "cores": [0]}))
+        broken = database_full if there.endswith("cannot be read") else journal_corrupt
+        monkeypatch.setattr(r.store.db, "boot_co_journal", broken)
+    else:
+        r.store.write_marker(hardware.boot, 1 if "the session's" in there else 9, 5, (0,), "no failure" in there)
+    paused_by_a_full_database(r, monkeypatch)
+    marked = marker_file(r)
+    assert (marked["session"], marked["cores"], marked["mono_ns"] > 5) == (1, [0, 1, 8], True)
+    assert ("no_failure" not in marked) is due
+
+
+@pytest.mark.req("L18.c.marker")
+def test_the_stock_marker_names_a_core_only_after_its_write_back_was_read(tmp_path, clock, monkeypatch):
+    r, hardware, _, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    puts, named = hardware.put_back_co, []
+
+    def noting(c, v):
+        named.append(marker_file(r)["cores"])
+        return puts(c, v)
+
+    hardware.put_back_co = noting
+    paused_by_a_full_database(r, monkeypatch)
+    assert (named, marker_file(r)["cores"]) == ([[], [], []], [0, 1, 8])
+
+
+@pytest.mark.req("L18.c.marker")
+def test_the_stock_marker_names_no_core_the_write_back_left_at_another_program_s_value(tmp_path, clock, monkeypatch):
+    r, hardware, tested, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    core = next(c.core for c in r.state.cores if c.core != tested and c.value < 0)
+    write = r.store.write_marker
+
+    def then_another_program_writes(*marked):
+        write(*marked)
+        hardware.co[core] = -30
+
+    r.store.write_marker = then_another_program_writes
+    paused_by_a_full_database(r, monkeypatch)
+    back = tuple((c.core, 0) for c in r.state.cores if c.core != core)
+    assert (hardware.co[core], stock_marked(r.store, hardware.boot)[1]) == (-30, back)
+    assert [entry for entry in r.unstored[1] if (entry.core_id, entry.value) == (core, 0)] == []
+
+
+@pytest.mark.req("L18.c.marker")
+def test_a_stock_marker_whose_cores_could_not_be_written_names_none(tmp_path, clock, monkeypatch):
+    r, hardware, _, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    write, written, said = r.store.write_marker, [], []
+
+    def once(*marked):
+        if written:
+            raise OSError(28, "No space left on device")
+        written.append(marked)
+        write(*marked)
+
+    r.store.write_marker = once
+    r.say = said.append
+    paused_by_a_full_database(r, monkeypatch)
+    assert (hardware.co, marker_file(r)["cores"]) == ({0: 0, 1: 0, 8: 0}, [])
+    assert [line for line in said if "stock marker" in line] == [
+        "the stock marker could not be written, so a resume will not know which cores went to stock: "
+        "[Errno 28] No space left on device"
+    ]
+
+
+@pytest.mark.req("G3.held")
+def test_a_crash_and_a_corrected_record_of_one_core_outside_the_session_name_it_once(tmp_path, clock):
+    hardware = KernelLog(co={0: 0, 1: -7, 8: 0})
+    r = rig(tmp_path, hardware, check_interval_s=5)
+    r.start(config(selected=(0, 8)), 1, 7, True)
+    clock.advance(600)
+    stepped_until(r, lambda: r.worker is not None)
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    for corrected in (True, False):
+        hardware.machine_check(1, corrected)
+        clock.advance(1)
+    clock.advance(600)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", False, {0: 0, 1: -7, 8: 0}
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    r.resume(1)
+    assert (r.state.pause.reason, r.state.pause.cores) == (PauseReason.HELD_KNOB, (1,))
+    assert r.state.pause.detail == "core 1 crashed the machine at a value this session does not own"
+
+
+@pytest.mark.req("L18.d.3.charged")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_another_program_s_value_read_inside_the_window_decides_after_refused_writes_of_0(tmp_path, clock, stage):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = -30
+    clock.advance(600)
+    r.resume(1)
+    assert r.state.pause.reason is PauseReason.OUTSIDE_WRITE
+    clock.advance(600)
+    writes, puts = hardware.write_co, hardware.put_back_co
+    hardware.write_co = lambda c, v: "refused" if c == core else writes(c, v)
+    hardware.put_back_co = lambda c, v: "refused" if c == core else puts(c, v)
+    r.resume(1, take_back=True)
+    assert hardware.co[core] == -30
+    hardware.write_co, hardware.put_back_co = writes, puts
+    clock.advance(600)
+    r.resume(1, take_back=True)
+    stood = r.state.core(core)
+    clock.advance(1)
+    hardware.machine_check(core, True)
+    clock.advance(1)
+    last = last_event(r)
+    for _ in range(3):
+        r.step(0.01)
+    assert (r.state.core(core).fb, told_since(r, last, "judged")) == (stood.fb, [])
+    assert told_since(r, last, "record_unplaced") == []
+    assert len(told_since(r, last, "record_unjudged")) == 1
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_a_value_the_tuner_read_and_left_at_a_database_failure_is_the_other_program_s_at_the_resume(
+    tmp_path, clock, monkeypatch
+):
+    r, hardware, tested, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    core = next(c.core for c in r.state.cores if c.core != tested and c.value < 0)
+    hardware.co[core] = -30
+    paused_by_a_full_database(r, monkeypatch)
+    assert hardware.co[core] == -30
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(600)
+    stood = next(c for c in r.store.load(1)[0][0].cores if c.core == core)
+    last = last_event(r)
+    r.resume(1)
+    now = r.state.core(core)
+    assert (now.value, now.fb) == (stood.value, stood.fb)
+    assert told_since(r, last, "judged") == []
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_resume_whose_store_failed_keeps_what_it_read_for_the_next_one(tmp_path, clock, monkeypatch, stage):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r = away(tmp_path, r, "close")
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, {0: -7, 1: -7, 8: -7}
+    clock.advance(600)
+    r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    with monkeypatch.context() as filling:
+        filling.setattr(r.store, "save", database_full)
+        filling.setattr(r.store, "journal_intent", database_full)
+        r.resume(1)
+    assert ("is not resumed" in r.refused, hardware.co[core]) == (True, -7)
+    r.refused = None
+    clock.advance(1)
+    r.resume(1)
+    r = away(tmp_path, r, "close")
+    clock.advance(2)
+    hardware.machine_check(core, True)
+    clock.advance(2)
+    last = last_event(r)
+    r.resume(1)
+    assert (r.state.incidents, r.state.pause, told_since(r, last, "judged")) == ((), None, [])
+
+
+@pytest.mark.req("G3.held")
+@pytest.mark.parametrize("bios", [0, -7], ids=["held core at 0", "held core at the BIOS's -7"])
+@pytest.mark.parametrize("how", ["same-boot resume", "timer read"])
+def test_a_machine_check_of_a_core_outside_the_session_pauses_as_held_knob_whatever_its_co(tmp_path, clock, bios, how):
+    hardware = KernelLog(co={0: 0, 1: bios, 8: 0})
+    r = rig(tmp_path, hardware, check_interval_s=5)
+    r.start(config(selected=(0, 8)), 1, 7, True)
+    clock.advance(600)
+    stepped_until(r, lambda: r.worker is not None)
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    if how == "same-boot resume":
+        hardware.machine_check(1, False)
+        clock.advance(2)
+        r.resume(1)
+    else:
+        r.resume(1)
+        hardware.machine_check(1, False)
+        clock.advance(2)
+        for _ in range(3):
+            r.step(0.01)
+    assert hardware.co[1] == bios
+    assert (r.state.pause.reason, r.state.pause.cores) == (PauseReason.HELD_KNOB, (1,))
+
+
+@pytest.mark.req("G3.held")
+@pytest.mark.parametrize("bios", [0, -7])
+def test_each_uncorrected_machine_check_of_a_core_outside_the_session_pauses_it_whatever_its_co(tmp_path, clock, bios):
+    hardware = KernelLog(co={0: 0, 1: bios, 8: 0})
+    r = rig(tmp_path, hardware, check_interval_s=5)
+    r.start(config(selected=(0, 8)), 1, 7, True)
+    clock.advance(600)
+    stepped_until(r, lambda: r.worker is not None)
+    paused = 0
+    for _ in range(4):
+        r = away(tmp_path, r, "close")
+        clock.advance(600)
+        hardware.machine_check(1, False)
+        clock.advance(600)
+        r.resume(1)
+        paused += r.state.pause is not None and r.state.pause.reason is PauseReason.HELD_KNOB
+        r = away(tmp_path, r, "close")
+        r.resume(1)
+        stepped_until(r, lambda r=r: r.worker is not None or r.at_rest())
+    assert paused == 4
+
+
+@pytest.mark.req("L18.d.3.outside")
+def test_the_world_reads_a_crash_at_another_program_s_value_as_one_at_a_core_outside_the_session():
+    s, world = resuming_from(Stage.SEARCH, {})
+    core = next(r.core for r in s.cores if r.in_test)
+    value = s.core(core).value
+    other = next(r.core for r in s.cores if r.core != core)
+    read = CrashEvidenceRead(
+        Resume(1),
+        True,
+        False,
+        True,
+        evidence=(Evidence(core, True, value),),
+        theirs=(Evidence(other, False, -30),),
+        died_at=((0, 0), (1, 0), (2, 0)),
+        co_now=((0, 0), (1, 0), (2, 0)),
+    )
+    result = transition(s, read, world)
+    assert result.state.core(core).fb == value
+    two_of_three_in(Stage.SEARCH).check_theirs(read, s, result, world)
+
+
+@pytest.mark.req("L18.d.3.charged")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_machine_check_after_a_take_back_whose_first_write_was_refused_fails_no_value_of_the_tuner_s(
+    tmp_path, clock, stage
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = -30
+    clock.advance(600)
+    r.resume(1)
+    assert r.state.pause.reason is PauseReason.OUTSIDE_WRITE
+    stood = r.state.core(core)
+    clock.advance(600)
+    writes = hardware.write_co
+
+    def refuse_that_core(c, v):
+        hardware.refuse = 1 if c == core else 0
+        return writes(c, v)
+
+    hardware.write_co = refuse_that_core
+    r.resume(1, take_back=True)
+    hardware.write_co = writes
+    hardware.refuse = 0
+    clock.advance(2)
+    hardware.machine_check(core, True)
+    clock.advance(2)
+    last = last_event(r)
+    r.resume(1)
+    now = r.state.core(core)
+    assert (now.value, now.fb) == (stood.value, stood.fb)
+    assert told_since(r, last, "record_unjudged") == [
+        unjudged(core, "corrected machine check charged to -30", NOT_WRITTEN)
+    ]
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("corrected", [True, False])
+@pytest.mark.parametrize("wrote", [False, True], ids=["nobody wrote", "another program wrote it a minute later"])
+@pytest.mark.parametrize("then", ["same boot", "clean restart", "crash"])
+def test_a_record_at_the_tuner_s_own_value_fails_that_value_whoever_wrote_its_core_later_and_after_a_restart(
+    tmp_path, clock, then, wrote, corrected
+):
+    r, hardware, core, value = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    hardware.machine_check(core, corrected)
+    clock.advance(60)
+    if wrote:
+        hardware.co[core] = -1
+    r = away(tmp_path, r, "close")
+    clock.advance(600)
+    if then != "same boot":
+        hardware.boot, hardware.clean, hardware.co = "boot-b", then == "clean restart", {0: 0, 1: 0, 8: 0}
+        r = rig(tmp_path, hardware, r.runner, r.store.db, r.check_interval_s)
+    last = last_event(r)
+    r.resume(1)
+    assert r.state.core(core).fb == value
+    assert [f"core {core} at {value}, " in said for said in told_since(r, last, "judged")] == [True]
+    assert told_since(r, last, "record_unjudged") == []
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("boot", ["boot-a", "boot-b"])
+@pytest.mark.parametrize("how", ["close", "pause"])
+def test_a_machine_check_under_the_value_an_acknowledged_validation_wrote_over_fails_no_value(
+    tmp_path, clock, how, boot
+):
+    hardware = KernelLog()
+    r = rig(tmp_path, hardware, check_interval_s=5)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.state.lifecycle is Lifecycle.COMPLETED and r.at_rest())
+    clock.advance(600)
+    if boot != "boot-a":
+        hardware.boot, hardware.co, hardware.clean = boot, {0: 0, 1: 0, 8: 0}, True
+    hardware.co[0] = -1
+    clock.advance(600)
+    v = rig(tmp_path, hardware, db=r.store.db, check_interval_s=5)
+    v.validate(1, acknowledged=True)
+    stood = v.state.core(0)
+    assert hardware.co[0] != -1
+    if how == "close":
+        v = away(tmp_path, v, "close")
+    else:
+        v.signals.append(PauseRequest())
+        v.step(0.01)
+        v = rig(tmp_path, hardware, db=r.store.db, check_interval_s=5)
+    clock.advance(2)
+    hardware.machine_check(0, True)
+    clock.advance(2)
+    last = last_event(v)
+    v.resume(1)
+    now = v.state.core(0)
+    assert (now.value, now.fb) == (stood.value, stood.fb)
+    assert told_since(v, last, "judged") == []
+    assert ["charged to -1 " in said for said in told_since(v, last, "record_unjudged")] == [True]
+    assert (v.state.pause, v.state.incidents) == (None, ())
+
+
+@pytest.mark.req("L18.d.3.outside")
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_machine_check_of_a_core_another_program_wrote_is_not_judged_though_another_core_cannot_be_read(
+    tmp_path, clock, stage
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, stage)
+    stood = r.state.core(core)
+    r = away(tmp_path, r, "close")
+    hardware.co[core] = -30
+    clock.advance(600)
+    hardware.machine_check(core, True)
+    clock.advance(5)
+    hardware.co[next(other for other in (0, 1, 8) if other != core)] = None
+    last = last_event(r)
+    r.resume(1)
+    now = r.state.core(core)
+    assert (now.value, now.fb, r.state.incidents) == (stood.value, stood.fb, ())
+    assert r.state.pause.reason is PauseReason.SMU_READ
+    assert told_since(r, last, "record_unjudged") == [
+        f"core {core}'s machine check is not judged: another program wrote its CO, so the value it ran at is unknown"
+    ]
+
+
+def database_full(*_args, **_kwargs):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+def sent_to_stock_over_a_bios_co(tmp_path, monkeypatch) -> LiveRig:
+    first = FakeHardware(co=dict(BIOS_CO))
+    r = rig(tmp_path, first)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.timer)
+    second = FakeHardware(boot="boot-b", co=dict(BIOS_CO), clean=True)
+    b = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    with monkeypatch.context() as filling:
+        save, saved = b.store.save, []
+
+        def once(*args, **kwargs):
+            if saved:
+                database_full()
+            saved.append(1)
+            return save(*args, **kwargs)
+
+        filling.setattr(b.store, "journal_intent", database_full)
+        filling.setattr(b.store, "save", once)
+        b.resume(1)
+    assert second.co == {0: 0, 1: 0, 8: 0}
+    return b
+
+
+def resumed_with_a_record_of_core_0(tmp_path, b: LiveRig, clean: bool) -> tuple[LiveRig, int]:
+    record = kernel.JournalHarvest((), (kernel.CoreMachineCheck(0, 5, True, "core 0 bank 5", 1.0),), None)
+    third = FakeHardware(boot="boot-c", co=dict(BIOS_CO), clean=clean, records=record)
+    c = rig(tmp_path, third, FakeRunner(third), db=b.store.db)
+    last = last_event(c)
+    c.resume(1)
+    return c, last
+
+
+@pytest.mark.req("L18.d.4.3a")
+def test_a_stock_marker_that_names_another_session_sends_no_core_of_this_one_to_stock(tmp_path, monkeypatch):
+    b = sent_to_stock_over_a_bios_co(tmp_path, monkeypatch)
+    b.store.write_marker("boot-b", 9, time.monotonic_ns(), (0, 1, 8))
+    c, last = resumed_with_a_record_of_core_0(tmp_path, b, True)
+    assert told_since(c, last, "judged") == []
+    assert (c.state.pause.reason, c.state.pause.cores) == (PauseReason.HELD_KNOB, (0,))
+
+
+@pytest.mark.req("L18.d.4.3a")
+@pytest.mark.parametrize("clean", [True, False], ids=["after a clean restart", "after a crash"])
+def test_a_record_of_a_boot_whose_stock_marker_sent_the_cores_to_0_counts_at_stock_over_a_bios_co(
+    tmp_path, monkeypatch, clean
+):
+    b = sent_to_stock_over_a_bios_co(tmp_path, monkeypatch)
+    c, _ = resumed_with_a_record_of_core_0(tmp_path, b, clean)
+    assert len(c.state.incidents) == 1
+    assert c.state.pause is None or c.state.pause.reason is not PauseReason.HELD_KNOB
+    assert any("core 0 at its stock value" in line for line in told_since(c, 0, "judged"))
+
+
+@pytest.mark.req("L18.d.4.3a")
+@pytest.mark.parametrize("clean", [True, False], ids=["after a clean restart", "after a crash"])
+@pytest.mark.parametrize("stage", [Stage.SEARCH, Stage.LIVE1])
+def test_a_record_of_a_core_the_stock_marker_left_at_another_program_s_value_is_not_counted_at_stock(
+    tmp_path, monkeypatch, clean, stage
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is stage and r.timer)
+    hardware.co[0] = -30
+    r.signals.append(PauseRequest())
+    stepped_until(r, r.at_rest)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as filling:
+        filling.setattr(again.store, "journal_intent", database_full)
+        again.resume(1)
+    assert again.state.pause.reason is PauseReason.DATABASE
+    assert (hardware.co[0], marker_file(again)["cores"]) == (-30, [1, 8])
+    record = kernel.JournalHarvest((), (kernel.CoreMachineCheck(0, 5, True, "core 0 bank 5", 1.0),), None)
+    third = FakeHardware(boot="boot-c", clean=clean, records=record)
+    c = rig(tmp_path, third, FakeRunner(third), db=r.store.db)
+    last = last_event(c)
+    c.resume(1)
+    assert not any("at its stock value" in line for line in told_since(c, last, "judged"))
+    assert (c.state.pause.reason, c.state.pause.cores) == (PauseReason.HELD_KNOB, (0,))
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("clean", [False, True], ids=["after a crash", "after a clean restart"])
+@pytest.mark.parametrize("corrected", [False, True], ids=["uncorrected", "corrected"])
+def test_a_record_of_a_core_that_held_another_program_s_value_when_its_boot_ended_fails_no_value(
+    tmp_path, corrected, clean
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is Stage.LIVE1 and r.timer)
+    core = next(rec.core for rec in r.state.cores if rec.value < -1)
+    stood = r.state.core(core)
+    hardware.co[core] = -1
+    r.signals.append(PauseRequest())
+    stepped_until(r, r.at_rest)
+    record = kernel.JournalHarvest((), (kernel.CoreMachineCheck(core, 5, corrected, f"core {core} bank 5", 1.0),), None)
+    again = rig(tmp_path, FakeHardware(boot="boot-b", clean=clean, records=record), db=r.store.db)
+    before = rows(again, "SELECT MAX(id) AS id FROM tuner_events")[0]["id"] or 0
+    again.resume(1)
+    now = again.state.core(core)
+    assert ((now.value, now.fb), judged_since(again, before)) == ((stood.value, stood.fb), [])
+    did = "logged a machine check" if corrected or clean else "crashed the machine"
+    assert (again.state.pause.reason, again.state.pause.detail) == (
+        PauseReason.HELD_KNOB,
+        f"core {core} {did} at a value this session does not own",
+    )
+
+
+@pytest.mark.req("L18.d.4.death")
+@pytest.mark.parametrize("paused_in", [Stage.LIVE1, Stage.TRANSIENT])
+def test_a_core_named_after_a_crash_at_rest_under_another_program_s_value_pauses_the_session_and_fails_nothing(
+    tmp_path, paused_in
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.state.flow.stage is paused_in and r.timer)
+    core = next(rec.core for rec in r.state.cores if rec.value < -1)
+    stood = r.state.core(core)
+    hardware.co[core] = -1
+    r.signals.append(PauseRequest())
+    stepped_until(r, r.at_rest)
+    assert (r.state.lifecycle, hardware.co[core]) == (Lifecycle.PAUSED, -1)
+    again, told = resumed_with_core_named(tmp_path, r, core)
+    after = again.state.core(core)
+    assert (after.value, after.fb, after.crash_count) == (stood.value, stood.fb, stood.crash_count)
+    assert (again.state.pause.reason, again.state.pause.detail) == (
+        PauseReason.HELD_KNOB,
+        f"core {core} crashed the machine at a value this session does not own",
+    )
+    assert told == []
+
+
+@pytest.mark.req("VERDICT.48")
+def test_a_core_read_with_another_value_after_its_last_journaled_write_is_no_crash_suspect():
+    written = [
+        journaled(1, 0, -5, 10),
+        journaled(2, 1, -4, 10),
+        journaled(3, 2, -3, 10),
+        journaled(4, 3, -6, 10),
+        journaled(5, 3, -7, 20, confirmed=False),
+        journaled(6, 4, -2, None),
+        journaled(7, 5, -8, 10),
+        journaled(8, 6, -1, 10),
+    ]
+    reads = [
+        CoRead(0, -9, 30),
+        CoRead(0, -5, 20),
+        CoRead(1, -9, 5),
+        CoRead(2, -3, 30),
+        CoRead(3, -6, 30),
+        CoRead(4, -9, 30),
+        CoRead(5, -9, 30),
+        CoRead(5, -8, 40),
+        CoRead(6, -9, 10),
+    ]
+    assert not_ours([*written, *reads]) == {0, 5}
+    still_there = ((1, -4), (2, -3), (3, -6), (4, -2), (6, -1))
+    assert suspected([*written, *reads]) == still_there
+    assert suspected(written) == ((0, -5), *still_there[:4], (5, -8), still_there[4])
+
+
+class Killed(BaseException):
+    pass
+
+
+def killed(*_):
+    raise Killed
+
+
+def killed_at_a_refused_start(tmp_path, cut: str) -> tuple[FakeHardware, HistoryDB]:
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    moved_once_the_row_is_open(r, hardware, 8, -3)
+    closing = r._end_test
+
+    def closed_then_killed(token, write):
+        closing(token, write)
+        raise Killed
+
+    if cut == "before the row closes":
+        r.store.test_refused = killed
+    else:
+        r._end_test = closed_then_killed
+    r.start(config(), 1, 7, True)
+    with pytest.raises(Killed):
+        rested(r)
+    assert (r.runner.seen, hardware.co) == ([], {0: -5, 1: 0, 8: -3})
+    assert rows(r, "SELECT status FROM tuner_sessions") == [{"status": "running"}]
+    return hardware, r.store.db
+
+
+CUTS = ["before the row closes", "after the row closes"]
+ROW_AT_THE_CUT = {
+    CUTS[0]: {"value": -5, "verdict": None, "ended": 0},
+    CUTS[1]: {"value": -5, "verdict": "apparatus", "ended": 1},
+}
+TESTS_OF_THE_SESSION = "SELECT value, verdict, ended_at IS NOT NULL AS ended FROM tuner_tests ORDER BY id"
+
+
+@pytest.mark.req("VERDICT.45", "VERDICT.46")
+@pytest.mark.parametrize("cut", CUTS)
+def test_a_tuner_killed_at_a_refused_start_resumes_paused_owing_the_test_and_a_second_resume_changes_nothing(
+    tmp_path, cut
+):
+    hardware, db = killed_at_a_refused_start(tmp_path, cut)
+    for _ in range(2):
+        again = rig(tmp_path, hardware, db=db)
+        again.resume(1)
+        final = again.run_until_rest(0.01)
+        assert final.pause == Pause(PauseReason.OUTSIDE_WRITE, "core 8 0 to -3", (8,))
+        assert (again.runner.seen, hardware.co) == ([], {0: 0, 1: 0, 8: -3})
+        assert [(record.in_test, record.fb, record.best, record.crash_count) for record in final.cores] == [
+            (False, None, None, 0)
+        ] * 3
+        assert final.flow.owed == 0
+        assert rows(again, TESTS_OF_THE_SESSION) == [ROW_AT_THE_CUT[cut]]
+        assert rows(again, "SELECT status FROM tuner_sessions") == [{"status": "paused"}]
+
+
+@pytest.mark.req("VERDICT.46")
+def test_a_core_off_the_stock_another_session_s_marker_sent_it_to_is_left_when_this_session_s_resume_reverts(tmp_path):
+    hardware, db = killed_at_a_refused_start(tmp_path, CUTS[1])
+    hardware.co[8] = 0
+    hardware.setup_now = (("bios", "B"),)
+    again = rig(tmp_path, hardware, db=db)
+    again.store.write_marker("boot-a", 9, time.monotonic_ns(), (0, 1, 8))
+    again.resume(1)
+    assert again.run_until_rest(0.01).pause.reason is PauseReason.SETUP_CHANGED
+    assert hardware.co == {0: -5, 1: 0, 8: 0}
+    left = [{"message": f"core 0 reads -5, was 0: {LEFT_AS_IT_IS}"}]
+    assert rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'") == left
+    assert rows(again, STOCK_WRITES, (marker_file(again)["mono_ns"],)) == []
+
+
+@pytest.mark.req("VERDICT.45")
+@pytest.mark.parametrize("cut", CUTS)
+def test_a_tuner_killed_at_a_refused_start_runs_the_owed_test_first_after_a_clean_reboot_and_convicts_no_core(
+    tmp_path, cut
+):
+    hardware, db = killed_at_a_refused_start(tmp_path, cut)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, {0: 0, 1: 0, 8: 0}
+    again = rig(tmp_path, hardware, db=db)
+    again.resume(1)
+    one_test(again)
+    assert [(spec.core, spec.value) for spec in again.runner.seen] == [(0, -5)]
+    assert [(record.fb, record.crash_count) for record in again.state.cores] == [(None, 0)] * 3
+    assert rows(again, TESTS_OF_THE_SESSION)[:2] == [ROW_AT_THE_CUT[cut], {"value": -5, "verdict": "pass", "ended": 1}]
 
 
 def test_a_report_already_slept_is_left_as_it_came(tmp_path):
@@ -6975,7 +10698,7 @@ def test_a_sleep_while_a_thermal_cool_down_polls_still_makes_the_next_test_rewri
             break
         r.step(0.01)
     runner.group = None
-    hardware.co = {0: -3, 1: -3, 8: -3}
+    hardware.co = {0: 0, 1: 0, 8: 0}
     slept[0] = 600.0
     r.step(0.01)
     assert getattr(r.state.slot, "cool_below_c", None) is not None
@@ -6986,6 +10709,788 @@ def test_a_sleep_while_a_thermal_cool_down_polls_still_makes_the_next_test_rewri
         r.step(0.01)
     assert isinstance(r.state.slot, InFlight)
     assert hardware.co == dict(r.state.slot.spec.vector)
+
+
+@pytest.mark.req("VERDICT.46", "VERDICT.sleep")
+@pytest.mark.parametrize("testing", [True, False], ids=["while a test ran", "while a core cooled"])
+def test_a_core_that_reads_neither_its_own_nor_its_boot_value_after_a_sleep_pauses_the_session_and_is_left(
+    tmp_path, testing
+):
+    hardware = FakeHardware(co={0: 0, 1: 0, 8: -7})
+    slept, heat = [0.0], [50.0 if testing else 99.0]
+    hardware.asleep_seconds = lambda: slept[0]
+    hardware.temperature = lambda: heat[0]
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=None if testing else Group.THERMAL))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: isinstance(r.state.slot, InFlight))
+    if not testing:
+        stepped_until(r, lambda: getattr(r.state.slot, "cool_below_c", None) is not None)
+        r.runner.group = None
+    seen = len(r.runner.seen)
+    hardware.co = {0: 0, 1: -20, 8: -7}
+    slept[0], heat[0] = 600.0, 50.0
+    final = r.run_until_rest(0.01)
+    assert (final.pause.reason, final.pause.cores) == (PauseReason.OUTSIDE_WRITE, (1,))
+    assert hardware.co == {0: 0, 1: -20, 8: 0}
+    assert len(r.runner.seen) == (seen or 1)
+    assert [(record.fb, record.crash_count) for record in final.cores] == [(None, 0)] * 3
+
+
+@pytest.mark.req("VERDICT.46", "VERDICT.sleep")
+@pytest.mark.parametrize(
+    ("now", "rest", "after"),
+    [
+        (-3, PauseReason.OUTSIDE_WRITE, -3),
+        (-7, Lifecycle.COMPLETED, EDGES[8]),
+        (None, PauseReason.SMU_READ, 0),
+    ],
+    ids=["another value", "its boot value", "unread"],
+)
+def test_a_sleep_earlier_in_the_boot_excuses_only_a_core_that_reads_its_boot_value(tmp_path, now, rest, after):
+    hardware = FakeHardware(co={0: 0, 1: 0, 8: -7})
+    hardware.asleep_seconds = lambda: 600.0
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    hardware.co[8] = now
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    final = again.run_until_rest(0.01)
+    assert (final.lifecycle if final.pause is None else final.pause.reason) is rest
+    assert hardware.co[8] == after
+    left = rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='co_left'")
+    assert left == ([{"message": f"core 8 reads -3, was 0: {LEFT_AS_IT_IS}"}] if now == -3 else [])
+
+
+BOOTED_ANEW = {0: 0, 1: 0, 8: -2}
+
+
+@pytest.mark.req("L24.tuned_bios", "VERDICT.sleep")
+@pytest.mark.parametrize("first", ["goes on", "pauses for a machine check", "pauses for a changed setup"])
+def test_the_first_resume_in_a_new_boot_records_the_co_a_tuned_core_booted_with_so_a_sleep_is_excused(tmp_path, first):
+    _, r = paused_after_one_test(tmp_path)
+    second = FakeHardware(boot="boot-b", co=dict(BOOTED_ANEW), clean=True)
+    slept = [0.0]
+    second.asleep_seconds = lambda: slept[0]
+    logged_nothing = second.records
+    if first == "pauses for a machine check":
+        second.records = named_by_the_next_boot(0)
+    if first == "pauses for a changed setup":
+        second.setup_now = (("bios", "B"),)
+    b = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    b.resume(1)
+    assert (b.state.lifecycle is Lifecycle.PAUSED, dict(b.state.base_co)[8]) == (first != "goes on", -2)
+    second.records = logged_nothing
+    if first == "pauses for a machine check":
+        b = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+        b.resume(1)
+    if first == "pauses for a changed setup":
+        b.continue_on_setup(True)
+    assert (b.refused, b.state.lifecycle) == (None, Lifecycle.RUNNING)
+    second.co = dict(BOOTED_ANEW)
+    slept[0] = 600.0
+    final = b.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+    named = rows(b, "SELECT message FROM tuner_events WHERE severity IN ('bios_co', 'co_left')")
+    booted = "The first CO read on tuned core 8 in this boot is not the recorded one"
+    assert named == [
+        {"message": f"{booted}; the tuner wrote its values again." if first == "goes on" else f"{booted}."}
+    ]
+
+
+@pytest.mark.req("L24.tuned_bios", "VERDICT.sleep")
+@pytest.mark.parametrize("first", ["a machine check", "the power"])
+def test_a_resume_that_carries_onto_a_new_kernel_keeps_the_co_an_earlier_resume_of_that_boot_recorded(tmp_path, first):
+    _, r = paused_by_the_owner_on_the_old_kernel(tmp_path)
+    second = FakeHardware(boot="boot-b", co=dict(BOOTED_ANEW), clean=True, setup_now=KERNEL_NOW)
+    slept = [0.0]
+    second.asleep_seconds = lambda: slept[0]
+    logged_nothing, uncapped = second.records, second.power_state
+    if first == "a machine check":
+        second.records = named_by_the_next_boot(0)
+    else:
+        second.power_state = replace(uncapped, governor="performance")
+    paused = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    paused.resume(1, carry=True)
+    assert (paused.state.lifecycle, dict(paused.state.base_co)[8]) == (Lifecycle.PAUSED, -2)
+    second.records, second.power_state = logged_nothing, uncapped
+    carried = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    carried.resume(1, carry=True)
+    assert (carried.refused, carried.state.session_id, dict(carried.state.base_co)[8]) == (None, 2, -2)
+    second.co = dict(BOOTED_ANEW)
+    slept[0] = 600.0
+    final = carried.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+
+
+@pytest.mark.req("L24.tuned_bios", "VERDICT.sleep")
+def test_a_first_resume_that_carries_onto_a_new_kernel_records_the_co_the_cores_booted_with(tmp_path):
+    _, r = paused_by_the_owner_on_the_old_kernel(tmp_path)
+    second = FakeHardware(boot="boot-b", co=dict(BOOTED_ANEW), clean=True, setup_now=KERNEL_NOW)
+    slept = [0.0]
+    second.asleep_seconds = lambda: slept[0]
+    carried = rig(tmp_path, second, FakeRunner(second), db=r.store.db)
+    carried.resume(1, carry=True)
+    assert (carried.refused, carried.state.session_id, dict(carried.state.base_co)[8]) == (None, 2, -2)
+    second.co = dict(BOOTED_ANEW)
+    slept[0] = 600.0
+    final = carried.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+
+
+STARTED_WITH = {0: -1, 1: -1, 8: -1}
+
+
+@pytest.mark.req("L24.tuned_bios", "VERDICT.sleep")
+@pytest.mark.parametrize("first", ["pauses for the power", "goes on"])
+def test_what_a_later_session_wrote_in_this_boot_is_not_taken_for_the_co_the_cores_booted_with(tmp_path, first):
+    one = rig(tmp_path, FakeHardware(co=dict(STARTED_WITH)))
+    one.start(config(), 1, 7, True)
+    one_test(one)
+    one.post(Abort())
+    assert one.state.lifecycle is Lifecycle.ABORTED
+    second = FakeHardware(boot="boot-b", co=dict(STARTED_WITH), clean=True)
+    slept = [0.0]
+    second.asleep_seconds = lambda: slept[0]
+    two = rig(tmp_path, second, FakeRunner(second), db=one.store.db)
+    two.start(config(), 2, 7, True)
+    assert two.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED and second.co != STARTED_WITH
+    uncapped = second.power_state
+    if first == "pauses for the power":
+        second.power_state = replace(uncapped, governor="performance")
+    again = rig(tmp_path, second, FakeRunner(second), db=one.store.db)
+    again.resume(1)
+    named = rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='bios_co'")
+    assert (dict(again.state.base_co), named) == (STARTED_WITH, [])
+    if first == "pauses for the power":
+        second.power_state = uncapped
+        again = rig(tmp_path, second, FakeRunner(second), db=one.store.db)
+        again.resume(1)
+    second.co = dict(STARTED_WITH)
+    slept[0] = 600.0
+    final = again.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause) == (Lifecycle.COMPLETED, None)
+
+
+@pytest.mark.req("L18.c.lost_replay")
+def test_a_validation_whose_tests_all_pass_owes_no_replay_and_completes(tmp_path):
+    hardware = FakeHardware()
+    first = rig(tmp_path, hardware)
+    first.start(config(), 1, 7, True)
+    assert first.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    validating = rig(tmp_path, hardware, FakeRunner(hardware), db=first.store.db)
+    validating.validate(1, True)
+    stepped_until(validating, lambda: validating.state.lifecycle is not Lifecycle.RUNNING)
+    assert validating.state.lifecycle is Lifecycle.COMPLETED
+
+
+@dataclass
+class OwnCoreRecordRunner(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        return Report(Group.PASS, 1.0, evidence=(Evidence(spec.core, True),))
+
+
+@dataclass
+class UnblamedRecordRunner(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        return Report(Group.ENVIRONMENT, 1.0, unblamed_corrected=True)
+
+
+FAILS_ON_ITS_FIRST_REPORT = {
+    "the stress program fails": lambda hardware: FakeRunner(hardware, group=Group.SILICON),
+    "a machine check names the tested core": OwnCoreRecordRunner,
+}
+
+
+@pytest.mark.req("L18.c.lost_replay", "KERNEL.final")
+@pytest.mark.parametrize("abort_stored", [True, False], ids=["the abort's resume stored", "and not stored"])
+@pytest.mark.parametrize("failure", ["stored", "lost with the database"])
+@pytest.mark.parametrize("failing", FAILS_ON_ITS_FIRST_REPORT)
+def test_a_validation_of_values_all_at_0_that_failed_at_stock_does_not_stay_completed_on_abort(
+    tmp_path, monkeypatch, failing, failure, abort_stored
+):
+    for core in (0, 1, 8):
+        monkeypatch.setitem(EDGES, core, 0)
+    hardware = FakeHardware()
+    first = rig(tmp_path, hardware)
+    first.start(config(max_offset=-2), 1, 7, True)
+    done = first.run_until_rest(0.01)
+    assert (done.lifecycle, [r.value for r in done.cores]) == (Lifecycle.COMPLETED, [0, 0, 0])
+    validating = rig(tmp_path, hardware, FAILS_ON_ITS_FIRST_REPORT[failing](hardware), db=first.store.db)
+    validating.validate(1, True)
+    stepped_until(validating, lambda: validating.worker is not None)
+    with monkeypatch.context() as filling:
+        store_down(filling, validating, () if failure == "stored" else STORE_ONLY)
+        rested = validating.run_until_rest(0.01).pause.reason
+    assert rested is (PauseReason.STOCK_UNSTABLE if failure == "stored" else PauseReason.DATABASE)
+    aborting = rig(tmp_path, hardware, FakeRunner(hardware), db=first.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, aborting, () if abort_stored else STORE_ONLY)
+        aborting.resume_for_abort(1, False)
+    aborting.post(Abort())
+    stored = rows(aborting, "SELECT status FROM tuner_sessions WHERE id=1")[0]["status"]
+    assert (aborting.state.lifecycle, stored) == (Lifecycle.ABORTED, "aborted")
+
+
+@pytest.mark.req("L18.c.lost_replay")
+def test_a_validation_of_values_all_at_0_that_a_recurring_unblamed_record_fails_does_not_stay_completed_on_abort(
+    tmp_path, monkeypatch
+):
+    for core in (0, 1, 8):
+        monkeypatch.setitem(EDGES, core, 0)
+    hardware = FakeHardware()
+    first = rig(tmp_path, hardware)
+    first.start(config(max_offset=-2), 1, 7, True)
+    assert first.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    validating = rig(tmp_path, hardware, UnblamedRecordRunner(hardware), db=first.store.db)
+    validating.validate(1, True)
+    assert validating.run_until_rest(0.01).pause.reason is PauseReason.STOCK_UNSTABLE
+    aborting = rig(tmp_path, hardware, FakeRunner(hardware), db=first.store.db)
+    aborting.resume_for_abort(1, False)
+    aborting.post(Abort())
+    stored = rows(aborting, "SELECT status FROM tuner_sessions WHERE id=1")[0]["status"]
+    assert (aborting.state.lifecycle, stored) == (Lifecycle.ABORTED, "aborted")
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_stock_another_session_s_marker_names_in_this_boot_is_not_taken_for_the_co_the_cores_booted_with(
+    tmp_path, monkeypatch
+):
+    one = rig(tmp_path, FakeHardware(co=dict(STARTED_WITH)))
+    one.start(config(), 1, 7, True)
+    one_test(one)
+    one.post(Abort())
+    earlier = FakeHardware(co=dict(STARTED_WITH), boot="boot-b")
+    two = rig(tmp_path, earlier, FakeRunner(earlier), db=one.store.db)
+    two.start(config(), 2, 7, True)
+    assert two.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    now = FakeHardware(boot="boot-now", co=dict(STARTED_WITH), clean=True)
+    validating = rig(tmp_path, now, FakeRunner(now), db=one.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, validating, EVERY_WRITE)
+        validating.validate(2, True)
+    marker = json.loads((tmp_path / "state" / "stock-marker.json").read_text())
+    journal = rows(validating, "SELECT id FROM tuner_co_journal WHERE boot_id='boot-now'")
+    assert (now.co, marker["session"], marker["cores"], journal) == (AT_STOCK, 2, [0, 1, 8], [])
+    again = rig(tmp_path, now, FakeRunner(now), db=one.store.db)
+    again.resume(1)
+    named = rows(again, "SELECT message FROM tuner_events WHERE session_id=1 AND severity='bios_co'")
+    assert (dict(again.state.base_co), named) == (STARTED_WITH, [])
+
+
+@pytest.mark.req("L18.d.8.reengage")
+def test_a_re_engage_records_its_notice_once(tmp_path):
+    hardware, r = quarantined_by_three_crashes(tmp_path)
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    again.resume(1, reengage=True)
+    assert again.refused is None
+    assert len(rows(again, "SELECT id FROM tuner_events WHERE session_id=1 AND severity='reengaged'")) == 1
+
+
+@contextlib.contextmanager
+def held_by_another_writer(path):
+    other = sqlite3.connect(path, autocommit=True)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+
+
+def killed_in_a_test_under_its_value(tmp_path, monkeypatch) -> tuple[FakeHardware, HistoryDB]:
+    monkeypatch.setattr("corecycler.history.db._SECOND_WRITER_WAIT_S", 0.1)
+    hardware = FakeHardware()
+    killed = rig(tmp_path, hardware, db=database(tmp_path / "history.db"))
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None and any(hardware.co.values()))
+    killed.worker.thread.join(5)
+    killed.store.db.close()
+    return hardware, database(tmp_path / "history.db")
+
+
+@pytest.mark.req("L18.c.unwritable")
+def test_a_rig_is_built_over_a_database_that_stopped_taking_writes_and_says_the_old_samples_stay(tmp_path, monkeypatch):
+    _, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "state"), "--abort", "--session", "1", "--write"])
+    said = []
+    kagari = Programs("y-cruncher")
+    with held_by_another_writer(tmp_path / "history.db"):
+        built = live_hw.build_rig(args, topology(), FakeSmu(), lambda: kagari, said.append, db, IDENTITY, 7)
+    assert built.store.db is db
+    assert said == ["the samples of old passed tests were not pruned: database is locked"]
+
+
+@pytest.mark.req("L18.c.unwritable")
+def test_an_abort_over_a_database_that_stopped_taking_writes_sends_a_killed_tuner_s_cores_to_stock(
+    tmp_path, monkeypatch
+):
+    hardware, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "state"), "--abort", "--session", "1", "--write"])
+    said = []
+    with held_by_another_writer(tmp_path / "history.db"):
+        aborting = rig(tmp_path, hardware, FakeRunner(hardware), db=db)
+        aborting.say = said.append
+        code = live_hw.run(args, aborting, said.append)
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert (code, aborting.state.lifecycle) == (live_hw.EXIT_ABORTED, Lifecycle.ABORTED)
+    assert marker_file(aborting)["cores"] == [0, 1, 8]
+    assert [(stored.id, stored.status) for stored in db.list_machine_sessions()] == [(1, "running")]
+
+
+STOPS_BEFORE_THE_COMMAND = ("before it is opened", "once it is open", "once its file cannot grow")
+
+
+def driven_once_the_database_stopped_taking_writes(
+    tmp_path, monkeypatch, hardware, action, stops="as its context is read", path=None
+) -> int:
+    path = path or tmp_path / "history.db"
+    held = contextlib.ExitStack()
+
+    def read_as_the_writes_stop(smu, cores):
+        if stops == "as its context is read":
+            held.enter_context(held_by_another_writer(path))
+        return TuningContextRecord(bios_version="A", co_offsets_json='{"0":-5}', co_hash="a killed tuner's value")
+
+    def opened(given):
+        db = HistoryDB(given)
+        if stops == "once it is open":
+            held.enter_context(held_by_another_writer(path))
+        if stops == "once its file cannot grow":
+            soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+            held.callback(resource.setrlimit, resource.RLIMIT_FSIZE, (soft, hard))
+            one_page = db._execute_raw("PRAGMA page_size").fetchone()[0]
+            resource.setrlimit(resource.RLIMIT_FSIZE, (one_page, hard))
+        return db
+
+    def built(args, topology, smu, backend, say, db, identity, interval):
+        r = rig(tmp_path, hardware, FakeRunner(hardware), db=db)
+        r.say = say
+        return r
+
+    monkeypatch.setattr("corecycler.engine.topology.detect_topology", topology)
+    monkeypatch.setattr("corecycler.engine.backends.load_all", lambda: None)
+    monkeypatch.setattr("corecycler.history.context.capture_system_context", read_as_the_writes_stop)
+    monkeypatch.setattr(live_hw, "build_smu", lambda *_, **__: object())
+    monkeypatch.setattr(live_hw, "build_rig", built)
+    monkeypatch.setattr(live_hw.kernel, "fast_mce_poll", lambda say: contextlib.nullcontext(10))
+    monkeypatch.setattr(live_hw, "install_signals", lambda r: None)
+    monkeypatch.setattr(live_hw, "HistoryDB", opened)
+    given = ["--cores", "0,1,8", "--acknowledge"] if action == "--start" else ["--session", "1"]
+    args = live_hw.parse(["--write", action, *given, "--db", str(path)], "tuner")
+    with held:
+        if stops == "before it is opened":
+            held.enter_context(held_by_another_writer(path))
+        return live_hw._drive(args, "tuner")
+
+
+def completed_with_its_values_on_the_cores(tmp_path, monkeypatch) -> FakeHardware:
+    monkeypatch.setattr("corecycler.history.db._SECOND_WRITER_WAIT_S", 0.1)
+    hardware = FakeHardware()
+    done = rig(tmp_path, hardware, db=database(tmp_path / "history.db"))
+    done.start(config(), 1, 7, True)
+    assert done.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED and any(hardware.co.values())
+    done.store.db.close()
+    return hardware
+
+
+def killed_under_its_value(tmp_path, monkeypatch) -> FakeHardware:
+    hardware, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    db.close()
+    return hardware
+
+
+LEFT_FOR = {
+    "--resume": killed_under_its_value,
+    "--validate": completed_with_its_values_on_the_cores,
+    "--start": completed_with_its_values_on_the_cores,
+}
+REFUSED_AS = {
+    "before it is opened": "tuner: the database could not be opened, nothing was changed: database is locked",
+    "once it is open": "tuner: the database takes no writes, nothing was changed: database is locked",
+    "once its file cannot grow": "tuner: the database takes no writes, nothing was changed: disk I/O error",
+}
+
+
+@pytest.mark.req("L18.c.unwritable")
+@pytest.mark.parametrize("stops", STOPS_BEFORE_THE_COMMAND)
+@pytest.mark.parametrize("action", LEFT_FOR)
+def test_the_driver_refuses_every_command_but_an_abort_over_a_database_that_takes_no_writes(
+    tmp_path, monkeypatch, capsys, action, stops
+):
+    hardware = LEFT_FOR[action](tmp_path, monkeypatch)
+    left = dict(hardware.co)
+    code = driven_once_the_database_stopped_taking_writes(tmp_path, monkeypatch, hardware, action, stops)
+    marked = (tmp_path / "state" / "stock-marker.json").exists()
+    assert (code, hardware.co, marked) == (live_hw.EXIT_REFUSED, left, False)
+    assert REFUSED_AS[stops] in capsys.readouterr().err
+
+
+@pytest.mark.req("L18.c.unwritable")
+@pytest.mark.parametrize("stops", ["once it is open", "once its file cannot grow"])
+def test_the_driver_aborts_a_killed_tuner_over_a_database_that_took_no_writes_once_it_was_open(
+    tmp_path, monkeypatch, capsys, stops
+):
+    hardware = killed_under_its_value(tmp_path, monkeypatch)
+    code = driven_once_the_database_stopped_taking_writes(tmp_path, monkeypatch, hardware, "--abort", stops)
+    assert (code, hardware.co) == (live_hw.EXIT_ABORTED, {0: 0, 1: 0, 8: 0})
+    assert "takes no writes" not in capsys.readouterr().err
+
+
+@pytest.mark.req("L18.c.unwritable")
+def test_the_driver_refuses_an_abort_where_the_database_cannot_be_opened_and_leaves_the_cores(
+    tmp_path, monkeypatch, capsys
+):
+    hardware = killed_under_its_value(tmp_path, monkeypatch)
+    left = dict(hardware.co)
+    code = driven_once_the_database_stopped_taking_writes(
+        tmp_path, monkeypatch, hardware, "--abort", "before it is opened"
+    )
+    assert (code, hardware.co) == (live_hw.EXIT_REFUSED, left)
+    assert REFUSED_AS["before it is opened"] in capsys.readouterr().err
+
+
+@pytest.mark.req("L18.c.unwritable")
+@pytest.mark.parametrize("harm", CANNOT_BE_OPENED)
+@pytest.mark.parametrize("action", ["--resume", "--abort"])
+def test_the_driver_refuses_a_command_over_a_database_that_cannot_be_opened_whatever_stops_it(
+    tmp_path, monkeypatch, capsys, action, harm
+):
+    hardware = killed_under_its_value(tmp_path, monkeypatch)
+    left = dict(hardware.co)
+    with CANNOT_BE_OPENED[harm](tmp_path) as path:
+        code = driven_once_the_database_stopped_taking_writes(tmp_path, monkeypatch, hardware, action, "never", path)
+    assert (code, hardware.co) == (live_hw.EXIT_REFUSED, left)
+    assert "tuner: the database could not be opened, nothing was changed: " in capsys.readouterr().err
+
+
+@pytest.mark.req("L18.c.unwritable")
+def test_the_driver_aborts_a_killed_tuner_though_its_system_context_cannot_be_recorded(tmp_path, monkeypatch, capsys):
+    hardware, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    db.close()
+    code = driven_once_the_database_stopped_taking_writes(tmp_path, monkeypatch, hardware, "--abort")
+    assert (code, hardware.co) == (live_hw.EXIT_ABORTED, {0: 0, 1: 0, 8: 0})
+    assert "the system context could not be recorded: database is locked" in capsys.readouterr().out
+
+
+@pytest.mark.req("L18.c.unwritable", "L18.c.resume")
+def test_the_driver_refuses_a_resume_though_its_system_context_cannot_be_recorded(tmp_path, monkeypatch, capsys):
+    hardware, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    db.close()
+    left = dict(hardware.co)
+    code = driven_once_the_database_stopped_taking_writes(tmp_path, monkeypatch, hardware, "--resume")
+    assert (code, hardware.co) == (live_hw.EXIT_REFUSED, left)
+    assert "refused: session 1 is not resumed, nothing was changed: " in capsys.readouterr().out
+
+
+@pytest.mark.req("L18.c.unwritable")
+def test_a_system_context_that_cannot_be_recorded_is_said_and_leaves_the_identity_without_one(tmp_path, monkeypatch):
+    _, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    new = TuningContextRecord(bios_version="A", co_offsets_json='{"0":-5}', co_hash="a killed tuner's value")
+    monkeypatch.setattr("corecycler.history.context.capture_system_context", lambda smu, cores: new)
+    said = []
+    with held_by_another_writer(tmp_path / "history.db"):
+        unrecorded = live_hw.read_identity(db, object(), topology(), said.append)
+    assert (unrecorded.bios_version, unrecorded.context_id) == ("A", None)
+    assert said == ["the system context could not be recorded: database is locked"]
+    recorded = live_hw.read_identity(db, object(), topology(), said.append)
+    assert recorded.context_id is not None and len(said) == 1
+
+
+@pytest.mark.req("L18.c.unwritable", "L18.c.resume")
+def test_a_resume_over_a_database_that_stopped_taking_writes_is_refused_and_leaves_the_cores(tmp_path, monkeypatch):
+    hardware, db = killed_in_a_test_under_its_value(tmp_path, monkeypatch)
+    left = dict(hardware.co)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "state"), "--resume", "--session", "1", "--write"])
+    said = []
+    with held_by_another_writer(tmp_path / "history.db"):
+        again = rig(tmp_path, hardware, FakeRunner(hardware), db=db)
+        again.say = said.append
+        code = live_hw.run(args, again, said.append)
+    assert (code, hardware.co) == (live_hw.EXIT_REFUSED, left)
+    assert said[-1].startswith("refused: session 1 is not resumed, nothing was changed: ")
+
+
+@pytest.mark.req("KC.2", "VERDICT.46")
+def test_a_write_that_landed_as_the_tuner_was_killed_is_its_own_though_never_confirmed(tmp_path):
+    hardware, r = paused_after_one_test(tmp_path)
+    r.store.db.journal_co_intent(1, 8, -5, False, boot_id="boot-a", mono_ns=time.monotonic_ns())
+    hardware.co[8] = -5
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    one_test(again)
+    assert (again.state.lifecycle, hardware.co[8]) == (Lifecycle.RUNNING, 0)
+    assert rows(again, "SELECT id FROM tuner_events WHERE severity IN ('co_left', 'taken_back')") == []
+
+
+@pytest.mark.req("VERDICT.46", "L24.l24b.continue")
+@pytest.mark.parametrize("flag", ["--continue", "--restart"])
+def test_going_on_under_a_new_setup_asks_before_it_writes_a_core_another_program_wrote(tmp_path, flag):
+    hardware, r = paused_after_one_test(tmp_path)
+    hardware.co[8] = -3
+    hardware.setup_now = (("bios", "B"),)
+    base = ["--state-dir", str(tmp_path / "s"), "--session", "1", flag, "--write"]
+    first = rig(tmp_path, hardware, db=r.store.db)
+    assert live_hw.run(live_hw.parse(base), first, lambda line: None) == live_hw.EXIT_ASKS
+    asked = {
+        "--continue": "Another program wrote core 8 (-3, was 0); the tuner writes its own value again.",
+        "--restart": "CO already set on 1 of the 3 tuned cores (-3); the tuner replaces it until the next reboot.",
+    }[flag]
+    assert asked in first.asks
+    assert (hardware.co[8], first.runner.seen) == (-3, [])
+    assert rows(first, "SELECT id, status FROM tuner_sessions") == [{"id": 1, "status": "paused"}]
+    second = rig(tmp_path, hardware, db=r.store.db)
+    assert live_hw.run(live_hw.parse([*base, "--acknowledge"]), second, lambda line: None) == live_hw.EXIT_COMPLETED
+    assert (second.state.session_id, hardware.co) == (2, EDGES)
+    [told] = rows(second, "SELECT message FROM tuner_events WHERE session_id=2 AND severity='acknowledged'")
+    assert asked in told["message"]
+
+
+@pytest.mark.req("L24.l24b.once")
+@pytest.mark.parametrize("flag", ["--continue", "--restart"])
+def test_going_on_where_only_a_core_moved_rests_paused_on_it_and_is_no_refusal(tmp_path, flag):
+    hardware, r = paused_after_one_test(tmp_path)
+    hardware.co[8] = -3
+    again = rig(tmp_path, hardware, db=r.store.db)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--session", "1", flag, "--write"])
+    assert live_hw.run(args, again, lambda line: None) == live_hw.EXIT_PAUSED
+    assert (again.refused, again.state.pause.reason, hardware.co[8]) == (None, PauseReason.OUTSIDE_WRITE, -3)
+
+
+@pytest.mark.req("L24.l24b.continue", "L24.tuned_bios")
+@pytest.mark.parametrize("refused", [0, 1], ids=["put back at the pause", "a core refused to be put back"])
+def test_going_on_in_a_new_boot_asks_nothing_about_the_co_the_boot_set(tmp_path, refused):
+    hardware, r = paused_after_one_test(tmp_path)
+    hardware.boot = "boot-b"
+    hardware.co = {0: -3, 1: 0, 8: -3}
+    hardware.refuse = refused
+    hardware.setup_now = (("bios", "B"),)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--session", "1", "--continue", "--write"])
+    assert live_hw.run(args, again, lambda line: None) == live_hw.EXIT_COMPLETED
+    assert (again.asks, again.state.session_id, hardware.co) == ((), 2, EDGES)
+
+
+@dataclass
+class MovingRunner(FakeRunner):
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        self.hardware.setup_now = (("bios", "B"),)
+        return super().run(spec, stop, sink)
+
+
+@pytest.mark.req("L24.l24b.once")
+@pytest.mark.parametrize("flag", ["--continue", "--restart"])
+def test_a_setup_that_moves_after_the_resume_pauses_and_is_not_taken_as_the_one_the_user_went_on_under(tmp_path, flag):
+    hardware, r = paused_after_one_test(tmp_path)
+    again = rig(tmp_path, hardware, MovingRunner(hardware), db=r.store.db)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--session", "1", flag, "--write", "--acknowledge"])
+    assert live_hw.run(args, again, lambda line: None) == live_hw.EXIT_PAUSED
+    assert (again.state.session_id, again.state.pause.reason) == (1, PauseReason.SETUP_CHANGED)
+    assert len(again.runner.seen) == 1
+    assert rows(again, "SELECT id, status FROM tuner_sessions") == [{"id": 1, "status": "paused"}]
+
+
+@pytest.mark.req("L24.fresh")
+@pytest.mark.parametrize("action", ["start", "resume", "validate"])
+def test_the_setup_is_read_after_the_preflight_that_a_change_could_have_happened_under(tmp_path, action):
+    if action == "validate":
+        r, _ = completed_then_rebooted(tmp_path, clean=True)
+        hardware = r.hardware
+    else:
+        hardware, r = paused_after_one_test(tmp_path) if action == "resume" else (FakeHardware(), None)
+        r = rig(tmp_path, hardware, db=None if r is None else r.store.db)
+
+    def preflight():
+        hardware.setup_now = (("bios", "B"),)
+        return None, ()
+
+    hardware.preflight = preflight
+    if action == "start":
+        r.start(config(), 1, 7, True)
+        assert r.state.setup == (("bios", "B"),)
+        return
+    r.resume(1) if action == "resume" else r.validate(1)
+    assert r.state.pause.reason is PauseReason.SETUP_CHANGED
+    assert r.state.pause.detail.startswith("BIOS A to B")
+
+
+@pytest.mark.req("L30.e.moved")
+@pytest.mark.parametrize("moved", [True, False])
+def test_an_abort_of_a_running_validation_reads_the_setup_before_it_sends_the_values_back(tmp_path, moved):
+    r, said = completed_then_rebooted(tmp_path, clean=True)
+    r.validate(1)
+    stepped_until(r, lambda: r.worker is not None)
+    if moved:
+        r.hardware.setup_now = (("bios", "B"),)
+    r.signals.append(live.Abort())
+    assert r.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    assert r.hardware.co == ({0: 0, 1: 0, 8: 0} if moved else EDGES)
+    [told] = [line for line in said if line.startswith("completed: validation aborted")]
+    assert ("since BIOS A to B" in told) is moved
+
+
+@pytest.mark.req("VERDICT.47")
+@pytest.mark.parametrize("fails", ["boot_seen", "test_started"])
+@pytest.mark.parametrize("ran", [0, 1], ids=["the first test", "a later test"])
+def test_a_database_that_fails_before_a_test_s_program_starts_leaves_no_verdict_to_lose(
+    tmp_path, monkeypatch, fails, ran
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    if ran:
+        r.start(config(), 1, 7, True)
+        one_test(r)
+        r.boot_recorded = False
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, fails, broken)
+        if not ran:
+            r.start(config(), 1, 7, True)
+        final = r.run_until_rest(0.01)
+    assert (final.pause.reason, len(r.runner.seen)) == (PauseReason.DATABASE, ran)
+    before = [(record.fb, record.crash_count) for record in final.cores]
+    due = final.core(final.flow.last_core)
+    assert not any(record.in_test for record in r.store.load(1)[0][0].cores)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert [(record.fb, record.crash_count) for record in again.state.cores] == before
+    one_test(again)
+    assert (again.runner.seen[0].core, again.runner.seen[0].value) == (due.core, due.value)
+
+
+NO_VERDICT = [
+    (Group.APPARATUS, None),
+    (Group.THERMAL, None),
+    (Group.SILICON, "co"),
+    (Group.SILICON, "setup"),
+    (Group.SILICON, "sleep"),
+]
+
+
+@pytest.mark.req("VERDICT.47")
+@pytest.mark.parametrize(("group", "moves"), NO_VERDICT, ids=["apparatus", "thermal", "co", "setup", "sleep"])
+def test_a_test_that_gave_no_verdict_loses_none_when_the_database_cannot_store_it(tmp_path, monkeypatch, group, moves):
+    hardware = FakeHardware()
+    slept = [0.0]
+    hardware.asleep_seconds = lambda: slept[0]
+
+    class Runner(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            report = super().run(spec, stop, sink)
+            if moves == "co":
+                hardware.co[8] = -3
+            elif moves == "setup":
+                hardware.setup_now = (("bios", "B"),)
+            elif moves == "sleep":
+                slept[0] = 600.0
+            return report
+
+    r = rig(tmp_path, hardware, Runner(hardware, group=group))
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, "test_returned", broken)
+        r.start(config(), 1, 7, True)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    assert len(r.runner.seen) == 1
+    hardware.co, hardware.setup_now = {0: 0, 1: 0, 8: 0}, (("bios", "A"),)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert [(record.fb, record.crash_count) for record in again.state.cores] == [(None, 0)] * 3
+    one_test(again)
+    assert [(spec.core, spec.value) for spec in again.runner.seen] == [(0, -5)]
+
+
+def full_at(r: LiveRig, monkeypatch, status: str) -> None:
+    save = r.store.save
+
+    def full(st, *rest):
+        if st.status == status:
+            raise sqlite3.OperationalError("database or disk is full")
+        return save(st, *rest)
+
+    monkeypatch.setattr(r.store, "save", full)
+
+
+@pytest.mark.req("L23.a", "L23.unstored")
+def test_a_completion_the_database_cannot_store_pauses_at_stock_and_completes_once_it_can(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    args = live_hw.parse(["--state-dir", str(tmp_path / "s"), "--session", "1", "--resume", "--write"])
+    with monkeypatch.context() as patch:
+        full_at(again, patch, "completed")
+        assert live_hw.run(args, again, lambda line: None) == live_hw.EXIT_PAUSED
+    assert (again.state.lifecycle, again.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.DATABASE)
+    assert hardware.co == {0: 0, 1: 0, 8: 0}
+    assert again.store.marker_boot(1) == ("boot-a", True)
+    assert rows(again, "SELECT status FROM tuner_sessions") == [{"status": "running"}]
+    last = rig(tmp_path, hardware, db=r.store.db)
+    assert live_hw.run(args, last, lambda line: None) == live_hw.EXIT_COMPLETED
+    assert hardware.co == EDGES
+    assert last.store.marker_boot(1) == (None, False)
+
+
+@pytest.mark.req("L23.unstored")
+@pytest.mark.parametrize(
+    ("write", "problem", "told"),
+    [
+        ("clear_marker", live.StockMarkerError, "the stock marker could not be settled once the session was stored"),
+        ("event", sqlite3.OperationalError, "the event could not be written"),
+    ],
+)
+def test_a_stored_completion_stands_when_a_write_after_it_fails(tmp_path, monkeypatch, write, problem, told):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    said = []
+    r.say = said.append
+    works = getattr(r.store, write)
+
+    def stuck(*args):
+        if rows(r, "SELECT status FROM tuner_sessions") == [{"status": "completed"}]:
+            raise problem("read-only")
+        return works(*args)
+
+    monkeypatch.setattr(r.store, write, stuck)
+    r.start(config(), 1, 7, True)
+    final = r.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause, hardware.co) == (Lifecycle.COMPLETED, None, EDGES)
+    assert [line for line in said if line.startswith("database_failed")] == [f"database_failed: {told}: read-only"]
+
+
+@pytest.mark.req("L23.a", "L23.unstored")
+@pytest.mark.parametrize("paused", [False, True], ids=["running", "already paused by the database"])
+@pytest.mark.parametrize("fails", ["the commit", "the journal before it"])
+def test_an_aborted_validation_the_database_cannot_store_pauses_at_stock_and_claims_no_completion(
+    tmp_path, monkeypatch, fails, paused
+):
+    r, said = completed_then_rebooted(tmp_path, clean=True)
+    r.validate(1)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as patch:
+        if fails == "the commit":
+            full_at(r, patch, "completed")
+        else:
+            patch.setattr(r.store, "journal_intent", broken)
+        if paused:
+            r.post(live.DatabaseFailed("disk full"))
+            assert (r.state.pause.reason, r.hardware.co) == (PauseReason.DATABASE, {0: 0, 1: 0, 8: 0})
+        r.signals.append(live.Abort())
+        final = r.run_until_rest(0.01)
+        while r.signals:
+            r.step(0.01)
+        final = r.run_until_rest(0.01)
+    assert (final.lifecycle, final.pause.reason) == (Lifecycle.PAUSED, PauseReason.DATABASE)
+    assert r.hardware.co == {0: 0, 1: 0, 8: 0}
+    assert rows(r, "SELECT status FROM tuner_sessions") == [{"status": "running"}]
+    assert not any(line.startswith("completed: ") for line in said)
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    again.resume(1)
+    assert again.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    assert r.hardware.co == EDGES
 
 
 def test_a_stored_all_core_cursor_from_before_the_rounds_loads_without_its_retired_fields():
@@ -7080,3 +11585,1043 @@ def test_events_are_transitioned_one_at_a_time_in_arrival_order_and_a_follow_up_
     names = [name for name, _ in calls]
     assert names[:2] == ["Resume", "CrashEvidenceRead"]
     assert all(level == 1 for _, level in calls)
+
+
+@pytest.mark.req("G12.live")
+def test_a_shaper_another_tool_writes_while_the_session_runs_pauses_before_the_next_test(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    seen = len(r.runner.seen)
+    hardware.setup_now = (("bios", "A"), ("curve_shaper", "Min 0/0/0, Low -3/-2/-1"))
+    final = rested(r)
+    assert (final.pause.reason, final.pause.detail, len(r.runner.seen)) == (
+        PauseReason.SETUP_CHANGED,
+        "Curve Shaper. Put it back and Resume, or Continue or Restart.",
+        seen,
+    )
+
+
+@dataclass
+class ShapingRunner(FakeRunner):
+    shaped: tuple = ()
+
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        if self.shaped:
+            self.hardware.setup_now, self.shaped = self.shaped, ()
+        return super().run(spec, stop, sink)
+
+
+@pytest.mark.req("G12.live")
+def test_a_shaper_another_tool_writes_during_a_test_pauses_when_it_ends_and_its_verdict_is_dropped(tmp_path):
+    hardware = FakeHardware()
+    runner = ShapingRunner(hardware)
+    r = rig(tmp_path, hardware, runner)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    runner.shaped = (("bios", "A"), ("curve_shaper", "Min 0/0/0, Low -3/-2/-1"))
+    stepped_until(r, lambda: r.worker is not None)
+    running = r.state.cores
+    final = rested(r)
+    assert (final.pause.reason, final.pause.detail) == (
+        PauseReason.SETUP_CHANGED,
+        "Curve Shaper. Put it back and Resume, or Continue or Restart.",
+    )
+    assert final.cores == tuple(replace(core, in_test=False) for core in running)
+
+
+STORE_ONLY = ("save", "supersede")
+EVERY_WRITE = ("save", "supersede", "journal_intent", "test_returned", "event")
+STORE_DOWN = pytest.mark.parametrize("down", [STORE_ONLY, EVERY_WRITE], ids=["the store", "every write"])
+FLAGGED = pytest.mark.parametrize("flag", [False, True], ids=["a plain resume", "a resume told to re-engage"])
+
+
+def store_down(patch, r: LiveRig, down: tuple[str, ...]) -> None:
+    for name in down:
+        patch.setattr(r.store, name, database_full)
+
+
+def left_as_it_was(r: LiveRig, hardware: FakeHardware) -> tuple:
+    path = r.store.root / "stock-marker.json"
+    tables = [row["name"] for row in rows(r, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+    return (
+        dict(hardware.co),
+        path.read_bytes() if path.exists() else None,
+        {name: rows(r, f"SELECT * FROM {name}") for name in tables},
+    )
+
+
+def core_writes(hardware: FakeHardware) -> list[tuple[str, int, int]]:
+    calls: list[tuple[str, int, int]] = []
+
+    def spied(name, real):
+        def spy(core, value):
+            calls.append((name, core, value))
+            return real(core, value)
+
+        return spy
+
+    for name in ("write_co", "put_back_co"):
+        setattr(hardware, name, spied(name, getattr(hardware, name)))
+    return calls
+
+
+def behind_after_a_failed_test(tmp_path, monkeypatch, **hardware) -> LiveRig:
+    first = FakeHardware(**hardware)
+    r = rig(tmp_path, first, FakeRunner(first, group=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        store_down(filling, r, EVERY_WRITE)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    return r
+
+
+def refused_unstored(tmp_path, monkeypatch, r: LiveRig, hardware: FakeHardware, down, **how) -> LiveRig:
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    before, writes = left_as_it_was(again, hardware), core_writes(hardware)
+    with monkeypatch.context() as filling:
+        store_down(filling, again, down)
+        again.resume(1, **how)
+    assert (again.state.lifecycle, writes, left_as_it_was(again, hardware)) == (Lifecycle.IDLE, [], before)
+    assert "session 1 is not resumed, nothing was changed" in again.refused and "is full" in again.refused
+    return again
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+@FLAGGED
+@pytest.mark.parametrize("later", ["the same boot", "after a clean restart", "after a crash"])
+def test_a_resume_whose_store_fails_changes_nothing_and_the_failure_the_database_lost_still_counts(
+    tmp_path, monkeypatch, down, later, flag
+):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    restarted = FakeHardware(boot="boot-b", clean=later == "after a clean restart")
+    now = r.hardware if later == "the same boot" else restarted
+    for _ in range(2):
+        refused_unstored(tmp_path, monkeypatch, r, now, down, reengage=flag)
+    last = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    last.resume(1)
+    assert (last.refused, last.state.core(0).fb) == (None, -5)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+@FLAGGED
+def test_a_resume_whose_store_fails_writes_over_no_value_the_bios_set_in_a_later_boot(
+    tmp_path, monkeypatch, down, flag
+):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    now = FakeHardware(boot="boot-b", clean=True, co={0: -7, 1: 0, 8: 0})
+    refused_unstored(tmp_path, monkeypatch, r, now, down, reengage=flag)
+    assert now.co == {0: -7, 1: 0, 8: 0}
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+@FLAGGED
+def test_a_resume_carried_onto_a_new_kernel_changes_nothing_when_its_store_fails(tmp_path, monkeypatch, down, flag):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch, setup_now=(("bios", "A"), ("kernel", "6.1")))
+    now = FakeHardware(boot="boot-b", clean=True, setup_now=(("bios", "A"), ("kernel", "6.2")))
+    refused_unstored(tmp_path, monkeypatch, r, now, down, carry=True, reengage=flag)
+    last = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    last.resume(1, carry=True)
+    assert (last.refused, last.state.session_id, last.state.core(0).fb) == (None, 2, -5)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_a_resume_that_pauses_changes_nothing_when_its_store_fails(tmp_path, monkeypatch, down):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    now = FakeHardware(boot="boot-b", clean=True, setup_now=(("bios", "B"),))
+    refused_unstored(tmp_path, monkeypatch, r, now, down)
+    last = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    last.resume(1)
+    assert (last.refused, last.state.pause.reason) == (None, PauseReason.SETUP_CHANGED)
+
+
+BIOS_SET = {0: -20, 1: -20, 8: -20}
+AT_STOCK = {0: 0, 1: 0, 8: 0}
+
+
+def in_the_boot_after_a_third_crash(tmp_path) -> tuple[LiveRig, FakeHardware]:
+    hardware = FakeHardware(co=dict(BIOS_SET))
+    r = rig(tmp_path, hardware)
+    r.start(config(max_offset=-40, starts=((0, -30), (1, -30), (8, -30))), 1, 7, True)
+    for boot in ("boot-b", "boot-c", "boot-d"):
+        while r.worker is None:
+            r.step(0.01)
+        hardware.boot, hardware.co = boot, dict(BIOS_SET)
+        if boot != "boot-d":
+            r = rig(tmp_path, hardware, db=r.store.db)
+            r.resume(1)
+    return rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db), hardware
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_a_resume_that_would_quarantine_changes_nothing_when_its_store_fails(tmp_path, monkeypatch, down):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    refused_unstored(tmp_path, monkeypatch, again, hardware, down)
+    assert hardware.co == BIOS_SET
+    last = rig(tmp_path, hardware, db=again.store.db)
+    last.resume(1)
+    assert (last.state.lifecycle, hardware.co) == (Lifecycle.QUARANTINED, AT_STOCK)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_an_abort_after_a_third_crash_sends_the_cores_to_stock_though_the_store_fails(tmp_path, monkeypatch, down):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    with monkeypatch.context() as filling:
+        store_down(filling, again, down)
+        again.resume_for_abort(1, False)
+        again.post(Abort())
+    assert hardware.co == AT_STOCK
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_resume_that_quarantines_sends_the_cores_to_stock_though_its_marker_cannot_be_deleted(tmp_path, monkeypatch):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    again.store.write_marker("boot-c2", 1, 5, (0, 1, 8), True)
+    unlink = Path.unlink
+
+    def denied(self, *args, **kwargs):
+        if self.name == "stock-marker.json":
+            raise OSError(30, "Read-only file system")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    again.resume(1)
+    assert (again.state.lifecycle, hardware.co) == (Lifecycle.QUARANTINED, AT_STOCK)
+
+
+def full_after_one_store(patch, r: LiveRig) -> None:
+    save, saved = r.store.save, []
+
+    def once(*args, **kwargs):
+        if saved:
+            database_full()
+        saved.append(1)
+        return save(*args, **kwargs)
+
+    patch.setattr(r.store, "save", once)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_store_that_fails_after_the_resume_s_own_store_landed_is_a_database_failure_not_a_refusal(
+    tmp_path, monkeypatch
+):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    hardware = FakeHardware(boot="boot-b", clean=True, co={0: -7, 1: 0, 8: 0})
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    hardware.refuse = 1
+    with monkeypatch.context() as filling:
+        full_after_one_store(filling, again)
+        again.resume(1)
+    assert (again.refused, again.state.pause.reason, hardware.co) == (None, PauseReason.DATABASE, AT_STOCK)
+    assert json.loads((again.store.root / "stock-marker.json").read_bytes())["boot"] == "boot-b"
+
+
+@pytest.mark.req("L18.c.resume")
+def test_what_a_resume_judged_before_a_later_store_failed_is_kept_by_the_next_resume_of_that_process(
+    tmp_path, clock, monkeypatch
+):
+    r, hardware, core, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    hardware.machine_check(core, False)
+    clock.advance(30)
+    r.signals.append(PauseRequest())
+    r.step(0.01)
+    stepped_until(r, r.at_rest)
+    clock.advance(600)
+    hardware.refuse = 1
+    with monkeypatch.context() as filling:
+        full_after_one_store(filling, r)
+        r.resume(1)
+    judged = next(c for c in r.store.load(1)[0][0].cores if c.core == core)
+    assert (r.refused, r.state.core(core).fb) == (None, judged.fb)
+    clock.advance(1)
+    r.resume(1)
+    assert next(c for c in r.store.load(1)[0][0].cores if c.core == core).fb == judged.fb
+
+
+@pytest.mark.req("L18.c.resume", "TRUTH.BOOT_END_UNREAD")
+@pytest.mark.parametrize("down", [("event",), ("journal_intent",)], ids=["the notes", "the CO journal"])
+def test_a_resume_that_quarantines_sends_the_cores_to_stock_whatever_fails_once_it_is_stored(
+    tmp_path, monkeypatch, down
+):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    hardware.end_problem = "journalctl -b exited 1"
+    with monkeypatch.context() as filling:
+        store_down(filling, again, down)
+        again.resume(1)
+    assert (again.state.lifecycle, hardware.co) == (Lifecycle.QUARANTINED, AT_STOCK)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_a_re_engage_changes_nothing_when_its_store_fails(tmp_path, monkeypatch, down):
+    _, r = quarantined_by_three_crashes(tmp_path)
+    now = FakeHardware(boot="boot-e", clean=True, co=dict(BIOS_SET))
+    refused_unstored(tmp_path, monkeypatch, r, now, down, reengage=True)
+    assert now.co == BIOS_SET
+
+
+@pytest.mark.req("L18.c.resume")
+def test_the_resume_an_abort_runs_leaves_a_core_another_program_wrote_and_the_abort_takes_it_with_the_store_down(
+    tmp_path, monkeypatch
+):
+    hardware, r = quarantined_by_three_crashes(tmp_path)
+    hardware.co[0] = -30
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, again, EVERY_WRITE)
+        again.resume_for_abort(1, True)
+        left = dict(hardware.co)
+        again.post(Abort())
+    assert (again.refused, left) == (None, {0: -30, 1: 0, 8: 0})
+    assert (again.state.lifecycle, hardware.co) == (Lifecycle.ABORTED, AT_STOCK)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_an_abort_after_a_refused_resume_takes_a_killed_tuner_s_value_off_the_cores(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    killed = rig(tmp_path, hardware)
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None and any(hardware.co.values()))
+    left = dict(hardware.co)
+    with monkeypatch.context() as filling:
+        refused = rig(tmp_path, hardware, FakeRunner(hardware), db=killed.store.db)
+        store_down(filling, refused, EVERY_WRITE)
+        refused.resume(1)
+        assert ("nothing was changed" in refused.refused, hardware.co) == (True, left)
+        aborting = rig(tmp_path, hardware, FakeRunner(hardware), db=killed.store.db)
+        store_down(filling, aborting, EVERY_WRITE)
+        aborting.resume_for_abort(1, False)
+        aborting.post(Abort())
+    assert (aborting.refused, aborting.state.lifecycle, hardware.co) == (None, Lifecycle.ABORTED, AT_STOCK)
+
+
+@pytest.mark.req("L18.c.resume")
+def test_the_resume_of_an_abort_that_pauses_writes_the_cores_back_before_it_stores(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    killed = rig(tmp_path, hardware)
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None and any(hardware.co.values()))
+    hardware.setup_now = (("bios", "B"),)
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=killed.store.db)
+    seen: list[str] = []
+    save, put_back = again.store.save, hardware.put_back_co
+
+    def stores(*args, **kwargs):
+        seen.append("the store")
+        return save(*args, **kwargs)
+
+    def puts_back(core, value):
+        seen.append("a core")
+        return put_back(core, value)
+
+    monkeypatch.setattr(again.store, "save", stores)
+    monkeypatch.setattr(hardware, "put_back_co", puts_back)
+    again.resume_for_abort(1, False)
+    assert (again.state.lifecycle, seen[0], "the store" in seen) == (Lifecycle.PAUSED, "a core", True)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_an_abort_in_a_later_boot_whose_store_fails_forgets_the_failure_the_database_lost(tmp_path, monkeypatch, down):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    now = FakeHardware(boot="boot-b", clean=True)
+    aborting = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, aborting, down)
+        aborting.resume_for_abort(1, False)
+        aborting.post(Abort())
+    assert marker_file(aborting)["boot"] == "boot-b"
+    last = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    last.resume(1)
+    assert (last.refused, last.state.core(0).fb) == (None, None)
+
+
+@pytest.mark.req("L18.c.resume")
+@pytest.mark.parametrize(
+    ("down", "paused_for", "told"),
+    [((), PauseReason.STOCK_UNSTABLE, 1), (STORE_ONLY, PauseReason.DATABASE, 0)],
+    ids=["its resume stored", "its resume not stored"],
+)
+def test_an_abort_tells_of_a_failed_test_at_stock_the_database_lost_only_where_its_resume_was_stored(
+    tmp_path, monkeypatch, down, paused_for, told
+):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, FakeRunner(hardware, group=Group.SILICON))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and r.test_row is not None and r.test_row[2].value == 0)
+    with monkeypatch.context() as filling:
+        store_down(filling, r, STORE_ONLY)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+    aborting = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, aborting, down)
+        aborting.resume_for_abort(1, False)
+    assert aborting.state.pause.reason is paused_for
+    aborting.post(Abort())
+    assert (aborting.refused, aborting.state.lifecycle) == (None, Lifecycle.ABORTED)
+    assert len(rows(aborting, "SELECT id FROM tuner_events WHERE message LIKE '%failed at its stock value%'")) == told
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_refused_resume_whose_dead_samples_cannot_be_packed_adds_that_one_event_and_nothing_else(
+    tmp_path, monkeypatch
+):
+    hardware = FakeHardware()
+    killed = rig(tmp_path, hardware)
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None)
+    now = FakeHardware(boot="boot-b", clean=True)
+    again = rig(tmp_path, now, FakeRunner(now), db=killed.store.db)
+    co, marker, tables = left_as_it_was(again, now)
+    with monkeypatch.context() as filling:
+        store_down(filling, again, STORE_ONLY)
+        filling.setattr(again.store, "pack_dead_tail", lambda *_: (1, "the samples could not be packed"))
+        again.resume(1)
+    assert "nothing was changed" in again.refused
+    after = left_as_it_was(again, now)
+    added = after[2]["tuner_events"][len(tables["tuner_events"]) :]
+    assert [event["message"] for event in added] == ["the samples could not be packed"]
+    others = [name for name in tables if name not in ("tuner_events", "sqlite_sequence")]
+    assert (after[0], after[1], [after[2][name] for name in others]) == (co, marker, [tables[name] for name in others])
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_a_resume_of_a_session_this_process_paused_for_the_database_keeps_that_pause_when_its_store_fails(
+    tmp_path, monkeypatch, down
+):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    held, read_to = r.state, dict(r.read_to)
+    before, writes = left_as_it_was(r, r.hardware), core_writes(r.hardware)
+    with monkeypatch.context() as filling:
+        store_down(filling, r, down)
+        r.resume(1)
+    assert (r.state, r.read_to, writes, left_as_it_was(r, r.hardware)) == (held, read_to, [], before)
+    assert "session 1 is not resumed, nothing was changed" in r.refused
+    r.refused = None
+    r.resume(1)
+    assert (r.refused, r.state.core(0).fb) == (None, -5)
+
+
+@pytest.mark.req("L18.c.resume")
+@STORE_DOWN
+def test_the_resume_of_an_abort_is_not_refused_when_its_store_fails_so_the_abort_runs(tmp_path, monkeypatch, down):
+    hardware = FakeHardware()
+    killed = rig(tmp_path, hardware)
+    killed.start(config(), 1, 7, True)
+    stepped_until(killed, lambda: killed.worker is not None and any(hardware.co.values()))
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=killed.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, again, down)
+        assert (again.resume_for_abort(1, False), again.refused) == (False, None)
+        again.post(Abort())
+    assert (again.refused, again.state.lifecycle, hardware.co) == (None, Lifecycle.ABORTED, {0: 0, 1: 0, 8: 0})
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_failed_report_after_a_refused_resume_still_reaches_the_stock_marker(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    released = threading.Event()
+
+    class Held(FakeRunner):
+        def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+            assert stop.wait(10) and released.wait(10)
+            return Report(Group.SILICON, 1.0, detail="computation: a wrong result")
+
+    r = rig(tmp_path, hardware, Held(hardware))
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None)
+    with monkeypatch.context() as filling:
+        store_down(filling, r, EVERY_WRITE)
+        r.post(live.DatabaseFailed("disk full"))
+        assert r.store.marked_no_failure(1)
+        r.resume(1)
+        assert ("is not resumed" in r.refused, r.state.pause.reason) == (True, PauseReason.DATABASE)
+        released.set()
+        stepped_until(r, lambda: r.test_row is None)
+    assert not r.store.marked_no_failure(1)
+    last = rig(tmp_path, hardware, db=r.store.db)
+    last.resume(1)
+    assert last.state.core(0).fb == -5
+
+
+@pytest.mark.req("L18.c.resume")
+def test_a_resume_whose_store_fails_leaves_no_note_that_the_last_boot_s_end_could_not_be_read(tmp_path, monkeypatch):
+    r = behind_after_a_failed_test(tmp_path, monkeypatch)
+    now = FakeHardware(boot="boot-b", end_problem="journalctl -b exited 1")
+    refused_unstored(tmp_path, monkeypatch, r, now, STORE_ONLY)
+    last = rig(tmp_path, now, FakeRunner(now), db=r.store.db)
+    last.resume(1)
+    assert len(rows(last, "SELECT id FROM tuner_events WHERE severity='boot_end_unread'")) == 1
+
+
+@pytest.mark.req("L24.tuned_bios")
+def test_a_re_engage_after_a_quarantine_goes_on_over_a_core_that_kept_its_boot_co_as_its_write_was_refused(tmp_path):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    hardware.co = {0: -7, 1: -7, 8: -7}
+    hardware.refuse = 1
+    again.resume(1)
+    assert (again.state.lifecycle, dict(again.state.base_co)) == (Lifecycle.QUARANTINED, BIOS_SET)
+    back = rig(tmp_path, hardware, FakeRunner(hardware), db=again.store.db)
+    back.resume(1, reengage=True)
+    assert (back.state.lifecycle, back.state.pause, dict(back.state.base_co)) == (
+        Lifecycle.RUNNING,
+        None,
+        dict.fromkeys(BIOS_SET, -7),
+    )
+
+
+@pytest.mark.req("L24.tuned_bios")
+@STORE_DOWN
+def test_a_quarantine_that_could_not_be_stored_leaves_the_recorded_co_to_the_next_resume_of_that_boot(
+    tmp_path, monkeypatch, down
+):
+    again, hardware = in_the_boot_after_a_third_crash(tmp_path)
+    refused_unstored(tmp_path, monkeypatch, again, hardware, down)
+    last = rig(tmp_path, hardware, FakeRunner(hardware), db=again.store.db)
+    last.resume(1)
+    named = rows(last, "SELECT message FROM tuner_events WHERE severity='bios_co'")
+    assert (last.state.lifecycle, dict(last.state.base_co), named) == (Lifecycle.QUARANTINED, BIOS_SET, [])
+
+
+JUDGED_ALIKE = [
+    (Stage.SEARCH, ()),
+    (Stage.LIVE1, ()),
+    (Stage.STEADY, ()),
+    (Stage.STEADY, (1,)),
+    (Stage.TRANSIENT, (0, 1)),
+    (Stage.TIGHTEN, (1,)),
+    (Stage.MEMORY, ()),
+    (Stage.MEMORY, (1,)),
+    (Stage.MEMORY, (2,)),
+    (Stage.SOAK, ()),
+]
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(("stage", "named"), JUDGED_ALIKE, ids=[f"{s}, names {n or 'none'}" for s, n in JUDGED_ALIKE])
+@pytest.mark.parametrize("ended", ["the process was killed", "the machine restarted cleanly"])
+def test_a_failure_does_the_same_to_a_session_whether_it_is_judged_at_once_or_by_the_next_resume(stage, named, ended):
+    report = Report(Group.SILICON, 1.0, named=named)
+
+    def judged(at_once: bool):
+        fake = two_of_three_in(stage)
+        if at_once:
+            fake.deliver(report)
+        else:
+            fake.result_unstored(report)
+            if ended == "the process was killed":
+                fake.new_process()
+            else:
+                fake.reboot()
+            fake.post(Resume(1))
+        s = fake.state
+        flow = s.flow
+        return (
+            [(r.core, r.value, r.fb, r.phase, r.skipped) for r in s.cores],
+            (flow.stage, flow.live1, flow.bisect, flow.dirty, flow.unreplayed),
+            None if flow.allcore is None else (flow.allcore.frozen, flow.allcore.t_idx, flow.allcore.t_clean),
+            s.pause and (s.pause.reason, s.pause.detail, s.pause.cores),
+            (s.failed_vectors, s.clearable_vector),
+        )
+
+    assert judged(at_once=False) == judged(at_once=True)
+
+
+@pytest.mark.req("L18.d.3.charged")
+@pytest.mark.parametrize("command", ["start", "validate", "continue_on_setup", "restart_on_setup"])
+def test_a_command_refused_while_the_database_is_behind_drops_no_read_it_does_not_hold(tmp_path, monkeypatch, command):
+    r = rig(tmp_path, FakeHardware())
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is None and r.timer)
+    paused_by_a_full_database(r, monkeypatch)
+    unstored = r.unstored[1]
+    asked = {"start": (config(), 2, 7, True), "validate": (1,)}.get(command, (True,))
+    getattr(r, command)(*asked)
+    assert r.refused is not None
+    assert (unstored != (), r.unstored[1][: len(unstored)]) == (True, unstored)
+
+
+@dataclass
+class OneFailureRunner(FakeRunner):
+    fails: Report | None = None
+
+    def run(self, spec: Spec, stop: threading.Event, sink=None) -> Report:
+        passed = super().run(spec, stop, sink)
+        if spec.stage is not Stage.STEADY or self.fails is None:
+            return passed
+        failed, self.fails = self.fails, None
+        return failed
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(
+    "report",
+    [
+        Report(Group.SILICON, 1.0, named=(8,)),
+        Report(Group.SILICON, 1.0, context=FailContext(steady=True, working=(0, 1, 8), paused=False)),
+        Report(Group.SILICON, 1.0, context=FailContext(steady=False, working=(0, 1, 8), paused=True)),
+    ],
+    ids=["one that names a core", "one in a steady stretch", "one in a pause of the load"],
+)
+def test_a_failure_read_back_from_its_row_says_all_it_said_while_the_session_ran(tmp_path, monkeypatch, report):
+    def judged(folder: Path, read_back: bool):
+        hardware = FakeHardware()
+        runner = OneFailureRunner(hardware, fails=report)
+        r = rig(folder, hardware, runner)
+        save = r.store.save
+
+        def dies_with_the_verdict(st, *args, **kwargs):
+            if read_back and runner.fails is None and not any(rec.in_test for rec in st.cores):
+                raise Killed
+            return save(st, *args, **kwargs)
+
+        monkeypatch.setattr(r.store, "save", dies_with_the_verdict)
+        with pytest.raises(Killed) if read_back else contextlib.nullcontext():
+            r.start(config(), 1, 7, True)
+            stepped_until(r, lambda: runner.fails is None and r.worker is None)
+        if read_back:
+            r = rig(folder, hardware, db=r.store.db)
+            r.resume(1)
+        flow = r.state.flow
+        return [(c.core, c.value, c.fb) for c in r.state.cores], flow.stage, flow.bisect
+
+    assert judged(tmp_path / "read back", True) == judged(tmp_path / "at once", False)
+
+
+def judged_by_its_row_alone(tmp_path, monkeypatch, runner, stage, how) -> LiveRig:
+    """A session whose process ended with the result of its `stage` test in that test's row and not in its state."""
+    r = rig(tmp_path, runner.hardware, runner)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: r.worker is not None and r.state.flow.stage is stage)
+
+    def refused(*_args, **_kwargs):
+        if how == "killed":
+            raise Killed
+        database_full()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, "save", refused)
+        with pytest.raises(Killed) if how == "killed" else contextlib.nullcontext():
+            stepped_until(r, r.at_rest)
+    return r
+
+
+@pytest.mark.req("L18.d.4.unstored", "L18.d.4.3a")
+@pytest.mark.parametrize("log", ["holds the record", "cannot be read", "lost the record"])
+@pytest.mark.parametrize("end", ["the same boot", "a clean restart", "a crash"])
+@pytest.mark.parametrize("how", ["killed", "database full"])
+def test_a_record_only_the_test_s_row_holds_fails_the_value_the_test_ran(tmp_path, monkeypatch, how, end, log):
+    hardware = KernelLog()
+    failed = Report(Group.SILICON, 1.0, evidence=(Evidence(0, True),))
+    if log == "holds the record":
+        ran = FakeRunner.run
+
+        def logged(self, spec, stop, sink=None):
+            if spec.stage is Stage.STEADY and self.fails is not None:
+                hardware.machine_check(0, True)
+            return ran(self, spec, stop, sink)
+
+        monkeypatch.setattr(FakeRunner, "run", logged)
+    r = judged_by_its_row_alone(tmp_path, monkeypatch, OneFailureRunner(hardware, fails=failed), Stage.STEADY, how)
+    value = json.loads(rows(r, "SELECT vector_json FROM tuner_tests ORDER BY id DESC LIMIT 1")[0]["vector_json"])[0][1]
+    if end != "the same boot":
+        hardware.boot, hardware.clean, hardware.co = "boot-b", end == "a clean restart", dict(AT_STOCK)
+    if log == "cannot be read":
+        hardware.problem = "journalctl exited 1"
+    again = rig(tmp_path, hardware, FakeRunner(hardware), db=r.store.db)
+    again.resume(1)
+    assert value < 0
+    assert (again.state.core(0).fb, again.state.core(0).value > value) == (value, True)
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize("crashed", [0, 8, None], ids=["core 0 crashed", "core 8 crashed", "a clean restart"])
+def test_a_core_a_failed_test_named_is_backed_off_beside_a_crash_of_another_core(tmp_path, monkeypatch, crashed):
+    for core in EDGES:
+        monkeypatch.setitem(EDGES, core, -6)
+    named = Report(Group.SILICON, 1.0, named=(1,), detail="computation: core 1")
+    hardware = FakeHardware()
+    r = judged_by_its_row_alone(tmp_path, monkeypatch, OneFailureRunner(hardware, fails=named), Stage.STEADY, "killed")
+    ran = {core: hardware.co[core] for core in EDGES}
+    after = FakeHardware(boot="boot-b", clean=crashed is None)
+    if crashed is not None:
+        after.records = named_by_the_next_boot(crashed)
+    again = rig(tmp_path, after, db=r.store.db)
+    again.resume(1)
+    assert ran[1] < 0
+    failed = {core: again.state.core(core).fb == ran[core] for core in EDGES}
+    assert failed == {core: core in (1, crashed) for core in EDGES}
+
+
+@pytest.mark.req("L18.d.4.unstored", "SUSPECT.strike")
+def test_a_first_suspect_only_its_row_holds_is_remembered_by_the_resume(tmp_path, monkeypatch):
+    class Suspects(FakeRunner):
+        def run(self, spec, stop, sink=None):
+            self.seen.append(spec)
+            return Report(Group.SUSPECT, 1.0, suspect="aborted")
+
+    runner = Suspects(FakeHardware())
+    r = judged_by_its_row_alone(tmp_path, monkeypatch, runner, Stage.SEARCH, "killed")
+    again = rig(tmp_path, runner.hardware, Suspects(runner.hardware), db=r.store.db)
+    again.resume(1)
+    first = again.state.strikes
+    stepped_until(again, lambda: again.state.core(runner.seen[0].core).fb is not None)
+    assert first != ()
+    assert [spec.value for spec in again.runner.seen] == [runner.seen[0].value]
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize("abort", [False, True], ids=["a resume", "the resume of an abort"])
+@pytest.mark.parametrize("now", [Stage.BISECT, Stage.STEADY, Stage.SEARCH])
+def test_a_state_an_earlier_build_stored_without_its_test_s_row_is_not_judged_by_the_test_before(tmp_path, now, abort):
+    class SteadyFails(OneFailureRunner):
+        def run(self, spec, stop, sink=None):
+            passed = super().run(spec, stop, sink)
+            alone = spec.stage is Stage.BISECT and sum(value != 0 for _, value in spec.vector) == 1
+            return Report(Group.SILICON, 1.0) if alone else passed
+
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware, SteadyFails(hardware, fails=Report(Group.SILICON, 1.0)))
+    r.start(config(), 1, 7, True)
+    before = {Stage.BISECT: Stage.STEADY, Stage.STEADY: Stage.BISECT}.get(now, now).value
+    judged = "SELECT stage, verdict FROM tuner_tests WHERE verdict IS NOT NULL ORDER BY id DESC LIMIT 1"
+    stepped_until(
+        r,
+        lambda: (
+            r.worker is not None
+            and r.state.flow.stage is now
+            and rows(r, judged) == [{"stage": before, "verdict": "silicon"}]
+        ),
+    )
+    rows(r, "DELETE FROM tuner_tests WHERE id=(SELECT MAX(id) FROM tuner_tests)")
+    stood = [(rec.core, rec.value, rec.fb) for rec in r.state.cores]
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(AT_STOCK)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    if abort:
+        again.resume_for_abort(1, False)
+        again.post(live.Abort())
+    else:
+        again.resume(1)
+    assert (again.refused, again.store.load(1)[1]) == (None, None)
+    assert [(rec.core, rec.value, rec.fb) for rec in again.state.cores] == stood
+
+
+@pytest.mark.req("VERDICT.46", "VERDICT.48")
+@pytest.mark.parametrize("why", ["the tuner was killed before it wrote the core", "the CPU refused the write"])
+def test_a_pause_leaves_what_another_program_put_on_a_core_the_tuner_never_wrote(tmp_path, monkeypatch, why):
+    hardware = FakeHardware(co=dict(BIOS_CO))
+    r = rig(tmp_path, hardware)
+    if why == "the CPU refused the write":
+        hardware.refuse = 2
+        r.start(config(), 1, 7, True)
+        r.run_until_rest(0.01)
+    else:
+        with monkeypatch.context() as patch:
+            killed_at_the_first_co_write(hardware, patch)
+            with pytest.raises(Killed):
+                r.start(config(), 1, 7, True)
+        r = rig(tmp_path, hardware, db=r.store.db)
+    hardware.co[0] = -15
+    r.resume(1)
+    assert (r.state.pause.reason, hardware.co[0]) == (PauseReason.OUTSIDE_WRITE, -15)
+    left = f"core 0 reads -15, was {BIOS_CO[0]}: {LEFT_AS_IT_IS}"
+    assert rows(r, "SELECT message FROM tuner_events WHERE severity='co_left'") == [{"message": left}]
+
+
+@pytest.mark.req("VERDICT.46", "VERDICT.48")
+@pytest.mark.parametrize("reads", [-15, 0], ids=["another program's value", "what the newer session left"])
+def test_an_older_session_goes_on_over_what_a_newer_one_left_and_pauses_for_another_program_s_value(tmp_path, reads):
+    hardware = FakeHardware()
+    older = rig(tmp_path, hardware)
+    older.start(config(), 1, 7, True)
+    one_test(older)
+    older.post(live.Abort())
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(AT_STOCK)
+    newer = rig(tmp_path, hardware, db=older.store.db)
+    newer.start(config(), 2, 7, True)
+    one_test(newer)
+    newer.post(live.Abort())
+    hardware.co[0] = reads
+    older = rig(tmp_path, hardware, db=older.store.db)
+    older.resume(1)
+    if reads:
+        assert (older.state.pause.reason, hardware.co[0]) == (PauseReason.OUTSIDE_WRITE, reads)
+    else:
+        assert (older.refused, older.state.lifecycle) == (None, Lifecycle.RUNNING)
+
+
+def aborted_over_a_full_database(tmp_path, monkeypatch) -> LiveRig:
+    """A session whose abort in a later boot sent its cores to stock while no database took it, resumed since."""
+    hardware = FakeHardware(co=dict(BIOS_SET))
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(BIOS_SET)
+    aborting = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as filling:
+        store_down(filling, aborting, EVERY_WRITE)
+        aborting.resume_for_abort(1, False)
+        aborting.post(live.Abort())
+    assert hardware.co == AT_STOCK
+    resumed = rig(tmp_path, hardware, db=r.store.db)
+    resumed.resume(1)
+    return resumed
+
+
+@pytest.mark.req("L18.c.marker.landed", "L24.tuned_bios")
+def test_the_stock_a_marker_held_is_stored_as_the_tuner_s_write_and_never_as_what_the_cores_booted_with(
+    tmp_path, monkeypatch
+):
+    r = aborted_over_a_full_database(tmp_path, monkeypatch)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    again = rig(tmp_path, r.hardware, db=r.store.db)
+    again.resume(1)
+    assert dict(again.state.base_co) == BIOS_SET
+    assert rows(again, "SELECT message FROM tuner_events WHERE severity='bios_co'") == []
+    one_test(again)
+    r.hardware.asleep_seconds = lambda: 60.0
+    r.hardware.co = dict(BIOS_SET)
+    stepped_until(again, lambda: again.worker is not None or again.at_rest())
+    assert again.state.pause is None
+
+
+@pytest.mark.req("L18.c.marker.landed", "L18.d.4.death")
+def test_a_crash_before_the_next_write_finds_the_cores_at_the_stock_the_marker_held(tmp_path, clock, monkeypatch):
+    r, hardware, _, _ = in_a_test_below_minus_1(tmp_path, clock, Stage.LIVE1)
+    r.worker.thread.join()
+    clock.advance(30)
+    paused_by_a_full_database(r, monkeypatch)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as patch:
+        killed_at_the_first_co_write(hardware, patch)
+        with pytest.raises(Killed):
+            again.resume(1)
+    assert r.store.marker_boot(1) == (None, False)
+    hardware.boot = "boot-b"
+    read, _, _ = resume_read(tmp_path, hardware, r.store.db, monkeypatch)
+    assert (dict(read.died_at), read.unowned_at_death) == ({core: 0 for core in hardware.co}, ())
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_core_a_failed_test_named_and_the_crash_convicted_is_backed_off_once():
+    s, world = resuming_from(Stage.STEADY, {})
+    crash = Evidence(1, False, None)
+    named = read_at_resume(s, world, crash, reported=replace(FAILED, named=(0, 1))).state
+    alone = read_at_resume(s, world, crash, reported=replace(FAILED, named=(1,))).state
+    assert named.core(1) == alone.core(1)
+    assert (named.core(0).fb, alone.core(0).fb) == (s.core(0).value, s.core(0).fb)
+
+
+@pytest.mark.req("L18.d.4.unstored", "L18.d.3.outside")
+def test_a_row_s_record_the_log_places_at_another_program_s_value_or_of_a_result_with_no_verdict_fails_nothing():
+    s, world = resuming_from(Stage.STEADY, {})
+    held = replace(FAILED, evidence=(Evidence(1, True),))
+    judged = read_at_resume(s, world, dirty_end=False, reported=held).state
+    theirs = read_at_resume(s, world, dirty_end=False, reported=held, theirs=(Evidence(1, True, -9),)).state
+    no_verdict = read_at_resume(s, world, dirty_end=False, reported=replace(held, group=Group.APPARATUS)).state
+    assert judged.core(1).fb == s.core(1).value
+    for left in (theirs, no_verdict):
+        assert (left.core(1).value, left.core(1).fb) == (s.core(1).value, s.core(1).fb)
+
+
+@dataclass
+class ACheckOfAnotherCore(FakeRunner):
+    """The first test of a stage passes while the kernel logs one corrected check of a core it does not test, which its
+    report holds as the live runner's would."""
+
+    stage: Stage = Stage.STEADY
+    core: int = 1
+    ticks: TickingClock | None = None
+    wait_s: float = 0.0
+    logged: bool = False
+
+    def run(self, spec, stop, sink=None):
+        report = super().run(spec, stop, sink)
+        if spec.stage is self.stage and spec.core != self.core and not self.logged:
+            self.ticks.advance(self.wait_s)
+            self.logged = True
+            self.hardware.machine_check(self.core, True)
+            report = replace(report, evidence=(Evidence(self.core, True),))
+        return replace(report, kernel_read_ns=time.monotonic_ns())
+
+
+def killed_before_the_state_that_judges_it(r, monkeypatch, once) -> None:
+    save = r.store.save
+
+    def dies(st, *args, **kwargs):
+        if once():
+            raise Killed
+        return save(st, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, "save", dies)
+        with pytest.raises(Killed):
+            stepped_until(r, r.at_rest)
+
+
+@pytest.mark.req("L18.d.4.unstored", "L18.d.3.charged")
+@pytest.mark.parametrize("reboot", [False, True], ids=["the same boot", "a clean restart"])
+def test_a_check_logged_while_the_next_core_is_tested_fails_the_value_its_own_core_ran_at(
+    tmp_path, clock, monkeypatch, reboot
+):
+    hardware = KernelLog()
+    runner = ACheckOfAnotherCore(hardware, stage=Stage.SEARCH, core=0, ticks=clock)
+    r = rig(tmp_path, hardware, runner)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    [ran] = [spec.value for spec in runner.seen if spec.core == 0]
+    killed_before_the_state_that_judges_it(r, monkeypatch, lambda: runner.logged)
+    if reboot:
+        hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(AT_STOCK)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert (again.state.pause, again.state.core(0).fb, again.state.incidents) == (None, ran, ())
+
+
+@pytest.mark.req("L18.d.4.unstored", "L18.d.3.batch")
+@pytest.mark.parametrize("log", ["read", "not readable", "still being written"])
+def test_a_check_at_stock_the_row_and_the_log_both_hold_is_one_incident_whenever_the_log_is_read(
+    tmp_path, clock, monkeypatch, log
+):
+    hardware = KernelLog()
+    runner = ACheckOfAnotherCore(hardware, ticks=clock, wait_s=700.0)
+    r = rig(tmp_path, hardware, runner)
+    r.start(config(), 1, 7, True)
+    killed_before_the_state_that_judges_it(r, monkeypatch, lambda: runner.logged)
+    kept = hardware.logged
+    if log == "not readable":
+        hardware.problem = "journalctl exited 1"
+    if log == "still being written":
+        hardware.unfinished_from_ns, hardware.logged = kept[-1][1] - 1_000, kept[:-1]
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    hardware.problem, hardware.unfinished_from_ns, hardware.logged = None, None, kept
+    one_test(again)
+    assert again.state.incidents == (Incident.STOCK_MACHINE_CHECK,)
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_check_at_stock_only_the_row_holds_of_a_boot_whose_log_is_never_read_again_counts(
+    tmp_path, clock, monkeypatch
+):
+    hardware = KernelLog()
+    runner = ACheckOfAnotherCore(hardware, ticks=clock, wait_s=700.0)
+    r = rig(tmp_path, hardware, runner)
+    r.start(config(), 1, 7, True)
+    killed_before_the_state_that_judges_it(r, monkeypatch, lambda: runner.logged)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(AT_STOCK)
+    hardware.problem = "journalctl exited 1"
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.resume(1)
+    assert again.state.incidents == (Incident.STOCK_MACHINE_CHECK,)
+
+
+def paused_before_a_reboot(tmp_path) -> tuple[FakeHardware, HistoryDB]:
+    hardware = FakeHardware(co=dict(BIOS_CO))
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    one_test(r)
+    r.post(PauseRequest())
+    r.run_until_rest(0.01)
+    hardware.boot, hardware.clean, hardware.co = "boot-b", True, dict(BIOS_CO)
+    return hardware, r.store.db
+
+
+@pytest.mark.req("VERDICT.46", "L18.c.marker")
+def test_a_core_the_marker_does_not_name_is_not_told_as_another_program_s(tmp_path, monkeypatch):
+    hardware, db = paused_before_a_reboot(tmp_path)
+    aborting = rig(tmp_path, hardware, db=db)
+    put_back = hardware.put_back_co
+    with monkeypatch.context() as filling:
+        store_down(filling, aborting, EVERY_WRITE)
+        filling.setattr(
+            hardware, "put_back_co", lambda core, value: "refused by the SMU" if core == 1 else put_back(core, value)
+        )
+        aborting.resume_for_abort(1, False)
+        aborting.post(live.Abort())
+    assert hardware.co == {0: 0, 1: -2, 8: 0}
+    again = rig(tmp_path, hardware, db=db)
+    again.resume(1)
+    assert (again.state.lifecycle, again.state.pause) == (Lifecycle.RUNNING, None)
+    assert rows(again, "SELECT id FROM tuner_events WHERE severity='co_left'") == []
+
+
+@pytest.mark.req("VERDICT.46", "L18.c.resume")
+def test_a_value_written_after_a_refused_resume_read_the_cores_is_not_written_over(tmp_path, monkeypatch):
+    hardware, db = paused_before_a_reboot(tmp_path)
+    r = rig(tmp_path, hardware, db=db)
+    with monkeypatch.context() as filling:
+        filling.setattr(r.store, "save", database_full)
+        r.resume(1)
+    assert "nothing was changed" in r.refused
+    hardware.co[0] = -15
+    r.resume(1)
+    assert (r.state.pause.reason, hardware.co[0]) == (PauseReason.OUTSIDE_WRITE, -15)
+
+
+@pytest.mark.req("L18.c.marker.landed")
+def test_the_marker_s_writes_are_stored_once_though_the_process_dies_before_the_marker_goes(tmp_path, monkeypatch):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    stepped_until(r, lambda: any(hardware.co.values()))
+    with monkeypatch.context() as patch:
+        patch.setattr(r.store, "save", database_full)
+        assert r.run_until_rest(0.01).pause.reason is PauseReason.DATABASE
+
+    def dies(*_):
+        raise Killed
+
+    second = rig(tmp_path, hardware, db=r.store.db)
+    with monkeypatch.context() as patch:
+        patch.setattr(second.store, "clear_marker", dies)
+        with pytest.raises(Killed):
+            second.resume(1)
+    marked = (marker_file(second)["mono_ns"],)
+    stored = rows(second, STOCK_WRITES, marked)
+    third = rig(tmp_path, hardware, db=r.store.db)
+    third.resume(1)
+    assert third.state.lifecycle is Lifecycle.RUNNING
+    assert stored != []
+    assert rows(third, STOCK_WRITES, marked) == stored
+
+
+@pytest.mark.req("L18.c.marker.unreadable")
+def test_a_validate_over_a_damaged_stock_marker_is_refused_naming_it_and_changes_nothing(tmp_path):
+    hardware = FakeHardware()
+    r = rig(tmp_path, hardware)
+    r.start(config(), 1, 7, True)
+    assert r.run_until_rest(0.01).lifecycle is Lifecycle.COMPLETED
+    marker = r.store.root / "stock-marker.json"
+    marker.write_text("{")
+    left = dict(hardware.co)
+    again = rig(tmp_path, hardware, db=r.store.db)
+    again.validate(1, True)
+    assert again.refused.startswith("session 1 is not validated, nothing was changed: ")
+    assert str(marker) in again.refused
+    assert (again.state.lifecycle, hardware.co, marker.read_text()) == (Lifecycle.IDLE, left, "{")
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_only_a_check_at_stock_waits_for_the_part_of_the_log_still_to_be_read():
+    s, world = resuming_from(Stage.STEADY, {1: 0})
+    held = replace(FAILED, group=Group.PASS, evidence=(Evidence(0, True), Evidence(1, True)))
+    now = read_at_resume(s, world, same_boot=True, reported=held).state
+    later = read_at_resume(s, world, same_boot=True, reported=held, log_due=True).state
+    assert (now.core(0).fb, later.core(0).fb) == (s.core(0).value, s.core(0).value)
+    assert (len(now.incidents), len(later.incidents)) == (len(s.incidents) + 1, len(s.incidents))

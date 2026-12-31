@@ -11,9 +11,11 @@ from dataclasses import replace
 import pytest
 
 from corecycler.history.db import (
+    CoRead,
     CoreResultRecord,
     EventRecord,
     HistoryDB,
+    NotOpenedError,
     RunRecord,
     TelemetrySample,
     TuningContextRecord,
@@ -281,6 +283,18 @@ class TestMaintenance:
         assert len(runs) == 1
         assert runs[0].cpu_model == "new"
 
+    @pytest.mark.req("T22.F19.used")
+    def test_the_newest_run_outlives_the_purge_since_it_names_the_bios_last_tested_under(self, db):
+        first, second = (
+            db.create_context(TuningContextRecord(created_at=f"2026-0{month}-01", bios_version=bios, co_hash=bios))
+            for month, bios in ((1, "1"), (3, "2"))
+        )
+        for started, context in (("2026-01-02", first), ("2026-03-02", second), ("2026-09-02", first)):
+            db.create_run(RunRecord(started_at=started, context_id=context))
+        assert db.purge_before("2026-12-01") == 2
+        assert [(run.started_at, run.context_id) for run in db.list_runs()] == [("2026-09-02", first)]
+        assert db.bios_by_last_use() == ["1", "2"]
+
     def test_an_older_database_moves_to_incremental_vacuum_and_gives_back_its_free_pages(self, tmp_path):
         path = tmp_path / "history.db"
         HistoryDB(path).close()
@@ -529,6 +543,46 @@ class TestMachineSessionMethods:
         db.journal_mark_survived(sid, boot_id="a")
         survived = dict(db._execute_raw("SELECT id, survived FROM tuner_co_journal").fetchall())
         assert survived == {landed: 0, refused: 0, other: 1}
+
+    @pytest.mark.req("L24.tuned_bios")
+    def test_the_cores_written_in_a_boot_are_those_of_every_session_s_journal_rows_of_that_boot(self, db):
+        fields = {"config_json": "{}", "bios_version": "B", "cpu_model": "C", "context_id": None}
+        one = db.next_tuner_session_id()
+        db.save_machine_session(one, status="aborted", machine_json="1", boot_id="a", **fields)
+        two = db.next_tuner_session_id()
+        db.save_machine_session(two, status="running", machine_json="1", boot_id="b", **fields)
+        db.journal_co_intent(one, 8, -3, False, boot_id="a", mono_ns=1)
+        db.journal_co_intent(one, 1, -3, False, boot_id="b", mono_ns=2)
+        db.journal_co_intent(two, 1, -4, False, boot_id="b", mono_ns=3)
+        db.journal_co_intent(two, 0, -2, False, boot_id="b", mono_ns=None)
+        written = [tuple(db.first_co_writes(boot)) for boot in ("a", "b", "c")]
+        assert written == [(8,), (0, 1), ()]
+
+    @pytest.mark.req("L18.c.unwritable")
+    def test_the_database_says_why_it_takes_no_write_only_while_another_writer_holds_it(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("corecycler.history.db._SECOND_WRITER_WAIT_S", 0.1)
+        own = HistoryDB(tmp_path / "history.db")
+        other = sqlite3.connect(tmp_path / "history.db", autocommit=True)
+        try:
+            free = own.write_refusal()
+            other.execute("BEGIN IMMEDIATE")
+            held = own.write_refusal()
+            other.execute("ROLLBACK")
+            assert (free, held, own.write_refusal()) == (None, "database is locked", None)
+        finally:
+            other.close()
+            own.close()
+
+    @pytest.mark.req("L18.c.unwritable")
+    def test_the_database_asks_whether_it_takes_writes_with_a_write_that_reaches_its_log(self, tmp_path):
+        own = HistoryDB(tmp_path / "history.db")
+        try:
+            own._execute_raw("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            log = tmp_path / "history.db-wal"
+            emptied = log.stat().st_size
+            assert (own.write_refusal(), emptied) == (None, 0) and log.stat().st_size > 0
+        finally:
+            own.close()
 
     def test_a_kernel_read_point_lives_only_as_long_as_its_boot(self, db):
         sid = db.next_tuner_session_id()
@@ -1108,7 +1162,7 @@ def test_a_schema_32_database_gains_the_co_reads_table_and_keeps_each_read_with_
             cpu_model="",
             context_id=None,
         )
-        db.insert_co_reads(7, "b", 1_000, ((0, -3), (1, None)))
+        db.insert_co_entries(7, "b", [CoRead(0, -3, 1_000)])
         assert [(row.core_id, row.value, row.mono_ns, row.confirmed) for row in db.co_reads("b")] == [
             (0, -3, 1_000, True)
         ]
@@ -1157,7 +1211,7 @@ class TestMigrationAtomicity:
         conn.close()
         monkeypatch.setitem(HistoryDB._MIGRATIONS, HistoryDB.SCHEMA_VERSION, migration)
 
-        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+        with pytest.raises(NotOpenedError, match="no such function"):
             HistoryDB(path)
 
         conn = sqlite3.connect(path)
@@ -1172,7 +1226,7 @@ class TestMigrationAtomicity:
         complete = HistoryDB._DDL_FRESH
         monkeypatch.setattr(HistoryDB, "_DDL_FRESH", complete + "\nSELECT no_such_function();")
 
-        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+        with pytest.raises(NotOpenedError, match="no such function"):
             HistoryDB(path)
 
         conn = sqlite3.connect(path)
@@ -1517,6 +1571,118 @@ class TestAdoptLegacyRootDb:
             assert not root_path.with_name("root.db-shm").exists()
         finally:
             dest.close()
+
+    @pytest.mark.req("DB.adopt")
+    @pytest.mark.parametrize("left", ["a run", "a session"])
+    def test_a_root_history_that_stays_where_it_was_is_copied_once(self, tmp_path, left):
+        from unittest.mock import patch
+
+        root_path = tmp_path / "root.db"
+        src = HistoryDB(root_path)
+        if left == "a run":
+            src.create_run(RunRecord(cpu_model="legacy-root"))
+        else:
+            src.save_machine_session(
+                1,
+                status="completed",
+                config_json="{}",
+                machine_json="{}",
+                boot_id="b",
+                bios_version="b",
+                cpu_model="c",
+                context_id=None,
+            )
+        src.close()
+        dest = HistoryDB(tmp_path / "user.db")
+        try:
+            dest.create_run(RunRecord(cpu_model="own"))
+            for _ in range(2):
+                with patch("pathlib.Path.replace", side_effect=OSError("read-only")), pytest.raises(OSError):
+                    self._adopt(dest, root_path)
+            assert self._adopt(dest, root_path) == {"contexts": 0, "runs": 0, "tuner_sessions": 0}
+            assert not root_path.exists()
+            held = (len(dest.list_runs()), len(dest.list_machine_sessions()))
+            assert held == ((2, 0) if left == "a run" else (1, 1))
+        finally:
+            dest.close()
+
+    @pytest.mark.req("DB.adopt")
+    def test_what_a_root_history_gained_since_it_was_copied_by_hand_is_copied_and_nothing_twice(self, tmp_path):
+        root_path = tmp_path / "root.db"
+        session = {"config_json": "{}", "machine_json": "{}", "bios_version": "b", "cpu_model": "c", "context_id": None}
+
+        def a_run(src, model):
+            run = src.create_run(RunRecord(cpu_model=model, started_at=f"2026-12-0{len(model)}T00:00:00+00:00"))
+            src.insert_core_result(CoreResultRecord(run_id=run, core_id=len(model), passed=True))
+            return run
+
+        def a_session(src, sid, status):
+            src.save_machine_session(sid, status=status, boot_id="b", **session)
+            src.journal_co_intent(sid, sid, -5, True, boot_id="b", mono_ns=sid)
+
+        src = HistoryDB(root_path)
+        first = a_run(src, "one")
+        a_session(src, 1, "completed")
+        src.close()
+        dest = HistoryDB(tmp_path / "user.db")
+        dest.create_run(RunRecord(cpu_model="own"))
+        assert dest.merge_from(root_path)["runs"] == 1
+
+        src = HistoryDB(root_path)
+        a_run(src, "three")
+        a_session(src, 2, "paused")
+        src.link_session(2, 1, "restart")
+        logged = "INSERT INTO tuner_test_log (session_id, core_id, offset_tested, phase, passed, run_id, tested_at)"
+        src._execute_raw(f"{logged} VALUES (2, 0, 0, 'search', 1, {first}, 'now')")
+        src.close()
+        try:
+            assert self._adopt(dest, root_path) == {"contexts": 0, "runs": 1, "tuner_sessions": 1}
+            here = {run.cpu_model: run.id for run in dest.list_runs()}
+            assert sorted(here) == ["one", "own", "three"]
+            results = [(run, core) for run in here.values() for core in (r.core_id for r in dest.get_core_results(run))]
+            assert sorted(results) == sorted([(here["one"], 3), (here["three"], 5)])
+            sessions = dest._execute_raw("SELECT id, status, parent_session_id FROM tuner_sessions ORDER BY id")
+            assert [tuple(row) for row in sessions] == [(1, "completed", None), (2, "paused", 1)]
+            journal = dest._execute_raw("SELECT session_id, core_id FROM tuner_co_journal ORDER BY id").fetchall()
+            assert [tuple(row) for row in journal] == [(1, 1), (2, 2)]
+            linked = dest._execute_raw("SELECT session_id, run_id FROM tuner_test_log").fetchall()
+            assert [tuple(row) for row in linked] == [(2, here["one"])]
+        finally:
+            dest.close()
+
+
+@pytest.mark.req("L18.d.4.1")
+@pytest.mark.parametrize(
+    ("began", "wrote_at", "taken"),
+    [(200, 100, False), (200, 300, True), (None, 100, True), (200, None, True)],
+    ids=[
+        "written before this session's first read",
+        "written after this session's first read",
+        "this session never read in the boot",
+        "written at no known time",
+    ],
+)
+def test_a_write_of_another_session_in_a_boot_this_one_wrote_nothing_in_is_later_only_after_this_one_began(
+    db, began, wrote_at, taken
+):
+    for session in (1, 2):
+        db.save_machine_session(
+            session,
+            status="paused",
+            config_json="{}",
+            machine_json="{}",
+            boot_id="b",
+            bios_version="b",
+            cpu_model="c",
+            context_id=None,
+        )
+    if began is not None:
+        db.insert_co_entries(2, "b", [CoRead(0, 0, began)])
+    elsewhere = db.journal_co_intent(1, 0, -4, False, boot_id="another boot", mono_ns=900)
+    written = db.journal_co_intent(1, 0, -5, False, boot_id="b", mono_ns=wrote_at)
+    found = db.journal_taken_over(2, "b")
+    assert elsewhere != written
+    assert (None if found is None else found.id) == (written if taken else None)
 
 
 class TestPeakClocks:

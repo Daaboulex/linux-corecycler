@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from corecycler.gui.style import theme
+from corecycler.gui.style import theme, wear
 from corecycler.gui.widgets.charts import LiveChart
 from corecycler.gui.widgets.core_grid import ccd_groups
 from corecycler.monitor.frequency import fastest, read_max_frequency
@@ -113,14 +113,14 @@ class CoreFreqBar(QWidget):
             else:
                 stretch_color = theme.COLOR_MUTED_DARK
         else:
-            stretch_str = " " * len(f"S:{0:4.1f}%")  # equivalent-mutant: the sample digit does not change the width
+            stretch_str = " " * len(f"S:{0:4.1f}%")  # equivalent-mutant(change constant): any digit is as wide
             stretch_color = theme.COLOR_MUTED_DARK
 
         if self._core_watts is not None:
             watts_str = f"{self._core_watts:5.1f}W"
             watts_color = theme.COLOR_WARN_SOFT
         else:
-            watts_str = " " * len(f"{0:5.1f}W")  # equivalent-mutant: the sample digit does not change the width
+            watts_str = " " * len(f"{0:5.1f}W")  # equivalent-mutant(change constant): any digit is as wide
             watts_color = theme.COLOR_MUTED_DARK
 
         if self._temp is not None:
@@ -158,7 +158,7 @@ class CoreFreqBar(QWidget):
         painter.drawText(4, 0, label_w - 4, h, Qt.AlignmentFlag.AlignVCenter, self._label)
 
         bar_x = label_w
-        text_columns_w = 260  # equivalent-mutant: a pixel either way keeps every column inside the bar
+        text_columns_w = 260  # equivalent-mutant(change constant): a pixel either way keeps every column inside the bar
         bar_w = w - label_w - text_columns_w
         if bar_w > 0 and self._max_freq > 0:
             fill_ratio = self._fill_ratio()
@@ -224,9 +224,7 @@ class MonitorTab(QWidget):
 
     _NORMAL_STYLE = "font: bold 11px monospace; padding: 2px;"
 
-    @staticmethod
-    def _stale_style() -> str:
-        return f"font: bold 11px monospace; padding: 2px; color: {theme.COLOR_MUTED_DARK};"
+    _STALE_STYLE = f"{_NORMAL_STYLE} color: $COLOR_MUTED_DARK;"
 
     def __init__(self, sensors: Sensors, power_available: bool, topology=None, smu=None) -> None:
         super().__init__()
@@ -236,6 +234,7 @@ class MonitorTab(QWidget):
         self._per_core_bars: dict[int, CoreFreqBar] = {}
         self._per_core_visible = False
         self._last_read: dict[QLabel, str] = {}
+        self._shows_hottest = not self._sensors.has_tctl()
 
         self._setup_ui()
 
@@ -259,7 +258,7 @@ class MonitorTab(QWidget):
         values_layout = QGridLayout(values_group)
         values_layout.setContentsMargins(4, 4, 4, 4)
 
-        self._tctl_label = QLabel("Tctl: --°C")
+        self._tctl_label = QLabel(f"{self._temperature_name()}: --°C")
         self._ccd_temp_labels: dict[int, QLabel] = {}
         self._vcore_label = QLabel("Vcore: --V")
         self._power_label = QLabel("Package: --W")
@@ -276,10 +275,10 @@ class MonitorTab(QWidget):
             self._max_freq_label,
         ]
         for i, label in enumerate(row0_labels):
-            label.setStyleSheet("font: bold 11px monospace; padding: 2px;")
+            wear(label, "font: bold 11px monospace; padding: 2px;")
             values_layout.addWidget(label, 0, i)
         for i, label in enumerate((self._ppt_label, self._tdc_label, self._edc_label)):
-            label.setStyleSheet("font: bold 11px monospace; padding: 2px;")
+            wear(label, "font: bold 11px monospace; padding: 2px;")
             values_layout.addWidget(label, 2, i)
 
         top_bar.addWidget(values_group, 1)
@@ -287,10 +286,11 @@ class MonitorTab(QWidget):
         self._toggle_btn = QPushButton("Per-Core View")
         self._toggle_btn.setCheckable(True)
         self._toggle_btn.setFixedSize(110, 36)
-        self._toggle_btn.setStyleSheet(
+        wear(
+            self._toggle_btn,
             "QPushButton { padding: 6px; } "
-            f"QPushButton:checked {{ background: {theme.BG_SELECTED}; "
-            f"color: {theme.COLOR_ON_SELECTED}; border: 1px solid {theme.COLOR_ACTIVE}; }}"
+            "QPushButton:checked { background: $BG_SELECTED; color: $COLOR_ON_SELECTED; "
+            "border: 1px solid $COLOR_ACTIVE; }",
         )
         self._toggle_btn.toggled.connect(self._toggle_view)
         top_bar.addWidget(self._toggle_btn)
@@ -315,9 +315,10 @@ class MonitorTab(QWidget):
         layout.addWidget(self._charts_widget)
 
         self._per_core_scroll = QScrollArea()
+        self._per_core_scroll.setAccessibleName("Frequency per core")
         self._per_core_scroll.setWidgetResizable(True)
         self._per_core_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._per_core_scroll.setStyleSheet("QScrollArea { border: none; }")
+        wear(self._per_core_scroll, "QScrollArea { border: none; }")
 
         per_core_container = QWidget()
         self._per_core_layout = QVBoxLayout(per_core_container)
@@ -348,7 +349,7 @@ class MonitorTab(QWidget):
                 vcache_str = " (V-Cache)" if any(c.has_vcache for c in cores) else ""
                 header = QLabel(f"{heading}{vcache_str}")
                 header.setFont(QFont("monospace", 8, QFont.Weight.Bold))
-                header.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM}; padding: 1px 4px;")
+                wear(header, "color: $COLOR_TEXT_DIM; padding: 1px 4px;")
                 header.setFixedHeight(16)
                 self._per_core_layout.addWidget(header)
 
@@ -371,13 +372,17 @@ class MonitorTab(QWidget):
         self._per_core_scroll.setVisible(checked)
         self._toggle_btn.setText("Package View" if checked else "Per-Core View")
 
+    def _temperature_name(self) -> str:
+        """Tctl, or the hottest input on a CPU whose driver labels none Tctl: no other input is shown under its name."""
+        return "Hottest" if self._shows_hottest else "Tctl"
+
     def _show_read(self, label: QLabel, text: str | None) -> None:
         if text is not None:
             self._last_read[label] = text
-            label.setStyleSheet(self._NORMAL_STYLE)
+            wear(label, self._NORMAL_STYLE)
             label.setText(text)
         elif label in self._last_read:
-            label.setStyleSheet(self._stale_style())
+            wear(label, self._STALE_STYLE)
             label.setText(self._last_read[label] + STALE)
 
     def on_tick(self, tick: Tick) -> None:
@@ -392,13 +397,12 @@ class MonitorTab(QWidget):
             current_max = getattr(self, "_max_core_freq", 6000)
             if max_freq > current_max:
                 self._max_core_freq = max_freq
-                self._freq_chart.max_val = max_freq * 1.1
         self._freq_chart.add_value(max(freqs.values()) if freqs else None)
 
         sensed = tick.sensed
-        tctl = sensed.tctl
-        self._show_read(self._tctl_label, None if tctl is None else f"Tctl: {tctl:.1f}°C")
-        self._temp_chart.add_value(tctl)
+        cpu = sensed.hottest if self._shows_hottest else sensed.tctl
+        self._show_read(self._tctl_label, None if cpu is None else f"{self._temperature_name()}: {cpu:.1f}°C")
+        self._temp_chart.add_value(cpu)
         ccd_of = physical_ccds(self._smu, self._topology) if self._topology else {}
         for ccd_idx, temp in sensed.tccd:
             if temp is None:
@@ -407,7 +411,6 @@ class MonitorTab(QWidget):
                 continue
             if ccd_idx not in self._ccd_temp_labels:
                 label = QLabel()
-                label.setStyleSheet("font: bold 11px monospace; padding: 2px;")
                 values_group = self._tctl_label.parent()
                 if values_group:
                     gl = values_group.layout()

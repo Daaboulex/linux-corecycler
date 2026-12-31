@@ -50,12 +50,13 @@
                   fileset = pkgs.lib.fileset.unions [
                     ./pyproject.toml
                     ./README.md
+                    ./LICENSE
                     ./src
                     ./tests
                     ./scripts
                     ./assets
-                    ./docs/controls.md
-                    ./nix/module.nix
+                    ./docs
+                    ./nix
                   ];
                 };
 
@@ -83,7 +84,7 @@
                 '';
                 checkPhase = ''
                   runHook preCheck
-                  python scripts/fit.py -- -m "not slow" -p no:cacheprovider \
+                  python scripts/fit.py -- -m "not slow" \
                     --cov=corecycler --cov-report=term-missing --cov-fail-under=100
                   runHook postCheck
                 '';
@@ -240,6 +241,26 @@
                 ];
               }).config;
             failedAssertions = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
+            moduleCheck =
+              config:
+              inputs.std.lib.nixosModuleCheck {
+                inherit (inputs) nixpkgs;
+                inherit system;
+                module = import ./nix/module.nix { inherit (inputs) self; };
+                config = {
+                  imports = [ config ];
+                  nixpkgs.config.allowUnfree = true;
+                  services.corecycler = {
+                    enable = true;
+                    deviceAccessUser = "corecycler-test";
+                  };
+                  users.users.corecycler-test = {
+                    isSystemUser = true;
+                    group = "corecycler-test";
+                  };
+                  users.groups.corecycler-test = { };
+                };
+              };
           in
           {
             packages.default = b.default;
@@ -286,7 +307,7 @@
                 pname = "corecycler-walk";
                 checkPhase = ''
                   runHook preCheck
-                  python scripts/fit.py -- -m "not slow" -p no:cacheprovider tests/test_tuner_futures.py \
+                  python scripts/fit.py -- -m "not slow" tests/test_tuner_futures.py \
                     --cov --cov-config=tests/walk-coverage.toml --cov-report=term-missing
                   runHook postCheck
                 '';
@@ -298,9 +319,9 @@
                   runHook preCheck
                   export CELL_PROBE_TOKEN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
                   probe=tests/fixtures/cell_probe.py
-                  python scripts/fit.py -- -q -p no:cacheprovider -k "not spins" "$probe"
+                  python scripts/fit.py -- -q -k "not spins" "$probe"
                   python "$probe"
-                  if python scripts/fit.py --timeout 20 -- -q -p no:cacheprovider -k spins "$probe" > spun.log 2>&1; then
+                  if python scripts/fit.py --timeout 20 --most 1 -- -q -k spins "$probe" > spun.log 2>&1; then
                     echo "a step that spins past its time passed" >&2
                     exit 1
                   fi
@@ -324,21 +345,30 @@
                 touch $out
               '';
 
-              module-eval-nixos = inputs.std.lib.nixosModuleCheck {
-                inherit (inputs) nixpkgs;
-                inherit system;
-                module = import ./nix/module.nix { inherit (inputs) self; };
-                config = {
-                  nixpkgs.config.allowUnfree = true;
-                  services.corecycler = {
-                    enable = true;
-                    deviceAccessUser = "corecycler-test";
-                  };
-                  users.users.corecycler-test = {
-                    isSystemUser = true;
-                    group = "corecycler-test";
-                  };
-                  users.groups.corecycler-test = { };
+              # why: nct6687 refuses a loaded nct6683, so the two are turned on in two checks
+              module-eval-nixos = moduleCheck { hardware.corecycler.nct6683.enable = true; };
+
+              module-eval-every-other-option = moduleCheck {
+                # why: mprime and y-cruncher exist for x86_64 only, whichever system evaluates this
+                nixpkgs.hostPlatform = "x86_64-linux";
+                services.corecycler = {
+                  cpuid = true;
+                  unfreeBackends = true;
+                  autoResume.enable = true;
+                  hangReset.enable = true;
+                };
+                hardware.corecycler = {
+                  ryzenSmu.enable = true;
+                  zenpower.enable = true;
+                  asusEcSensors.enable = true;
+                  nct6687.enable = true;
+                  it87.enable = true;
+                  nct6775.enable = true;
+                  coretemp.enable = true;
+                  spd5118.enable = true;
+                  asusWmiSensors.enable = true;
+                  gigabyteWmi.enable = true;
+                  drivetemp.enable = true;
                 };
               };
 

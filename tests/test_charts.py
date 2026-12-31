@@ -9,6 +9,8 @@ import pytest
 if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
+from corecycler.gui.style import theme
+
 
 def _chart(**kw):
     from PySide6.QtWidgets import QApplication
@@ -28,6 +30,17 @@ class TestLiveChart:
         assert c.heading() == "Tctl: 61.0 C"
         c.add_value(None)
         assert (c.heading(), list(c._data)) == ("Tctl: -- C", [61.0])
+
+    @pytest.mark.req("T22.monitor.charts")
+    def test_the_name_and_the_reading_are_written_above_the_line(self):
+        def above(chart):
+            chart.resize(200, 100)
+            return chart.grab().toImage().copy(0, 0, 200, 18)
+
+        unread, read = _chart(title="Tctl", unit="C"), _chart(title="Tctl", unit="C")
+        read.add_value(61.0)
+        assert above(unread) != above(_chart(title="Vcore", unit="C"))
+        assert above(unread) != above(read)
 
     def test_add_value_tracks_current(self):
         c = _chart(title="Freq", unit="MHz", min_val=0, max_val=6000)
@@ -49,6 +62,52 @@ class TestLiveChart:
         c.clear()
         assert not c._data
         assert c.heading().endswith(": -- ")
+
+    @pytest.mark.req("T22.monitor.charts")
+    def test_a_value_outside_the_scale_widens_it_while_it_is_in_view(self):
+        from corecycler.gui.widgets.charts import MAX_POINTS
+
+        c = _chart(min_val=0.5, max_val=250)
+        assert c.scale() == (0.5, 250)
+        c.add_value(0.2)
+        c.add_value(312.0)
+        assert c.scale() == (0.2, 312.0)
+        for _ in range(MAX_POINTS - 1):
+            c.add_value(100.0)
+        assert c.scale() == (0.5, 312.0)
+        c.add_value(100.0)
+        assert c.scale() == (0.5, 250)
+
+    @pytest.mark.req("T22.monitor.charts")
+    def test_the_line_is_drawn_on_the_widened_scale_never_flat_on_the_edge(self):
+        def drawn(low, high):
+            c = _chart(min_val=low, max_val=high)
+            c.resize(200, 100)
+            for value in (-8.0, 260.0, 312.0, 290.0):
+                c.add_value(value)
+            return c.grab().toImage()
+
+        assert drawn(0, 250) == drawn(-8.0, 312.0)
+        assert drawn(0, 250) != drawn(-8.0, 400.0)
+
+    @pytest.mark.req("T22.monitor.charts")
+    def test_the_line_runs_from_the_bottom_at_the_lowest_value_to_the_top_at_the_highest(self):
+        from PySide6.QtGui import QColor
+
+        c = _chart(min_val=40, max_val=60)
+        c.resize(200, 100)
+        for value in (40, 60):
+            c.add_value(value)
+        shot, line = c.grab().toImage(), QColor(theme.CHART_FREQ)
+
+        def height(x):
+            def unlike(y):
+                seen = shot.pixelColor(x, y)
+                return sum(abs(a - b) for a, b in zip(seen.getRgb(), line.getRgb(), strict=True))
+
+            return min(range(shot.height()), key=unlike)
+
+        assert [height(x) for x in (10, 100, 190)] == [pytest.approx(y, abs=3) for y in (93, 58, 22)]
 
     def test_paint_empty_does_not_crash(self):
         c = _chart()

@@ -42,6 +42,10 @@ class LiveChart(QWidget):
         self._current = value
         self.update()
 
+    def scale(self) -> tuple[float, float]:
+        """The range the chart spans: its own, widened by every value in view."""
+        return min((self.min_val, *self._data)), max((self.max_val, *self._data))
+
     def heading(self) -> str:
         current = "--" if self._current is None else f"{self._current:.1f}"
         return f"{self.title}: {current} {self.unit}"
@@ -72,7 +76,8 @@ class LiveChart(QWidget):
 
         painter.setPen(QColor(theme.COLOR_TEXT_BRIGHT))
         painter.setFont(QFont("monospace", 8))
-        painter.drawText(margin_left + 2, 14, self.heading())  # equivalent-mutant: a pixel off is unseen
+        beside, baseline = margin_left + 2, 14  # equivalent-mutant(change constant, swap arithmetic): a pixel off
+        painter.drawText(beside, baseline, self.heading())
 
         if not self._data or chart_h <= 0 or chart_w <= 0:
             painter.end()
@@ -80,7 +85,8 @@ class LiveChart(QWidget):
 
         data = list(self._data)
         n = len(data)
-        val_range = self.max_val - self.min_val
+        low, high = self.scale()
+        val_range = high - low
         if val_range <= 0:
             val_range = 1
 
@@ -88,8 +94,7 @@ class LiveChart(QWidget):
         last_x = margin_left
         for i, val in enumerate(data):
             x = margin_left + (i / max(n - 1, 1)) * chart_w
-            y = margin_top + (1.0 - (val - self.min_val) / val_range) * chart_h
-            y = max(margin_top, min(margin_top + chart_h, y))
+            y = margin_top + (1.0 - (val - low) / val_range) * chart_h
             if i == 0:
                 path.moveTo(x, y)
             else:

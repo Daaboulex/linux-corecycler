@@ -19,6 +19,7 @@ from corecycler.smu.commands import (
     encode_co_arg,
     encode_pbo_limit_arg,
     get_commands,
+    named_tjmax_c,
     tjmax_c,
 )
 
@@ -448,3 +449,11 @@ class TestTjmax:
     )
     def test_an_unknown_model_gets_the_lowest_tjmax_any_known_model_has(self, model_name):
         assert tjmax_c(model_name) == min(TJMAX_C.values()) == 89.0
+        assert named_tjmax_c(model_name) is None
+
+    @pytest.mark.req("UI5.tjmax")
+    def test_only_a_model_the_table_names_has_a_tjmax_of_its_own(self):
+        assert named_tjmax_c("AMD Ryzen 7 7800X3D 8-Core Processor") == 89.0
+        assert named_tjmax_c("AMD Ryzen Threadripper PRO 3995WX 64-Cores") == 90.0
+        assert named_tjmax_c("AMD Ryzen 9 9950X3D 16-Core Processor") == 95.0
+        assert named_tjmax_c("Intel(R) Core(TM) i9-13900K") is None

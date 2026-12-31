@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -15,11 +16,11 @@ from typing import TYPE_CHECKING
 from corecycler.config import tools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from corecycler.config.tools import Resolution
     from corecycler.history.db import HistoryDB
-    from corecycler.tuner.machine.types import CoreRecord
+    from corecycler.tuner.machine.types import CoreRecord, Split
 
 EXIT_COMPLETED = 0
 EXIT_PAUSED = 3
@@ -41,12 +42,12 @@ EXIT_MEANINGS = {
     EXIT_LOCKED: "another CO writer holds the lock",
     EXIT_VALIDATION_ABORTED: "validation aborted; the session stays completed",
     EXIT_ABORTED_UNREAD: "aborted unread; the session could not be read, and the log says what became of the CO",
-    EXIT_ASKS: "waits for your OK at Start: run again with --acknowledge",
+    EXIT_ASKS: "waits for your OK: run again with --acknowledge",
     EXIT_SIGNAL: "stopped by a signal; every owned core is sent back to its baseline",
 }
 
 SESSION_COMMANDS = ("resume", "validate", "continue", "restart", "abort")
-COMMANDS = ("doctor", "status", "shaper", "margins", "tune", "hang-watch", *SESSION_COMMANDS)
+COMMANDS = ("doctor", "status", "shaper", "margins", "split", "compare", "tune", "hang-watch", *SESSION_COMMANDS)
 
 SYSRQ_TRIGGER = Path("/proc/sysrq-trigger")
 HANG_STALE_S = 120.0
@@ -67,13 +68,30 @@ corecycler headless commands:
                                    that passed above the shallowest that failed in the
                                    session's single-core tests; refused for a session
                                    that ran with a Curve Shaper other than 0
+  corecycler split SESSION_ID      from a completed session run with the Curve Shaper at
+                                   0, the CO per core and the one value Max takes at 50C,
+                                   bound by the core whose single-core limit lies closest
+                                   to its CO; printed, never written
+  corecycler compare FILE...       read memory comparison records, one JSON object per
+                                   file, and print the inventory, each run that earns
+                                   no credit with its reasons, and whether the plan's
+                                   candidate measured better than its baseline; reads
+                                   no hardware, changes nothing
   corecycler tune OPTIONS          start a new tuning session from --config FILE, a whole
                                    configuration as JSON, or from --cores 0,1,... with
                                    --max-offset N, --k1 N, --k2 N and --wait-between-cores S
-                                   where the defaults do not fit
+                                   where the defaults do not fit; --both SESSION_ID starts
+                                   Both mode on that completed CO session's split, proving
+                                   its CO and Curve Shaper together, never applied at boot;
+                                   with --simulate the new session is walked through and
+                                   no CO is written: its records go to a temporary folder
+                                   that is deleted, and every line says simulated
   corecycler resume SESSION_ID     resume a paused, interrupted or aborted session; a
-                                   quarantined one only with --reengage, each core from
-                                   its last proven value or from stock
+                                   quarantined one only with --reengage: a core proven at
+                                   a value that survived keeps it, every other core proves
+                                   again three steps behind its last survived value, or
+                                   from stock; a core another program wrote is written
+                                   again only with --take-back
   corecycler resume --interrupted  resume the one session a crash left running, from the
                                    default database; none is no failure, two or more
                                    are refused; takes no other argument
@@ -97,6 +115,7 @@ corecycler headless commands:
 
 tune and restart print what they would start over, a CO or Curve Shaper already
 set or a setup changed since the last session, and start once given --acknowledge.
+continue asks the same way before it writes a core another program wrote.
 Every tuning command but resume --interrupted takes --db FILE and
 --state-dir DIR; one runs at a time.
 
@@ -106,8 +125,35 @@ Running the binary with no command opens the GUI.
 """
 
 
+@contextlib.contextmanager
+def history(db: HistoryDB | None) -> Iterator[HistoryDB]:
+    from corecycler.history.db import HistoryDB
+
+    if db is not None:
+        yield db
+        return
+    with contextlib.closing(HistoryDB()) as own:
+        yield own
+
+
 def cli_main(argv: list[str]) -> int:
+    from corecycler.history.db import NotOpenedError
+
     command, rest = argv[0], argv[1:]
+    try:
+        return _dispatch(command, rest)
+    except NotOpenedError as exc:
+        print(f"corecycler {command}: the database could not be opened: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+def _dispatch(command: str, rest: list[str]) -> int:
+    if "-h" in rest or "--help" in rest:
+        print(USAGE)
+        return EXIT_COMPLETED
+    if command in ("doctor", "status") and rest:
+        print(f"corecycler {command}: takes no argument: {' '.join(rest)}", file=sys.stderr)
+        return EXIT_REFUSED
     if command == "doctor":
         return cmd_doctor()
     if command == "status":
@@ -116,20 +162,26 @@ def cli_main(argv: list[str]) -> int:
         return cmd_shaper(rest)
     if command == "margins":
         return cmd_margins(rest)
+    if command == "split":
+        return cmd_split(rest)
+    if command == "compare":
+        return cmd_compare(rest)
     if command == "tune":
-        return drive(["--start", "--write", *rest])
+        return drive(["--start", *([] if "--simulate" in rest else ["--write"]), *rest])
     if command == "hang-watch":
         return cmd_hang_watch(rest)
     if command in SESSION_COMMANDS:
         return cmd_session(command, rest)
-    print(USAGE, file=sys.stderr)
+    known = f"The commands are {', '.join(COMMANDS)}. corecycler --help says what each does."
+    print(f"corecycler: unknown command: {command}\n{known}", file=sys.stderr)
     return EXIT_REFUSED
 
 
 def drive(argv: list[str]) -> int:
     from corecycler.tuner.live_hw import main
 
-    return main(argv)
+    command = "tune" if argv[0] == "--start" else argv[0].removeprefix("--")
+    return main(argv, f"corecycler {command}")
 
 
 def seconds(text: str) -> float:
@@ -146,13 +198,13 @@ def cmd_hang_watch(rest: list[str]) -> int:
     from corecycler.config.paths import heartbeat_path, invoking_uid
     from corecycler.smu.writer_lock import process_state
 
-    parser = argparse.ArgumentParser(prog="corecycler hang-watch")
+    parser = argparse.ArgumentParser(prog="corecycler hang-watch", usage="corecycler --help")
     parser.add_argument("--stale-after", type=seconds, default=HANG_STALE_S)
     parser.add_argument("--every", type=seconds, default=HANG_EVERY_S)
     try:
         args = parser.parse_args(rest)
-    except SystemExit as refused:
-        return EXIT_REFUSED if refused.code else EXIT_COMPLETED
+    except SystemExit:
+        return EXIT_REFUSED
     hang_watch(
         heartbeat_path(invoking_uid()),
         args.stale_after,
@@ -413,7 +465,7 @@ def cmd_shaper(rest: list[str]) -> int:
     if rest and (rest[0] != "--set" or len(rest) != 6):
         print("corecycler shaper: --set takes five bands, Min Low Medium High Max, like 0/0/0", file=sys.stderr)
         return EXIT_REFUSED
-    smu = build_smu(detect_topology())
+    smu = build_smu(detect_topology(), writes=bool(rest))
     if smu is None:
         print("corecycler shaper: the SMU or its core map is unavailable", file=sys.stderr)
         return EXIT_REFUSED
@@ -421,7 +473,8 @@ def cmd_shaper(rest: list[str]) -> int:
         try:
             bands = tuple(tuple(int(margin) for margin in band.split("/")) for band in rest[1:])
             with co_writer():
-                problem = smu.set_curve_shaper(bands)
+                sent_back = not any(margin for band in bands for margin in band)
+                problem = smu.put_back_curve_shaper(bands) if sent_back else smu.set_curve_shaper(bands)
         except WriterBusy as e:
             print(f"corecycler shaper: {e}", file=sys.stderr)
             return EXIT_LOCKED
@@ -436,16 +489,14 @@ def cmd_shaper(rest: list[str]) -> int:
 
 
 def cmd_margins(rest: list[str], db: HistoryDB | None = None) -> int:
-    from corecycler.history.db import HistoryDB
     from corecycler.tuner.live import UnreadableEvidenceError, load_stored, margins
-    from corecycler.tuner.live_hw import shaper_at_zero
+    from corecycler.tuner.wording import shaper_at_zero
 
     if len(rest) != 1 or not rest[0].isdigit():
         print("corecycler margins: needs one SESSION_ID; corecycler status lists them", file=sys.stderr)
         return EXIT_REFUSED
     session_id = int(rest[0])
-    own = HistoryDB() if db is None else db
-    try:
+    with history(db) as own:
         loaded, unread = load_stored(own, session_id)
         if loaded is None:
             print(f"corecycler margins: {unread or f'session {session_id} is not stored'}", file=sys.stderr)
@@ -459,13 +510,11 @@ def cmd_margins(rest: list[str], db: HistoryDB | None = None) -> int:
                 file=sys.stderr,
             )
             return EXIT_REFUSED
-        found = margins(own.list_tuner_tests(session_id))
-    except UnreadableEvidenceError as exc:
-        print(f"corecycler margins: session {session_id} could not be read: {exc}", file=sys.stderr)
-        return EXIT_REFUSED
-    finally:
-        if db is None:
-            own.close()
+        try:
+            found = margins(own.list_tuner_tests(session_id), stored.software)
+        except UnreadableEvidenceError as exc:
+            print(f"corecycler margins: session {session_id} could not be read: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
     results = {record.core: record for record in stored.cores}
     print("\n".join(margin_lines(found, results)) if found else f"no single-core tests in session {session_id}")
     return EXIT_COMPLETED
@@ -509,6 +558,81 @@ def margin_lines(found: dict[int, dict], results: dict[int, CoreRecord]) -> list
     return lines
 
 
+def cmd_split(rest: list[str], db: HistoryDB | None = None) -> int:
+    from corecycler.tuner.live import read_stored, split_of
+
+    if len(rest) != 1 or not rest[0].isdigit():
+        print("corecycler split: needs one SESSION_ID; corecycler status lists them", file=sys.stderr)
+        return EXIT_REFUSED
+    session_id = int(rest[0])
+    with history(db) as own:
+        stored, unread = read_stored(own, session_id)
+        found = unread if stored is None else split_of(own, stored)
+    if isinstance(found, str):
+        print(f"corecycler split: {found}", file=sys.stderr)
+        return EXIT_REFUSED
+    print("\n".join(split_lines(found)))
+    return EXIT_COMPLETED
+
+
+def read_record(path: Path) -> dict | str:
+    """One comparison record from a file, or the file with why it is not read."""
+    from corecycler import compare
+
+    if not path.is_file():
+        return f"{path}: not a file"
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(compare.MAX_RECORD_BYTES + 1)  # equivalent-mutant(change constant): one past it shows it
+        if len(data) > compare.MAX_RECORD_BYTES:
+            return f"{path}: larger than {compare.MAX_RECORD_BYTES} bytes"
+        return compare.parse(data.decode())
+    except OSError as exc:
+        return f"{path}: {exc.strerror}"
+    except UnicodeDecodeError:
+        return f"{path}: not UTF-8"
+    except compare.Unread as exc:
+        return f"{path}: {exc}"
+
+
+def cmd_compare(rest: list[str]) -> int:
+    from corecycler import compare
+
+    if not rest or any(name.startswith("-") for name in rest):
+        print("corecycler compare: needs the record files to read and takes no option", file=sys.stderr)
+        return EXIT_REFUSED
+    found = [read_record(Path(name)) for name in rest]
+    unread = [said for said in found if isinstance(said, str)]
+    print("\n".join(compare.report([record for record in found if not isinstance(record, str)], unread)))
+    return EXIT_REFUSED if unread else EXIT_COMPLETED
+
+
+def split_lines(found: Split) -> list[str]:
+    from corecycler.tuner.live import SPLIT_LEFT_AT_ZERO
+
+    limits = dict(found.limits)
+    bounds = dict(found.bounds)
+    return [
+        "CO per core, as the session holds it after its all-core stages:",
+        *(
+            f"  core {core}: CO {value}, single-core limit {limits[core]}"
+            + (
+                ""
+                if core not in bounds
+                else f", above its failure at {bounds[core].value} in test {bounds[core].test} ({bounds[core].stage})"
+            )
+            + (", its CO past that limit" if core in found.past else "")
+            for core, value in found.co
+        ),
+        "Curve Shaper in the BIOS order, each band at -5 C/50 C/90 C:",
+        *(f"  {band} {'/'.join(map(str, points))}" for band, points in found.shaper),
+        *(f"  {cells} left at 0: {reason}" for cells, reason in SPLIT_LEFT_AT_ZERO),
+        f"binding {', '.join(f'core {core}' for core in found.binding)}: gap {found.gap} between CO and single-core"
+        " limit, the smallest of any core",
+        "computed, not applied: Both mode proves it before it is used",
+    ]
+
+
 def cmd_session(command: str, rest: list[str]) -> int:
     if command == "resume" and rest[:1] == ["--interrupted"]:
         return cmd_resume_interrupted(rest[1:])
@@ -519,17 +643,12 @@ def cmd_session(command: str, rest: list[str]) -> int:
 
 
 def cmd_resume_interrupted(rest: list[str], db: HistoryDB | None = None) -> int:
-    from corecycler.history.db import HistoryDB
 
     if rest:
         print(f"corecycler resume: --interrupted takes no other argument: {' '.join(rest)}", file=sys.stderr)
         return EXIT_REFUSED
-    own = HistoryDB() if db is None else db
-    try:
+    with history(db) as own:
         sessions = own.list_machine_sessions()
-    finally:
-        if db is None:
-            own.close()
     interrupted = [str(s.id) for s in sessions if s.status == "running"]
     if not interrupted:
         print("corecycler resume: no interrupted session")
@@ -544,20 +663,15 @@ def cmd_resume_interrupted(rest: list[str], db: HistoryDB | None = None) -> int:
 
 
 def cmd_status(db: HistoryDB | None = None) -> int:
-    from corecycler.history.db import HistoryDB
 
-    own = HistoryDB() if db is None else db
-    try:
+    with history(db) as own:
         sessions = own.list_machine_sessions()
-    finally:
-        if db is None:
-            own.close()
     if not sessions:
         print("no tuning sessions")
         return EXIT_COMPLETED
     for s in sessions:
         link = f"{s.origin} of {s.parent_session_id}  " if s.parent_session_id is not None else ""
-        print(f"{s.id:>4}  {s.status:<11} {s.updated_at}  {link}{s.last_event or ''}")
+        print(f"{s.id:>4}  {s.status:<11} {s.updated_at}  {link}{s.standing or ''}")
     return EXIT_COMPLETED
 
 

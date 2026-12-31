@@ -28,7 +28,7 @@ from corecycler.tuner.machine.types import (
     WriteCO,
 )
 from tests._tuner_world import Abort, Close, Evidence, Group, PauseRequest, Report, Resume, fresh, run_to_rest, start
-from tests.test_tuner_validate import STOCK_RECORD, completed, values
+from tests.test_tuner_validate import STOCK_RECORD, completed, passed_again, values
 
 FAST = {
     "hot_seconds": 1.0,
@@ -234,7 +234,7 @@ def test_a_re_test_of_the_full_set_cut_by_a_hang_or_a_lost_verdict_is_its_fail_o
     assert (fake.worker.spec.stage, dict(fake.worker.spec.vector)) == (Stage.BISECT, held)
     if cut == "lost verdict":
         fake.faults.fail_commits = 1
-        fake.deliver()
+        fake.deliver(Report(Group.SILICON, 1.0))
         assert fake.state.pause.reason is PauseReason.DATABASE
     fake.crash()
     fake.post(Resume(1))
@@ -504,7 +504,7 @@ def fail_once(fake, failure):
         return
     if failure == "lost verdict":
         fake.faults.fail_commits = 1
-        fake.deliver()
+        fake.deliver(Report(Group.SILICON, 1.0))
     fake.crash()
     fake.post(Resume(1))
 
@@ -608,7 +608,7 @@ def test_every_kind_of_all_core_failure_bars_the_reclaim_of_a_session_continued_
     while fake.worker is None or fake.worker.spec.stage not in PAUSE_IN or fake.state.flow.bisect is not None:
         assert fake.progress()
     fake.post(PauseRequest())
-    fake.setup = (("bios", "B"),)
+    fake.setup = (("bios", "A"), ("kernel", "K2"))
     fake.post(Resume(1))
     fake.post(ContinueOnSetup(2))
     continued = len(specs)
@@ -1074,7 +1074,9 @@ def test_a_bisection_an_early_exit_ends_never_completes_at_or_past_a_group_it_le
 
 
 @pytest.mark.req("D118.live1", "L12.failed")
-@pytest.mark.parametrize("origin", ["a one-core load's failure", "a dead boot"])
+@pytest.mark.parametrize(
+    "origin", ["a one-core load's failure", "a dead boot", "a pass with a machine check on the tested core"]
+)
 def test_a_live1_begun_bisection_remembers_the_vector_of_a_slot_of_several_cores_that_failed(origin):
     fake = fresh(4, [-6] * 4, 2, max_offset=-8, **FAST)
     start(fake)
@@ -1085,8 +1087,10 @@ def test_a_live1_begun_bisection_remembers_the_vector_of_a_slot_of_several_cores
     if origin == "a dead boot":
         fake.crash()
         fake.post(Resume(1))
-    else:
+    elif origin == "a one-core load's failure":
         fake.deliver(Report(Group.SILICON, 1.0))
+    else:
+        fake.deliver(Report(Group.PASS, 1.0, evidence=(Evidence(fake.worker.spec.core, True),)))
     assert fake.state.failed_vectors == (tuple(slot(held, (2, 3)).items()),)
     assert fake.state.flow.bisect.results[-1] == ((2, 3), False)
 
@@ -1136,7 +1140,7 @@ def test_a_failure_whose_bisection_a_continue_carried_is_cleared_by_no_re_test_a
     fake.deliver(Report(Group.SILICON, 1.0))
     until_test(fake, Stage.BISECT)
     fake.post(PauseRequest())
-    fake.setup = (("bios", "B"),)
+    fake.setup = (("bios", "A"), ("kernel", "K2"))
     fake.post(Resume(1))
     fake.post(ContinueOnSetup(2))
     while fake.state.flow.stage is Stage.BISECT:
@@ -1239,6 +1243,7 @@ def validating_a_record_at_stock_replayed():
     STOCK_RECORD(fake)
     until_stage(fake, Stage.ENDURANCE)
     fake.deliver()
+    passed_again(fake)
     return fake, before
 
 
@@ -1256,6 +1261,7 @@ def validating_a_memory_failure_at_a_core_not_owned_skipped_then_clean():
     fake.post(Resume(1))
     until_stage(fake, Stage.MEMORY)
     fake.deliver()
+    passed_again(fake)
     return fake, before
 
 
@@ -1286,7 +1292,7 @@ def ended(fake, end):
     "validating",
     [validating_a_record_at_stock_replayed, validating_a_memory_failure_at_a_core_not_owned_skipped_then_clean],
 )
-def test_a_validation_whose_single_failure_an_exact_replay_cleared_keeps_its_values_whether_aborted_or_run_on(
+def test_a_validation_whose_single_failure_two_clean_passes_cleared_keeps_its_values_whether_aborted_or_run_on(
     validating, end
 ):
     fake, before = validating()
@@ -1405,7 +1411,9 @@ def test_a_re_engage_keeps_the_one_off_its_session_cleared():
     fake = fresh(3, [-8] * 3, 2, max_offset=-10, **FAST)
     start(fake)
     failed = steady_one_off(fake)
-    stored = convicted_in_turn(fake, Stage.STEADY, Stage.STEADY, Stage.STEADY)
+    assert until_test(fake, Stage.STEADY) == failed
+    fake.deliver()
+    stored = convicted_in_turn(fake, Stage.TRANSIENT, Stage.TRANSIENT, Stage.TRANSIENT)
     assert (stored.status, stored.cleared_vectors) == ("quarantined", (tuple(failed.items()),))
     assert fake.state.cleared_vectors == stored.cleared_vectors
 
@@ -1708,7 +1716,12 @@ def test_a_record_on_a_core_another_program_wrote_while_the_q6_replay_waits_loos
         Stage.BISECT,
         tuple(sorted(held)),
     )
-    moved_alone(fake, replay, bounds, 1, 1)
+    if journal == "replay":
+        moved_alone(fake, replay, bounds, 1, 1)
+    else:
+        assert {r.core: (r.value, r.fb) for r in fake.state.cores} == {
+            core: (value, held[1] if core == 1 else bounds[core]) for core, value in replay.items()
+        }
 
 
 @pytest.mark.req("D102", "L09.G3", "L18.d.3.charged")
@@ -1915,6 +1928,95 @@ def test_a_loosening_after_live1_sends_co_only_through_a_second_pass_without_tig
     tighten_runs = [i for i, (stage, _, _) in enumerate(stages) if stage is Stage.TIGHTEN]
     assert max(live1_runs) > min(steady_runs)
     assert max(tighten_runs) < max(live1_runs)
+
+
+@pytest.mark.req("ALLCORE.window.stock")
+@pytest.mark.parametrize(
+    ("stage", "window", "cfg"),
+    [(Stage.TRANSIENT, "transient_window_s", {}), (Stage.ENDURANCE, "endurance_window_s", {"endurance": True})],
+    ids=["transient", "endurance"],
+)
+def test_a_window_a_failure_at_stock_cut_runs_whole_again_after_the_resume(stage, window, cfg):
+    ran = []
+    fails_once = report_once(stage, Report(Group.SILICON, 1.0), nth=2)
+
+    def on_start(fake, spec):
+        ran.append((spec.stage, spec.seconds))
+        fails_once(fake, spec)
+
+    fake, _ = run([0, 0], on_start=on_start, **cfg)
+    assert (fake.state.pause.reason, fake.state.flow.stage) == (PauseReason.STOCK_UNSTABLE, stage)
+    assert fake.state.flow.allcore.t_clean == 0.0
+    before = len(ran)
+    fake.post(Resume(1))
+    run_to_rest(fake, 20_000)
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    assert sum(seconds for at, seconds in ran[before:] if at is stage) >= FAST[window]
+
+
+@pytest.mark.req("ALLCORE.window.stock")
+@pytest.mark.parametrize("stage", [Stage.TRANSIENT, Stage.ENDURANCE])
+def test_a_window_a_dead_boot_at_stock_cut_starts_again_at_the_resume(stage):
+    fake = fresh(2, [0, 0], 2, max_offset=-8, **{**FAST, "endurance": True})
+    start(fake)
+    until_stage(fake, stage)
+    fake.deliver()
+    until_stage(fake, stage)
+    assert fake.state.flow.allcore.t_clean > 0
+    fake.crash()
+    fake.post(Resume(1))
+    assert (fake.state.pause.reason, fake.state.flow.stage) == (PauseReason.STOCK_UNSTABLE, stage)
+    assert fake.state.flow.allcore.t_clean == 0.0
+
+
+@pytest.mark.req("L11.h")
+@pytest.mark.parametrize("stage", [Stage.TRANSIENT, Stage.ENDURANCE])
+@pytest.mark.parametrize(
+    ("edges", "how"),
+    [([-4, -3], {"shared": True}), ([0, 0], {"shared": True}), ([-4, -3], {}), ([0, 0], {})],
+    ids=["a record no core is blamed for, tuned", "such a record, stock", "no record, tuned", "no record, stock"],
+)
+def test_no_clean_second_from_before_a_crash_in_the_window_counts_after_it(stage, edges, how):
+    fake = fresh(2, edges, 2, max_offset=-8, **{**FAST, "endurance": True})
+    start(fake)
+    until_stage(fake, stage)
+    fake.deliver()
+    until_stage(fake, stage)
+    assert fake.state.flow.allcore.t_clean > 0
+    assert fake.worker is not None or fake.progress()
+    assert fake.worker.spec.stage is stage
+    fake.crash(**how)
+    fake.post(Resume(1))
+    assert fake.state.flow.allcore.t_clean == 0.0
+
+
+@pytest.mark.req("L11.h")
+def test_no_clean_second_from_before_a_crash_blamed_on_a_core_of_another_owner_counts_after_it():
+    fake = fresh(3, [-4, -3, 0], 1, max_offset=-8, selected=(0, 1), **FAST)
+    start(fake)
+    until_stage(fake, Stage.TRANSIENT)
+    fake.deliver()
+    until_stage(fake, Stage.TRANSIENT)
+    assert fake.state.flow.allcore.t_clean > 0
+    assert fake.worker is not None
+    fake.crash(evidence=(Evidence(2, False),))
+    fake.post(Resume(1))
+    assert fake.state.pause.reason is PauseReason.HELD_KNOB
+    assert fake.state.flow.allcore.t_clean == 0.0
+
+
+@pytest.mark.req("L11.h")
+def test_a_process_killed_in_the_window_keeps_the_clean_seconds_the_window_has():
+    fake = fresh(2, [-4, -3], 2, max_offset=-8, **{**FAST, "endurance": True})
+    start(fake)
+    until_stage(fake, Stage.ENDURANCE)
+    fake.deliver()
+    until_stage(fake, Stage.ENDURANCE)
+    before = fake.state.flow.allcore.t_clean
+    assert before > 0
+    fake.new_process()
+    fake.post(Resume(1))
+    assert fake.state.flow.allcore.t_clean == before
 
 
 @pytest.mark.req("L16.b")
@@ -2293,3 +2395,104 @@ def test_a_back_off_after_the_reclaim_sends_the_session_through_another_live1_pa
     assert fake.state.lifecycle is Lifecycle.COMPLETED
     order = [stage for stage, _, _ in stages]
     assert max(i for i, stage in enumerate(order) if stage is Stage.LIVE1) > order.index(Stage.ENDURANCE)
+
+
+@pytest.mark.req("D118.cleared")
+def test_a_failed_vector_clears_only_at_the_second_clean_all_core_pass_at_it():
+    fake = fresh(2, [-6, -6], 2, max_offset=-8, **FAST)
+    start(fake)
+    failed = until_stage(fake, Stage.STEADY)
+    vector = tuple(failed.items())
+    fake.deliver(UNNAMED_STEADY)
+    while fake.state.flow.one_off is None:
+        assert fake.progress()
+    assert (fake.state.clearable_vector, fake.state.clearable_passes, fake.state.cleared_vectors) == (vector, 1, ())
+    assert until_stage(fake, Stage.STEADY) == failed
+    fake.deliver()
+    assert (fake.state.clearable_vector, fake.state.clearable_passes, fake.state.cleared_vectors) == (
+        None,
+        0,
+        (vector,),
+    )
+
+
+@pytest.mark.req("D118.cleared", "D118.again")
+def test_a_failure_after_the_first_clean_pass_ends_the_count_with_the_clearing():
+    fake = fresh(2, [-6, -6], 2, max_offset=-8, **FAST)
+    start(fake)
+    failed = until_stage(fake, Stage.STEADY)
+    fake.deliver(UNNAMED_STEADY)
+    while fake.state.flow.one_off is None:
+        assert fake.progress()
+    assert until_stage(fake, Stage.STEADY) == failed
+    fake.deliver(UNNAMED_STEADY)
+    assert (fake.state.clearable_vector, fake.state.clearable_passes, fake.state.cleared_vectors) == (None, 0, ())
+
+
+@pytest.mark.req("D118.cleared")
+@pytest.mark.parametrize("how", ["continue", "re-engage"])
+def test_a_continue_or_a_re_engage_drops_the_clean_pass_a_failure_had(how):
+    fake = fresh(2, [-6, -6], 2, max_offset=-8, **FAST)
+    start(fake)
+    until_stage(fake, Stage.STEADY)
+    fake.deliver(UNNAMED_STEADY)
+    while fake.state.flow.one_off is None:
+        assert fake.progress()
+    assert fake.state.clearable_passes == 1
+    if how == "continue":
+        fake.post(PauseRequest())
+        fake.setup = (("bios", "A"), ("kernel", "K2"))
+        fake.post(Resume(1))
+        fake.post(ContinueOnSetup(2))
+    else:
+        quarantined = replace(fake.db, status="quarantined", flow=None)
+        fake.new_process()
+        fake.db = quarantined
+        fake.post(Resume(1, reengage=True))
+    assert (fake.state.lifecycle, fake.state.clearable_vector, fake.state.clearable_passes) == (
+        Lifecycle.RUNNING,
+        None,
+        0,
+    )
+
+
+@pytest.mark.req("L12.window", "L11.G1", "L12.window.explorer")
+def test_a_reclaim_that_ends_clean_runs_the_transient_window_at_its_final_values_before_it_goes_on():
+    fake, stages = run([-4, -2])
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    final = {r.core: r.value for r in fake.state.cores}
+    last = max(at for at, (stage, _, _) in enumerate(stages) if stage is Stage.TIGHTEN)
+    window = list(takewhile(lambda item: item[0] is Stage.TRANSIENT, stages[last + 1 :]))
+    assert [(load, vector) for _, load, vector in window] == [(Load.BURST, final), (Load.WARM, final)]
+    assert stages[last + 1 + len(window)][0] is Stage.MEMORY
+
+
+@pytest.mark.req("L12.window", "L12.b")
+def test_a_reclaim_with_no_round_passed_goes_on_without_another_window():
+    fake, stages = run([0, 0])
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    ran = [stage for stage, _, _ in stages]
+    assert (Stage.TIGHTEN in ran, ran.count(Stage.TRANSIENT)) == (False, 2)
+
+
+@pytest.mark.req("L12.window")
+def test_a_reclaim_that_passed_a_round_and_then_ends_dirty_takes_its_second_pass_and_not_another_window():
+    _, clean = run([-4, -2])
+    rounds = [stage for stage, _, _ in clean].count(Stage.TIGHTEN)
+    assert rounds >= 2
+    fake, stages = run([-4, -2], on_start=report_once(Stage.TIGHTEN, Report(Group.SILICON, 1.0), nth=rounds))
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    ran = [stage for stage, _, _ in stages]
+    tightened = max(at for at, stage in enumerate(ran) if stage is Stage.TIGHTEN)
+    assert ran[tightened + 1] is Stage.MEMORY
+    assert Stage.LIVE1 in ran[tightened:]
+
+
+@pytest.mark.req("L12.window")
+def test_a_reclaim_that_ends_dirty_takes_its_second_pass_and_not_another_window():
+    fake, stages = run([-6, -6], on_start=report_once(Stage.TIGHTEN, Report(Group.SILICON, 1.0)))
+    assert fake.state.lifecycle is Lifecycle.COMPLETED
+    ran = [stage for stage, _, _ in stages]
+    tightened = max(at for at, stage in enumerate(ran) if stage is Stage.TIGHTEN)
+    assert ran[tightened + 1] is Stage.MEMORY
+    assert Stage.LIVE1 in ran[tightened:]

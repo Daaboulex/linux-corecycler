@@ -44,7 +44,7 @@ class _Recorder:
 
 def _smu(gen):
     cmds = COMMAND_SETS[gen]
-    smu = RyzenSMU(cmds, MagicMock())
+    smu = RyzenSMU(cmds, MagicMock(), writes=True)
     return smu, _Recorder(smu), cmds
 
 
@@ -70,6 +70,7 @@ class TestCOWiring:
         if cmds.has_co:
             assert result is True
             assert rec.calls == [
+                (_get_co_mailbox(cmds), cmds.get_co_cmd, 0),
                 (cmds.mailbox, cmds.set_co_cmd, 0),
                 (_get_co_mailbox(cmds), cmds.get_co_cmd, 0),
             ]
@@ -79,10 +80,14 @@ class TestCOWiring:
 
     def test_write_all_and_readback(self, gen):
         smu, rec, cmds = _smu(gen)
+        assert smu.set_all_co(0) is False
+        assert rec.calls == []
+        smu._known_core_ids = [0]
         result = smu.set_all_co(0)
         if cmds.has_co and cmds.set_all_co_cmd is not None:
             assert result is True
             assert rec.calls == [
+                (_get_co_mailbox(cmds), cmds.get_co_cmd, 0),
                 (cmds.mailbox, cmds.set_all_co_cmd, 0),
                 (_get_co_mailbox(cmds), cmds.get_co_cmd, 0),
             ]
@@ -169,16 +174,21 @@ class TestScalarBoostFastestWiring:
         expected = [] if cmds.get_curve_shaper_cmd is None else [("rsmu", cmds.get_curve_shaper_cmd, 0)]
         assert rec.calls == expected
 
-    def test_curve_shaper_set(self, gen):
+    @pytest.mark.parametrize("sent_back", [False, True], ids=["set", "put back"])
+    def test_curve_shaper_set(self, gen, sent_back):
         smu, rec, cmds = _smu(gen)
-        result = smu.set_curve_shaper(((0, 0, 0),) * 5)
+        write = smu.put_back_curve_shaper if sent_back else smu.set_curve_shaper
+        result = write(((0, 0, 0),) * 5)
+        writes = [call for call in rec.calls if call[1] == cmds.set_curve_shaper_cmd]
         if cmds.set_curve_shaper_cmd is None:
             assert result == f"{gen.name} has no Curve Shaper write"
             assert rec.calls == []
-        else:
+        elif sent_back:
             assert result == "the read-back gave None"
-            writes = [call for call in rec.calls if call[1] == cmds.set_curve_shaper_cmd]
             assert writes == [("rsmu", cmds.set_curve_shaper_cmd, 0x80 | band) for band in range(5)]
+        else:
+            assert result == "the Curve Shaper gives no reading, so nothing was written"
+            assert writes == []
 
     def test_boost_get(self, gen):
         smu, rec, cmds = _smu(gen)

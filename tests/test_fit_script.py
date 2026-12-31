@@ -14,6 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from corecycler.engine import heavy_test_lock
+from tests._heavy_lock import GPU_LINE, held_by_another_tool, holder_seen_by_another_tool, said_by
+
 SCRIPT = Path(__file__).parent.parent / "scripts" / "fit.py"
 _spec = importlib.util.spec_from_file_location("fit", SCRIPT)
 fit = importlib.util.module_from_spec(_spec)
@@ -172,7 +175,7 @@ def test_the_worker_count_follows_the_cores_and_the_memory_above_the_floor(avail
 def scripted(monkeypatch, steps):
     calls = []
 
-    def step(cmd, cwd, env, timeout, sink, limit, writable):
+    def step(cmd, cwd, env, timeout, sink, limit, writable, grants):
         kind, code, peak, lowest, text = steps[len(calls)]
         calls.append(cmd)
         sink.write(text)
@@ -181,6 +184,7 @@ def scripted(monkeypatch, steps):
     monkeypatch.setattr(fit, "_step", step)
     monkeypatch.setattr(fit, "_room", lambda peak: ROOMY)
     monkeypatch.setattr(fit, "learned_peak_mb", 4000)
+    monkeypatch.setattr(fit, "_oom_kills", lambda: 13)
     monkeypatch.setattr(fit.os, "cpu_count", lambda: 10)
     return calls
 
@@ -195,26 +199,65 @@ def test_a_step_stopped_for_memory_gives_no_verdict_and_runs_again_sized_to_the_
     assert [spread(cmd) for cmd in calls] == [6, 2]
 
 
+def test_a_run_a_signal_ended_says_so_and_pytest_s_own_verdicts_stand_as_they_are(monkeypatch, tmp_path):
+    ends = [(137, "."), (129, "."), (-1, "."), (128, "own code"), (5, "no tests ran"), (1, "1 failed")]
+    scripted(monkeypatch, [("done", code, 3000, 20000, text) for code, text in ends])
+    said = [fit.run(["t.py"], 60, tmp_path) for _ in ends]
+    assert said == [
+        (False, ".\nthe test run ended with exit 137, before pytest could report"),
+        (False, ".\nthe test run ended with exit 129, before pytest could report"),
+        (False, ".\nthe test run ended with exit -1, before pytest could report"),
+        (False, "own code"),
+        (False, "no tests ran"),
+        (False, "1 failed"),
+    ]
+
+
 SHORT_LINE = 2 * fit.floor_mb(ROOMY)
+FELL = "free memory fell to {} MiB, the floor is 3200 MiB"
+OOM = "the kernel killed a process for lack of memory"
 
 
 @pytest.mark.parametrize(
-    ("code", "text", "lowest", "runs", "verdict"),
+    ("code", "text", "lowest", "oom", "said"),
     [
-        (1, "[gw2] node down: Not properly terminated", SHORT_LINE - 1, 2, True),
-        (1, "replacing crashed worker gw2", SHORT_LINE - 1, 2, True),
-        (1, "[gw2] node down: Not properly terminated", SHORT_LINE, 1, False),
-        (1, "1 failed", SHORT_LINE - 1, 1, False),
-        (0, "[gw2] node down: Not properly terminated\n1 passed", SHORT_LINE - 1, 1, True),
+        (1, "[gw2] node down: Not properly terminated", SHORT_LINE - 1, 0, FELL.format(SHORT_LINE - 1)),
+        (1, "replacing crashed worker gw2", SHORT_LINE - 1, 0, FELL.format(SHORT_LINE - 1)),
+        (1, "[gw2] node down: Not properly terminated", SHORT_LINE, 0, None),
+        (1, "[gw2] node down: Not properly terminated", SHORT_LINE, 1, OOM),
+        (1, "1 failed", SHORT_LINE - 1, 1, None),
+        (0, "[gw2] node down: Not properly terminated\n1 passed", SHORT_LINE - 1, 1, None),
+        (137, ".", SHORT_LINE - 1, 0, FELL.format(SHORT_LINE - 1)),
+        (-9, ".", SHORT_LINE, 1, OOM),
+        (-9, ".", SHORT_LINE, 0, None),
     ],
 )
-def test_a_crashed_worker_counts_as_a_memory_stop_only_when_memory_ran_short(
-    monkeypatch, tmp_path, code, text, lowest, runs, verdict
+def test_a_crashed_worker_or_a_killed_run_counts_as_a_memory_stop_only_when_memory_ran_short(
+    monkeypatch, tmp_path, capsys, code, text, lowest, oom, said
 ):
     crashed = ("done", code, 3000, lowest, text)
     calls = scripted(monkeypatch, [crashed, ("done", 0, 3000, 20000, "1 passed")])
-    assert fit.run(["t.py"], 60, tmp_path)[0] is verdict
-    assert len(calls) == runs
+    kills = iter((13, 13 + oom, 13 + oom, 13 + oom))
+    monkeypatch.setattr(fit, "_oom_kills", lambda: next(kills))
+    passed, _ = fit.run(["t.py"], 60, tmp_path)
+    assert (passed, len(calls)) == (said is not None or code == 0, 1 if said is None else 2)
+    stops = [line for line in capsys.readouterr().err.splitlines() if "stopped" in line]
+    assert stops == ([] if said is None else [f"fit: stopped at 6 workers: {said}"])
+
+
+def test_the_kernel_s_count_of_processes_killed_for_lack_of_memory_is_read_and_is_0_where_it_keeps_none(monkeypatch):
+    read = []
+    vmstat = b"nr_free_pages 7\noom_kill_disable 4\noom_kill 13\ndrop_pagecache 2\n"
+    monkeypatch.setattr(fit, "_read_unpatched", lambda path: read.append(path) or vmstat)
+    assert (fit._oom_kills(), read) == (13, ["/proc/vmstat"])
+    vmstat = b"nr_free_pages 7\n"
+    assert fit._oom_kills() == 0
+
+
+def test_a_process_with_no_memory_of_its_own_left_counts_as_none(monkeypatch):
+    monkeypatch.setattr(fit, "_tree", lambda pid: [pid])
+    monkeypatch.setattr(fit, "_status", lambda pid: b"Name:\tx\nState:\tZ (zombie)\n")
+    assert (fit.peak_mb(7), fit._rss_mb(7)) == (0, 0)
 
 
 def test_a_worker_ended_over_its_cpu_budget_is_a_verdict_even_when_memory_ran_short(monkeypatch, tmp_path):
@@ -224,11 +267,74 @@ def test_a_worker_ended_over_its_cpu_budget_is_a_verdict_even_when_memory_ran_sh
     assert len(calls) == 1
 
 
-def test_a_worker_that_takes_half_the_room_by_itself_fails_the_step_without_a_rerun(monkeypatch, tmp_path):
-    calls = scripted(monkeypatch, [("short", None, 13400, 2000, "partial")])
+@pytest.mark.parametrize("ended", [("short", None), ("done", -9)])
+def test_a_worker_that_takes_half_the_room_by_itself_fails_the_step_without_a_rerun(monkeypatch, tmp_path, ended):
+    calls = scripted(monkeypatch, [(*ended, 13400, 2000, "partial")])
     passed, output = fit.run(["t.py"], 60, tmp_path)
     assert (passed, len(calls), fit.learned_peak_mb) == (False, 1, 4000)
     assert output.endswith("the test selection outgrew its memory: one worker held 13400 MiB of 26800 MiB")
+
+
+@pytest.mark.parametrize(
+    ("ended", "said"),
+    [
+        (("late", None, 13400, 2000, "[gw2] node down"), (False, "the test selection did not finish within 60 s")),
+        (("done", 0, 13400, 20000, "1 passed"), (True, "1 passed")),
+    ],
+    ids=["out of time", "passed"],
+)
+def test_a_large_worker_is_blamed_only_for_a_step_that_memory_stopped(monkeypatch, tmp_path, ended, said):
+    calls = scripted(monkeypatch, [ended])
+    passed, output = fit.run(["t.py"], 60, tmp_path)
+    assert (passed, output.splitlines()[-1], len(calls)) == (*said, 1)
+
+
+TAKES_THE_LOCK = """
+import sys
+sys.path.append({scripts!r})
+import fit
+sys.path[:0] = {first!r}
+fit.run = lambda *_args, **_kwargs: (True, "")
+sys.argv = ["fit.py", "--grant", "tools", "--", "t.py"]
+sys.exit(fit.main())
+"""
+
+
+@pytest.mark.parametrize("another", [False, True], ids=["alone", "beside another corecycler"])
+def test_the_script_finds_the_app_s_lock_code_by_itself(tmp_path, another):
+    if another:
+        engine = tmp_path / "corecycler" / "engine"
+        engine.mkdir(parents=True)
+        for package in (engine.parent, engine):
+            (package / "__init__.py").touch()
+        (engine / "heavy_test_lock.py").write_text("raise ImportError('the lock of another corecycler')")
+    asked = TAKES_THE_LOCK.format(scripts=str(SCRIPT.parent), first=[str(tmp_path)])
+    ran = subprocess.run([sys.executable, "-E", "-c", asked], capture_output=True, text=True, cwd="/")
+    assert ran.returncode in (0, fit.HELD), ran.stderr
+
+
+@pytest.mark.parametrize(
+    ("measured", "held", "verdict"),
+    [(4000, 8000, (True, 2)), (4000, 8001, (False, 1)), (None, 13400, (True, 2))],
+)
+def test_low_memory_is_blamed_on_a_worker_only_past_twice_what_was_measured_before(
+    monkeypatch, tmp_path, measured, held, verdict
+):
+    calls = scripted(monkeypatch, [("short", None, held, 2000, "partial"), ("done", 0, 3000, 20000, "1 passed")])
+    monkeypatch.setattr(fit, "learned_peak_mb", measured)
+    monkeypatch.setattr(fit, "_room", lambda peak: {"MemTotal": 32000, "MemAvailable": 15200})
+    passed, _ = fit.run(["t.py"], 60, tmp_path)
+    assert (passed, len(calls)) == verdict
+
+
+def test_a_step_told_what_its_tests_hold_is_sized_and_limited_by_that_and_teaches_nothing(monkeypatch, tmp_path):
+    calls = scripted(monkeypatch, [("short", None, 3500, 2000, ""), ("done", 0, 900, 20000, "1 passed")])
+    rooms, limits, step = [], [], fit._step
+    monkeypatch.setattr(fit, "_step", lambda *given: limits.append(given[5]) or step(*given))
+    monkeypatch.setattr(fit, "_room", lambda peak: rooms.append(peak) or ROOMY)
+    assert fit.run(["t.py"], 60, tmp_path, need_mb=800) == (True, "1 passed")
+    assert [spread(cmd) for cmd in calls] == [10, 7]
+    assert (rooms, limits, fit.learned_peak_mb) == ([800, 3500], [8000, 8000], 4000)
 
 
 def test_a_worker_past_ten_times_the_measured_peak_fails_its_step_at_once_and_teaches_nothing(monkeypatch, tmp_path):
@@ -261,6 +367,62 @@ def test_three_stops_at_one_worker_fail_by_name_with_no_verdict(monkeypatch, tmp
     with pytest.raises(fit.Starved, match="stopped 3 times at one worker"):
         fit.run(["t.py"], 60, tmp_path, most=1)
     assert len(calls) == 3
+
+
+def test_a_run_starved_of_memory_exits_3_and_says_why(monkeypatch, capsys):
+    def starved(*args, **kwargs):
+        raise fit.Starved("stopped 3 times at one worker")
+
+    monkeypatch.setattr(fit, "run", starved)
+    monkeypatch.setattr(sys, "argv", ["fit.py", "--", "t.py"])
+    assert fit.main() == 3
+    assert capsys.readouterr() == ("", "fit: stopped 3 times at one worker\n")
+
+
+@pytest.mark.parametrize(("argv", "most"), [(["--most", "1"], 1), ([], None), (["--most", "4", "--grant", "tools"], 1)])
+def test_a_step_starts_at_most_the_workers_it_is_given(monkeypatch, tmp_path, argv, most):
+    asked = []
+    monkeypatch.setattr(fit, "run", lambda *args, **kwargs: asked.append(kwargs["most"]) or (True, ""))
+    monkeypatch.setattr(heavy_test_lock, "heavy_test_lock_path", lambda uid: tmp_path / "heavy.lock")
+    monkeypatch.setattr(sys, "argv", ["fit.py", *argv, "--", "t.py"])
+    assert (fit.main(), asked) == (0, [most])
+
+
+def test_a_tools_probe_holds_the_shared_lock_under_its_own_line_for_its_whole_run_and_no_other_run_does(
+    monkeypatch, tmp_path
+):
+    lock = tmp_path / "heavy.lock"
+    monkeypatch.setattr(heavy_test_lock, "heavy_test_lock_path", lambda uid: lock)
+    seen = []
+    monkeypatch.setattr(
+        fit, "run", lambda *_args, **_kwargs: seen.append(holder_seen_by_another_tool(lock)) or (True, "")
+    )
+    for argv in (["--grant", "tools"], []):
+        monkeypatch.setattr(sys, "argv", ["fit.py", *argv, "--", "t.py"])
+        assert fit.main() == 0
+        assert holder_seen_by_another_tool(lock) is None
+    line, free = seen
+    assert said_by(line)[:2] == ("corecycler-tests", os.getpid())
+    assert free is None
+
+
+def test_a_tools_probe_beside_another_heavy_test_starts_nothing_and_names_its_holder(monkeypatch, tmp_path, capsys):
+    lock = tmp_path / "heavy.lock"
+    monkeypatch.setattr(heavy_test_lock, "heavy_test_lock_path", lambda uid: lock)
+    monkeypatch.setattr(fit, "run", lambda *_args, **_kwargs: pytest.fail("a step was started"))
+    monkeypatch.setattr(sys, "argv", ["fit.py", "--grant", "tools", "--", "t.py"])
+    with held_by_another_tool(lock, f"{GPU_LINE}\n".encode()):
+        assert fit.main() == fit.HELD
+    assert capsys.readouterr().err == (
+        f"fit: another heavy test holds the shared lock: {GPU_LINE}, and a tools probe runs only alone\n"
+    )
+
+
+def test_a_step_given_no_worker_is_refused(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["fit.py", "--most", "0", "--", "t.py"])
+    with pytest.raises(SystemExit):
+        fit.main()
+    assert "--most needs at least one worker" in capsys.readouterr().err
 
 
 def test_a_step_past_its_time_fails_with_its_output_and_the_reason(monkeypatch, tmp_path):
@@ -343,6 +505,26 @@ def test_a_step_whose_processes_stop_using_cpu_is_stopped_as_stuck_and_shows_whe
     assert ", line 11 in test_wait" in output
     assert ", line 5 in side" in output
     assert took < 60
+
+
+def test_the_watch_reads_the_machine_however_a_test_patches_how_files_are_read(monkeypatch):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        monkeypatch.setattr(Path, "read_text", lambda self, *args, **kwargs: "\U0008e19b")
+        monkeypatch.setattr(Path, "read_bytes", lambda self: b"x")
+        tree = fit._tree(os.getpid())
+        used = fit.tree_cpu(os.getpid())
+        peak = fit.peak_mb(os.getpid())
+    finally:
+        monkeypatch.undo()
+        child.kill()
+        child.wait()
+    assert (child.pid in tree, used > 0, peak > 0) == (True, True, True)
+
+
+def test_a_process_gone_before_its_tree_is_read_is_the_whole_tree():
+    gone = 1 << 23
+    assert fit._tree(gone) == [gone]
 
 
 def test_only_the_cpu_time_a_process_gains_counts_as_work():
@@ -481,6 +663,66 @@ def test_a_test_is_over_its_budget_only_past_the_cpu_it_used_since_it_began_not_
     assert watch.over() == f"\na {fit.OVER}: 1.5 s of CPU, 1.0 s allowed\n"
 
 
+def test_a_test_whose_own_processes_do_no_work_for_the_idle_window_is_named_and_work_starts_a_new_window(
+    monkeypatch,
+):
+    now, times = [0.0], [{1: 0.0}]
+    monkeypatch.setattr(fit, "tree_cpu", lambda pid: 0.0)
+    monkeypatch.setattr(fit, "tree_times", lambda pid: times[0])
+    watch = fit_watch.Watch({}, 2, lambda: now[0])
+    enough = fit.IDLE_SHARE * fit.IDLE_S
+    watch.begin("a")
+    assert watch.over() is None
+    now[0], times[0] = 20.0, {1: enough / 2, 2: 0.0}
+    assert watch.over() is None
+    now[0], times[0] = 30.0, {2: enough / 2}
+    assert watch.over() is None
+    now[0] = 30.0 + fit.IDLE_S - 0.5
+    assert watch.over() is None
+    now[0] = 30.0 + fit.IDLE_S
+    assert watch.over() == f"\na {fit.STILL}: its processes used under 1% of one CPU for 60 s\n"
+    watch.end("a", 0.0)
+    assert watch.over() is None
+
+
+def test_a_test_over_its_budget_that_also_did_no_work_for_the_idle_window_is_named_over_its_budget(monkeypatch):
+    now, reading = [0.0], [0.0]
+    monkeypatch.setattr(fit, "tree_cpu", lambda pid: reading[0])
+    monkeypatch.setattr(fit, "tree_times", lambda pid: {1: 0.0})
+    watch = fit_watch.Watch({"a": 1.0}, 2, lambda: now[0])
+    watch.begin("a")
+    now[0], reading[0] = fit.IDLE_S, 2.0
+    assert watch.over() == f"\na {fit.OVER}: 2.0 s of CPU, 1.0 s allowed\n"
+
+
+def test_each_test_s_cpu_time_is_on_disk_before_its_worker_says_it_is_done(monkeypatch, tmp_path):
+    (tmp_path / "conftest.py").write_text(
+        "import os, signal\n\nimport pytest\n\n\n@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_unconfigure(config):\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    (tmp_path / "test_x.py").write_text("def test_one():\n    pass\n")
+    folder = tmp_path / "cpu"
+    folder.mkdir()
+    cmd = [sys.executable, "-m", "pytest", "-p", fit.WATCH, "-q", "-p", "no:cacheprovider", "test_x.py"]
+    env = {**fit._watched(None), fit.RECORD: str(folder)}
+    ran = subprocess.run(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    assert ran.returncode == -signal.SIGKILL, ran.stdout.decode()
+    [record] = folder.glob("*.json")
+    assert set(json.loads(record.read_text())["cpu"]) == {"test_x.py::test_one"}
+
+
+def test_a_test_that_waits_on_what_never_comes_ends_its_run_named_while_the_selection_still_looks_busy(tmp_path):
+    (tmp_path / "conftest.py").write_text("import fit\n\nfit.IDLE_S = 2.0\n")
+    (tmp_path / "test_x.py").write_text("import threading\n\n\ndef test_wait():\n    threading.Event().wait()\n")
+    cmd = [sys.executable, "-m", "pytest", "-p", fit.WATCH, "-q", "-p", "no:cacheprovider", "test_x.py"]
+    ran = subprocess.run(
+        cmd, cwd=tmp_path, env=fit._watched(None), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300
+    )
+    output = ran.stdout.decode()
+    assert ran.returncode == pytest.ExitCode.TESTS_FAILED, output
+    assert f"test_x.py::test_wait {fit.STILL}: its processes used under 1% of one CPU for 2 s\n" in output
+
+
 def test_the_cpu_a_test_spends_in_a_process_it_started_counts_against_its_budget(monkeypatch, tmp_path):
     env = budgeted(tmp_path, {"test_x.py::test_child": 0.5})
     child = (
@@ -505,20 +747,56 @@ def test_a_test_the_budget_does_not_name_runs_unbounded_and_one_within_its_budge
     assert passed is True, output
 
 
+def test_the_peak_of_a_tree_is_the_most_any_one_of_its_processes_ever_held_not_what_one_holds_now(monkeypatch):
+    peaks = {7: 5, 8: 900, 9: 30}
+    monkeypatch.setattr(fit, "_tree", lambda pid: [pid, 8, 9])
+    monkeypatch.setattr(fit, "_status", lambda pid: f"VmHWM:\t{peaks[pid] * 1024} kB\nVmRSS:\t4096 kB\n".encode())
+    assert fit.peak_mb(7) == 900
+
+
+def test_a_forgotten_peak_starts_again_from_what_the_process_holds_now():
+    held = bytearray(300 << 20)
+    held[::4096] = b"x" * len(held[::4096])
+    then = fit._rss_mb(os.getpid())
+    del held
+    before = fit.peak_mb(os.getpid())
+    fit.forget_peak()
+    after = fit.peak_mb(os.getpid())
+    assert (before > then - 10, after < then - 250) == (True, True), (then, before, after)
+
+
+def test_a_test_s_memory_is_the_most_one_of_its_processes_held_while_it_ran_never_what_the_one_before_held(
+    monkeypatch,
+):
+    now, own, child = 100, [700], [0]
+    monkeypatch.setattr(fit, "forget_peak", lambda: own.__setitem__(0, now))
+    monkeypatch.setattr(fit, "peak_mb", lambda pid: max(own[0], child[0]))
+    watch, _ = watched(monkeypatch, {})
+    for test, its_child, itself in (("a", 900, 300), ("b", 0, 400), ("c", 0, 0)):
+        start = watch.begin(test)
+        child[0] = its_child
+        assert watch.over() is None
+        child[0], own[0] = 0, max(own[0], itself)
+        watch.end(test, start)
+    assert watch.held == {"a": 900, "b": 400, "c": now}
+
+
 def test_each_test_s_cpu_time_with_its_children_s_is_recorded_when_asked(monkeypatch, tmp_path):
     folder = tmp_path / "record"
     folder.mkdir()
     tests = (
         "import subprocess\nimport sys\n\n\ndef test_child():\n"
-        "    subprocess.run([sys.executable, '-c', 'import time\\nend = time.process_time() + 0.5\\n"
-        "while time.process_time() < end:\\n    pass'])\n\n\ndef test_idle():\n    pass\n"
+        "    subprocess.run([sys.executable, '-c', 'import time\\nheld = bytearray(400 << 20)\\n"
+        'end = time.process_time() + 1.5\\nwhile time.process_time() < end:\\n    held[::4096] = b"x" * 102400\'])'
+        "\n\n\ndef test_idle():\n    pass\n"
     )
     passed, output, _ = stepped(monkeypatch, tmp_path, tests, 120, {**os.environ, fit.RECORD: str(folder)})
     assert passed is True, output
-    used = {}
-    for part in folder.glob("*.json"):
-        used.update(json.loads(part.read_text()))
-    assert used["test_x.py::test_child"] > 0.4 > used["test_x.py::test_idle"]
+    (part,) = folder.glob("*.json")
+    recorded = json.loads(part.read_text())
+    child, idle = "test_x.py::test_child", "test_x.py::test_idle"
+    assert recorded["cpu"][child] > 1.4 > recorded["cpu"][idle]
+    assert recorded["mb"][child] >= 400 > recorded["mb"][idle] > 0
 
 
 def test_a_step_that_ends_by_itself_adds_each_stack_file_with_something_in_it(monkeypatch, tmp_path):

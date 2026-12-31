@@ -51,9 +51,9 @@ def test_utc_aware_negative_offset(fixed_tz):
     assert format_local("2026-06-15T23:30:00+00:00") == "2026-06-15 19:30:00"
 
 
-def test_date_only_gives_the_local_date_when_utc_is_still_the_day_before(fixed_tz):
+def test_the_local_date_is_given_when_utc_is_still_the_day_before(fixed_tz):
     fixed_tz(UTC_PLUS_9)
-    assert format_local("2026-06-15T22:00:00+00:00", date_only=True) == "2026-06-16"
+    assert format_local("2026-06-15T22:00:00+00:00") == "2026-06-16 07:00:00"
 
 
 def test_naive_string_assumed_utc(fixed_tz):
@@ -63,7 +63,7 @@ def test_naive_string_assumed_utc(fixed_tz):
 
 def test_unparsable_falls_back_to_slice():
     assert format_local("not-a-timestamp-but-long-enough") == "not-a-timestamp-but"
-    assert format_local("not-a-ts", date_only=True) == "not-a-ts"
+    assert format_local("not-a-ts") == "not-a-ts"
 
 
 def test_roundtrips_to_same_instant(fixed_tz):

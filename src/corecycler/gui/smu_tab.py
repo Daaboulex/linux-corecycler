@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,15 +18,17 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from corecycler.config.paths import user_home
-from corecycler.gui.style import theme
+from corecycler.gui.style import SHEET, wear
+from corecycler.gui.widgets import copyable, data_table
+from corecycler.gui.widgets.value_field import ValueField
 from corecycler.smu.commands import CPUGeneration, SMUCommandSet, detect_generation, get_commands
+from corecycler.smu.cpus import known_text
 from corecycler.smu.driver import SHAPER_BAND_NAMES, SHAPER_MARGINS, RyzenSMU, core_map_blocked
 from corecycler.smu.writer_lock import WriterBusy, co_writer
 from corecycler.tuner.live_hw import shaper_read
@@ -37,7 +40,11 @@ if TYPE_CHECKING:
 
 READ_EVERY_MS = 5000  # equivalent-mutant: a period chosen for the eye, no check can tell 5 s from 5.001 s
 SET_CHANGED = "Set changed"
+WRITE_SHAPER = "Write Shaper"
+SET_CHANGED_TELLS = "Writes each core whose Value to set differs from Now on the CPU"
+CHANGED = "QSpinBox:enabled { color: $COLOR_ACTIVE; font-weight: bold; }"
 SHAPER_POINTS = ("-5 C", "50 C", "90 C")
+NO_SHAPER = ((0, 0, 0),) * len(SHAPER_BAND_NAMES)
 UNREADABLE = "unreadable"
 
 
@@ -52,6 +59,7 @@ class SMUTab(QWidget):
         super().__init__()
         self._topology = topology
         self._smu: RyzenSMU | None = None
+        self._smu_reader: RyzenSMU | None = None
         self._commands: SMUCommandSet | None = None
         self._tuner_active = False
         self._remembered: list[int] = []
@@ -66,6 +74,10 @@ class SMUTab(QWidget):
     def smu(self) -> RyzenSMU | None:
         return self._smu
 
+    @property
+    def smu_reader(self) -> RyzenSMU | None:
+        return self._smu_reader
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         self._read_now()
@@ -79,17 +91,19 @@ class SMUTab(QWidget):
         layout = QVBoxLayout(self)
 
         self._profile_banner = QLabel("")
-        self._profile_banner.setStyleSheet(
-            f"background: {theme.BG_SELECTED}; color: {theme.COLOR_ON_SELECTED}; "
-            f"padding: 8px; border-radius: 4px; font: 11px monospace;"
+        wear(
+            self._profile_banner,
+            "background: $BG_SELECTED; color: $COLOR_ON_SELECTED; "
+            "padding: 8px; border-radius: 4px; font: 11px monospace;",
         )
+        self._profile_banner.setWordWrap(True)
         self._profile_banner.setVisible(False)
         layout.addWidget(self._profile_banner)
 
         status_group = QGroupBox("Driver")
         status_layout = QHBoxLayout(status_group)
 
-        self._status_label = QLabel("Looking for the ryzen_smu driver")
+        self._status_label = copyable("Looking for the ryzen_smu driver")
         self._status_label.setFont(QFont("monospace", 10))
         status_layout.addWidget(self._status_label)
 
@@ -106,13 +120,10 @@ class SMUTab(QWidget):
         co_group = QGroupBox("Curve Optimizer per core")
         co_layout = QVBoxLayout(co_group)
 
-        self._table = QTableWidget()
-        self._table.setColumnCount(4)
-        self._table.setHorizontalHeaderLabels(["Core", "CCD", "Now on the CPU", "Value to set"])
+        self._table = data_table("Curve Optimizer per core", ["Core", "CCD", "Now on the CPU", "Value to set"])
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for column in (0, 1):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.sectionResized.connect(self._fit_the_table_to_its_columns)
         self._table.setAlternatingRowColors(True)
         self._table.verticalHeader().setVisible(False)
         co_layout.addWidget(self._table)
@@ -125,13 +136,13 @@ class SMUTab(QWidget):
         bulk_layout.addWidget(self._fill_btn)
 
         self._set_changed_btn = QPushButton(SET_CHANGED)
-        self._set_changed_btn.setToolTip("Writes each core whose Value to set differs from Now on the CPU")
         self._set_changed_btn.clicked.connect(self._apply_changed)
         bulk_layout.addWidget(self._set_changed_btn)
 
         self._reset_btn = QPushButton("Set all to 0")
         self._reset_btn.clicked.connect(self._reset_all_co)
         bulk_layout.addWidget(self._reset_btn)
+        bulk_layout.addStretch()
 
         co_layout.addLayout(bulk_layout)
 
@@ -147,6 +158,7 @@ class SMUTab(QWidget):
         self._restore_btn.clicked.connect(self._restore_co)
         self._restore_btn.setEnabled(False)
         safety_layout.addWidget(self._restore_btn)
+        safety_layout.addStretch()
 
         co_layout.addLayout(safety_layout)
 
@@ -161,15 +173,16 @@ class SMUTab(QWidget):
         load_co_btn.setToolTip("Fills the Value to set column from a JSON file; nothing is written")
         load_co_btn.clicked.connect(self._load_co_profile)
         profile_layout.addWidget(load_co_btn)
+        profile_layout.addStretch()
 
         co_layout.addLayout(profile_layout)
 
         warn = QLabel("Values set here last until the next reboot; the BIOS keeps its own.")
         warn.setWordWrap(True)
-        warn.setStyleSheet(f"color: {theme.COLOR_ORANGE}; padding: 8px;")
+        wear(warn, "color: $COLOR_ORANGE; padding: 8px;")
         co_layout.addWidget(warn)
 
-        layout.addWidget(co_group, 1)  # equivalent-mutant: the only stretching item, any factor fills
+        layout.addWidget(co_group, 1)  # equivalent-mutant(change constant): the only stretching item, any factor fills
 
         self._shaper_group = QGroupBox("Curve Shaper")
         shaper_layout = QHBoxLayout(self._shaper_group)
@@ -177,19 +190,19 @@ class SMUTab(QWidget):
         for column, point in enumerate(SHAPER_POINTS, start=1):
             grid.addWidget(QLabel(point), 0, column, Qt.AlignmentFlag.AlignCenter)
         low, high = SHAPER_MARGINS
-        self._shaper_spins: list[list[QSpinBox]] = []
+        self._shaper_spins: list[list[ValueField]] = []
         for row, band in enumerate(SHAPER_BAND_NAMES, start=1):  # equivalent-mutant: an empty grid row takes no height
             grid.addWidget(QLabel(band), row, 0)
             spins = []
-            for column in range(1, len(SHAPER_POINTS) + 1):
-                spin = QSpinBox()
-                spin.setRange(low, high)
+            for column, point in enumerate(SHAPER_POINTS, start=1):
+                spin = ValueField(f"Curve Shaper {band} at {point}", low, high)
+                spin.changed.connect(self._mark_changed)
                 grid.addWidget(spin, row, column)
                 spins.append(spin)
             self._shaper_spins.append(spins)
         shaper_layout.addLayout(grid)
         side = QVBoxLayout()
-        shaper_layout.addLayout(side, 1)  # equivalent-mutant: the only stretching item, any factor fills
+        shaper_layout.addLayout(side, 1)  # equivalent-mutant(change constant): it alone stretches, any factor fills
         self._shaper_label = QLabel("Not read yet")
         self._shaper_label.setWordWrap(True)
         self._shaper_label.setToolTip(
@@ -198,61 +211,76 @@ class SMUTab(QWidget):
         )
         side.addWidget(self._shaper_label)
         shaper_buttons = QHBoxLayout()
-        self._shaper_write_btn = QPushButton("Write Shaper")
+        self._shaper_write_btn = QPushButton(WRITE_SHAPER)  # equivalent-mutant(revert hunk): it is the same text
         self._shaper_write_btn.clicked.connect(self._write_shaper)
         shaper_buttons.addWidget(self._shaper_write_btn)
         self._shaper_zero_btn = QPushButton("Shaper to 0")
         self._shaper_zero_btn.clicked.connect(self._zero_shaper)
         shaper_buttons.addWidget(self._shaper_zero_btn)
+        shaper_buttons.addStretch()
         side.addLayout(shaper_buttons)
         side.addStretch()
         layout.addWidget(self._shaper_group)
 
-        self._spinboxes: dict[int, QSpinBox] = {}
+        self._spinboxes: dict[int, ValueField] = {}
+        self._now: dict[int, int | None] = {}
+        self._shaper_now: tuple[tuple[int, int, int], ...] | None = None
+        self._unwritten: set[str] = set()
+        self._proven_shaper: tuple[tuple[int, int, int], ...] | None = None
+        self._filled: tuple[str, str, str] | None = None
 
     def set_topology(self, topology: CPUTopology) -> None:
         self._topology = topology
 
         gen = detect_generation(topology.family, topology.model, topology.model_name)
         self._commands = get_commands(gen)
+        self._gen_label.setToolTip("" if self._commands is None else known_text(gen))
 
         smu_available = self._commands is not None and RyzenSMU.is_available()
         has_co = self._commands is not None and self._commands.has_co
 
         if smu_available and has_co:
-            self._smu = RyzenSMU(self._commands)
+            self._smu = RyzenSMU(self._commands, writes=True)
             self._smu.set_topology(topology)
             map_err = core_map_blocked(self._smu)
             if map_err is not None:
                 self._status_label.setText("ryzen_smu driver connected, per-core values unavailable")
-                self._status_label.setStyleSheet(f"color: {theme.COLOR_ORANGE};")
+                wear(self._status_label, "color: $COLOR_ORANGE;")
                 self._status_label.setToolTip(map_err)
                 self._gen_label.setText(f"CPU generation {generation_text(gen)}")
                 self._range_label.setText(f"Writes are off: {map_err}")
                 self._range_label.setWordWrap(True)
             else:
                 self._status_label.setText("ryzen_smu driver connected")
-                self._status_label.setStyleSheet(f"color: {theme.COLOR_PASS};")
+                wear(self._status_label, "color: $COLOR_PASS;")
                 self._gen_label.setText(f"CPU generation {generation_text(gen)}")
                 co_min, co_max = self._commands.co_range
                 self._range_label.setText(f"Allowed values {co_min} to {co_max}")
         elif smu_available and not has_co:
-            self._smu = RyzenSMU(self._commands)
+            self._smu = RyzenSMU(self._commands, writes=self._commands.set_curve_shaper_cmd is not None)
             self._smu.set_topology(topology)
             self._status_label.setText("ryzen_smu driver connected")
-            self._status_label.setStyleSheet(f"color: {theme.COLOR_ORANGE};")
+            wear(self._status_label, "color: $COLOR_ORANGE;")
             self._gen_label.setText(f"CPU generation {generation_text(gen)}")
             self._range_label.setText("This CPU generation has no Curve Optimizer")
         elif self._commands:
             self._status_label.setText("ryzen_smu driver not loaded")
-            self._status_label.setStyleSheet(f"color: {theme.COLOR_FAIL};")
+            wear(self._status_label, "color: $COLOR_FAIL;")
             self._gen_label.setText(f"CPU generation {generation_text(gen)}")
         else:
             self._status_label.setText(f"This CPU generation is not supported ({generation_text(gen)})")
-            self._status_label.setStyleSheet(f"color: {theme.COLOR_ORANGE};")
+            wear(self._status_label, "color: $COLOR_ORANGE;")
 
+        if self._smu is not None:
+            self._smu_reader = RyzenSMU(self._commands)
+            self._smu_reader.set_topology(topology)
         self._backup_btn.setEnabled(smu_available and has_co and core_map_blocked(self._smu) is None)
         self._populate_table()
+
+    def _fit_the_table_to_its_columns(self, resized: int, _was: int, now: int) -> None:
+        table = self._table
+        others = sum(table.columnWidth(column) for column in range(table.columnCount()) if column != resized)
+        table.setFixedWidth(others + now + 2 * table.frameWidth() + table.verticalScrollBar().sizeHint().width())
 
     def _populate_table(self) -> None:
         if not self._topology:
@@ -261,20 +289,23 @@ class SMUTab(QWidget):
         cores = sorted(self._topology.cores.values(), key=lambda c: c.core_id)
         self._table.setRowCount(len(cores))
         self._spinboxes.clear()
+        self._now.clear()
 
         co_min = self._commands.co_range[0] if self._commands else -30
         co_max = self._commands.co_range[1] if self._commands else 30
+        before: QWidget = self._table
 
         for row, core in enumerate(cores):
             self._table.setItem(row, 0, _item(str(core.core_id)))
             self._table.setItem(row, 1, _item(str(core.ccd) if core.ccd is not None else "-"))
             self._table.setItem(row, 2, _item("--"))
 
-            spin = QSpinBox()
-            spin.setRange(co_min, co_max)
-            spin.setValue(0)
+            spin = ValueField(f"Core {core.core_id} value to set", co_min, co_max)
+            spin.changed.connect(self._mark_changed)
             self._spinboxes[core.core_id] = spin
             self._table.setCellWidget(row, 3, spin)
+            QWidget.setTabOrder(before, spin)
+            before = spin
 
         self._refresh_writes()
         if self._smu:
@@ -296,12 +327,11 @@ class SMUTab(QWidget):
     def _read_now(self) -> tuple[dict[int, int], tuple[tuple[int, int, int], ...] | None]:
         if not self._smu or not self._topology:
             return {}, None
-        if core_map_blocked(self._smu) is not None:
-            return {}, None
 
         max_retries = 2
         offsets = {}
-        for core_id, row in self._core_row_map().items():
+        rows = self._core_row_map() if core_map_blocked(self._smu) is None else {}
+        for core_id, row in rows.items():
             val = self._smu.get_co_offset(core_id)
             if val is None:
                 for _ in range(max_retries):
@@ -312,34 +342,71 @@ class SMUTab(QWidget):
             self._table.setItem(row, 2, _item(text))
             if val is not None:
                 offsets[core_id] = val
+            self._now[core_id] = val
+            if val is not None and self._spinboxes[core_id].held() is None:
+                self._spinboxes[core_id].hold(val)
         return offsets, self._read_shaper()
 
+    def _mark_changed(self) -> None:
+        """A value the CPU was not read to run stands out until it is. A value typed or loaded for an unreadable core
+        counts, since Set changed sends it too and names it when the driver refuses it; a field that holds none is not
+        sent and does not stand out, and without any read there is nothing to differ from."""
+        for core_id, now in self._now.items():
+            _stand_out(self._spinboxes[core_id], self._spinboxes[core_id].held() not in (None, now))
+        for row, spins in enumerate(self._shaper_spins):
+            for column, spin in enumerate(spins):
+                now = None if self._shaper_now is None else self._shaper_now[row][column]
+                _stand_out(spin, now is not None and spin.held() not in (None, now))
+
     def _fill_from_cpu(self) -> None:
+        """Put what the CPU runs into the fields, 0 if unreadable. The CO fields stay when no core could be read."""
         offsets, bands = self._read_now()
-        for core_id, val in offsets.items():
-            if core_id in self._spinboxes:
-                self._spinboxes[core_id].setValue(val)
         if offsets:
-            self._profile_banner.setVisible(False)
-        self._fill_shaper(bands)
+            self._nothing_unwritten()
+            self._fill_co(offsets)
+        if WRITE_SHAPER not in self._unwritten:
+            self._fill_shaper(bands)
+
+    def _fill_co(self, offsets: dict[int, int | None]) -> None:
+        """The field of a core that gave no reading holds no value: it takes the first one the core reads, unless one
+        was typed or loaded into it before."""
+        for core_id, spin in self._spinboxes.items():
+            spin.hold(offsets.get(core_id))
 
     def _read_shaper(self) -> tuple[tuple[int, int, int], ...] | None:
         bands, said = shaper_read(self._smu)
         self._shaper_label.setText(said)
+        self._shaper_now = bands
+        if bands is not None:
+            for field, margin in zip(self._shaper_fields(), chain.from_iterable(bands), strict=True):
+                if field.held() is None:
+                    field.hold(margin)
+        self._mark_changed()
         return bands
 
     def _fill_shaper(self, bands: tuple[tuple[int, int, int], ...] | None) -> None:
-        for row, margins in enumerate(bands or ()):
-            for column, margin in enumerate(margins):
-                self._shaper_spins[row][column].setValue(margin)
+        fields = self._shaper_fields()
+        margins = [None] * len(fields) if bands is None else chain.from_iterable(bands)
+        for field, margin in zip(fields, margins, strict=True):  # equivalent-mutant: each margin has its field
+            field.hold(margin)
+
+    def _shaper_fields(self) -> list[ValueField]:
+        return list(chain.from_iterable(self._shaper_spins))
 
     def _write_shaper(self) -> None:
-        self._shaper_write(tuple(tuple(spin.value() for spin in spins) for spins in self._shaper_spins))
+        """A field that holds no value takes the Curve Shaper's reading of this moment."""
+        if self._smu and not self._tuner_active:
+            self._read_shaper()
+            if any(field.held() is None for field in self._shaper_fields()):
+                unread = "The Curve Shaper gave no reading, and a field nobody typed has no value to write."
+                QMessageBox.warning(self, "Not written", unread)
+                return
+        self._shaper_write(tuple(tuple(spin.value() for spin in spins) for spins in self._shaper_spins), typed=True)
 
     def _zero_shaper(self) -> None:
-        self._shaper_write(tuple((0, 0, 0) for _ in SHAPER_BAND_NAMES))
+        self._shaper_write(NO_SHAPER, typed=False)
 
-    def _shaper_write(self, bands: tuple[tuple[int, int, int], ...]) -> None:
+    def _shaper_write(self, bands: tuple[tuple[int, int, int], ...], typed: bool) -> None:
         if not self._smu:
             QMessageBox.warning(self, "No driver", "The ryzen_smu driver is not available.")
             return
@@ -349,13 +416,18 @@ class SMUTab(QWidget):
             "the Curve Shaper", f"The Curve Shaper becomes: {shaper_words(SHAPER_BAND_NAMES, bands)}."
         ):
             return
-        self._write(lambda: self._set_shaper(bands))
+        self._write(lambda: self._set_shaper(bands, typed))
 
-    def _set_shaper(self, bands: tuple[tuple[int, int, int], ...]) -> None:
-        problem = self._smu.set_curve_shaper(bands)
+    def _set_shaper(self, bands: tuple[tuple[int, int, int], ...], typed: bool) -> None:
+        """Write a typed table, which the driver reads the Curve Shaper before, or send every band back to 0, and
+        read it back. A typed one that was refused stays in its fields."""
+        problem = self._smu.set_curve_shaper(bands) if typed else self._smu.put_back_curve_shaper(bands)
+        now = self._read_shaper()
         if problem is not None:
             QMessageBox.warning(self, "Write failed", f"The Curve Shaper was not set: {problem}.")
-        self._fill_shaper(self._read_shaper())
+        if problem is None or not typed:
+            self._fill_shaper(self._proven_shaper or now or bands)
+        self._ask_for_proven_shaper()
 
     def _refresh_writes(self) -> None:
         can_write = (
@@ -370,18 +442,20 @@ class SMUTab(QWidget):
         self._restore_btn.setEnabled(can_write and self._smu.has_backup())
         for spin in self._spinboxes.values():
             spin.setEnabled(not self._tuner_active)
-        self._set_changed_btn.setToolTip("Off while the Auto-Tuner runs" if self._tuner_active else "")
+        self._set_changed_btn.setToolTip("Off while the Auto-Tuner runs" if self._tuner_active else SET_CHANGED_TELLS)
         can_shape = (
             not self._tuner_active
             and self._smu is not None
             and self._commands is not None
             and self._commands.set_curve_shaper_cmd is not None
         )
+        if self._filled is not None:
+            self._tell_filled(*self._filled)
         self._shaper_write_btn.setEnabled(can_shape)
         self._shaper_zero_btn.setEnabled(can_shape)
         for spins in self._shaper_spins:
             for spin in spins:
-                spin.setEnabled(not self._tuner_active)
+                spin.setEnabled(can_shape)
 
     def _refused_while_tuning(self) -> bool:
         if self._tuner_active:
@@ -408,10 +482,13 @@ class SMUTab(QWidget):
         changed = {
             core_id: spin.value()
             for core_id, spin in sorted(self._spinboxes.items())
-            if now.get(core_id) != spin.value()
+            if spin.held() not in (None, now.get(core_id))
         }
         if not changed:
-            QMessageBox.information(self, "Nothing to set", "Every core is already at its Value to set.")
+            self._written(SET_CHANGED)
+            unread = any(spin.held() is None for spin in self._spinboxes.values())
+            which = "Every core that reads" if unread else "Every core"
+            QMessageBox.information(self, "Nothing to set", f"{which} is already at its Value to set.")
             return
         summary = ", ".join(f"C{core} {now.get(core, UNREADABLE)} to {value}" for core, value in changed.items())
         if not self._confirm_write("Curve Optimizer values", f"These cores change: {summary}"):
@@ -425,7 +502,37 @@ class SMUTab(QWidget):
         if failed:
             QMessageBox.warning(self, "Write failed", f"These cores could not be set: {failed}.")
         else:
-            self._profile_banner.setVisible(False)
+            self._written(SET_CHANGED)
+
+    def _written(self, button: str) -> None:
+        """The banner goes once each button it names has written what was filled in."""
+        self._unwritten.discard(button)
+        if not self._unwritten:
+            self._nothing_unwritten()
+
+    def _nothing_unwritten(self) -> None:
+        self._unwritten, self._proven_shaper = set(), None
+        self._profile_banner.setVisible(False)
+
+    def _ask_for_proven_shaper(self) -> None:
+        """A loaded session's values hold only with its Curve Shaper, so its table is still to be written unless the CPU
+        runs it."""
+        if self._proven_shaper is None:
+            return
+        if self._proven_shaper == self._shaper_now:
+            self._written(WRITE_SHAPER)
+            return
+        self._tell_filled(
+            "Values and Curve Shaper of a tuning session are filled in.",
+            f"Write both: {SET_CHANGED} and {WRITE_SHAPER}.",
+        )
+        self._unwritten.add(WRITE_SHAPER)
+
+    def _tell_filled(self, filled: str, press: str, note: str = "") -> None:
+        """Say in the banner what was filled in and what to press for it, or that nothing can be written now."""
+        self._filled = filled, press, note
+        said = (filled, press if self._set_changed_btn.isEnabled() else "They cannot be written now.", note)
+        self._profile_banner.setText(" ".join(filter(None, said)))
 
     def _reset_all_co(self) -> None:
         if not self._smu:
@@ -441,7 +548,7 @@ class SMUTab(QWidget):
     def _set_zero(self) -> None:
         failed = []
         if not self._smu.reset_all_co():
-            failed = [core_id for core_id in self._spinboxes if not self._smu.set_co_offset(core_id, 0)]
+            failed = [core_id for core_id in self._spinboxes if not self._smu.put_back_co_offset(core_id, 0)]
         self._fill_from_cpu()
         if failed:
             QMessageBox.warning(self, "Write failed", f"These cores could not be set to 0: {failed}.")
@@ -500,6 +607,13 @@ class SMUTab(QWidget):
     def _save_co_profile(self) -> None:
         from corecycler.config.settings import save_co_profile
 
+        held = {core: spin.held() for core, spin in self._spinboxes.items()}
+        left = sorted(core for core, value in held.items() if value is None)
+        offsets = {core: value for core, value in held.items() if value is not None}
+        if not offsets:
+            nothing = "No core gave a reading and no value was typed, so there is nothing to save."
+            QMessageBox.warning(self, "Not saved", nothing)
+            return
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save values to file",
@@ -509,14 +623,15 @@ class SMUTab(QWidget):
         if not path:
             return
 
-        offsets = {core_id: spin.value() for core_id, spin in self._spinboxes.items()}
+        named = f"Core {left[0]}" if len(left) == 1 else f"Cores {', '.join(str(core) for core in left)}"
+        out = f" {named} gave no reading and {'is' if len(left) == 1 else 'are'} left out." if left else ""
         cpu_model = ""
         if self._topology:
             cpu_model = self._topology.model_name
 
         try:
             save_co_profile(offsets, Path(path), cpu_model=cpu_model, source="manual")
-            QMessageBox.information(self, "Saved", f"The values are saved in {path}.")
+            QMessageBox.information(self, "Saved", f"The values are saved in {path}.{out}")
         except Exception as e:
             QMessageBox.warning(self, "Not saved", f"The values could not be saved: {e}")
 
@@ -545,17 +660,25 @@ class SMUTab(QWidget):
         self.set_co_profile(profile, Path(path).name)
 
     def set_co_profile(self, profile: dict[int, int], source: str = "a tuning session") -> None:
+        """Fill in these values. Every other core shows what the CPU runs, read now, so Set changed writes these
+        alone."""
+        self._read_now()
+        self._fill_co(self._now)
+        if self._unwritten:
+            self._fill_shaper(self._shaper_now)
         altered: list[str] = []
         for core_id, offset in profile.items():
             spin = self._spinboxes.get(core_id)
             if spin is None:
                 altered.append(f"core {core_id}: this CPU has no such core")
                 continue
-            spin.setValue(offset)
+            spin.hold(offset)
             if spin.value() != offset:
                 altered.append(f"core {core_id}: {offset} is outside the allowed values, {spin.value()} is set")
-        self._profile_banner.setText(f"Values from {source} are in Value to set. Press {SET_CHANGED} to write them.")
+        self._mark_changed()
+        self._tell_filled(f"Values from {source} are in Value to set.", f"Press {SET_CHANGED} to write them.")
         self._profile_banner.setVisible(True)
+        self._unwritten, self._proven_shaper = {SET_CHANGED}, None
         if altered:
             QMessageBox.warning(
                 self,
@@ -563,11 +686,33 @@ class SMUTab(QWidget):
                 "Some values could not be taken as they were:\n" + "\n".join(altered),
             )
 
+    def set_shaper_profile(self, bands: tuple[tuple[int, int, int], ...]) -> None:
+        """Fill in the Curve Shaper a session proved its CO with, once that CO is filled in."""
+        if self._commands is None or self._commands.set_curve_shaper_cmd is None:
+            if any(any(margins) for margins in bands):
+                filled, press, _ = self._filled
+                self._tell_filled(
+                    filled,
+                    press,
+                    "They were proven with a Curve Shaper that cannot be written here: "
+                    f"{shaper_words(SHAPER_BAND_NAMES, bands)}.",
+                )
+            return
+        self._proven_shaper = bands
+        self._fill_shaper(bands)
+        self._ask_for_proven_shaper()
+
     def _core_row_map(self) -> dict[int, int]:
         if not self._topology:
             return {}
         cores = sorted(self._topology.cores.keys())
         return {cid: row for row, cid in enumerate(cores)}
+
+
+def _stand_out(field: QSpinBox, changed: bool) -> None:
+    sheet = CHANGED if changed else ""
+    if field.property(SHEET) != sheet:
+        wear(field, sheet)
 
 
 def _item(text: str) -> QTableWidgetItem:

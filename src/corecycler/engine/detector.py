@@ -23,6 +23,7 @@ MCE_POLL = Path("/sys/devices/system/machinecheck/machinecheck0/check_interval")
 MCE_POLL_MAX_S = 5
 MCE_POLL_KERNEL_DEFAULT_S = 300
 MCE_TIMER_ROUNDING_S = 1
+MCE_CORRECTED_SWITCHES = (("ignore_ce", "ignored"), ("dont_log_ce", "not logged"))
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 KMSG_READ_SIZE = 8192
 KMSG_MAX_READS = 4096
@@ -47,6 +48,7 @@ _SEVERITIES: frozenset[str] = frozenset(
         "Corrected error, no action required.",
     }
 )
+MACHINE_CHECK_LOGGED = "Machine check events logged"
 _HARDWARE_ERROR = re.compile(r"(?:mce: )?\[Hardware Error\]: (.*)")
 _DECODER = re.compile(r"CPU:(\d+) \([0-9a-f]+:[0-9a-f]+:[0-9a-f]+\) MC(\d+)_STATUS\[[^\]]*\]: 0x([0-9a-f]{16})")
 _FALLBACK = re.compile(r"CPU (\d+): Machine Check(?: Exception)?: [0-9a-f]+ Bank (\d+): ([0-9a-f]{16})")
@@ -58,11 +60,13 @@ _DECODER_IPID = re.compile(r"IPID: 0x([0-9a-f]{16})")
 _FALLBACK_IPID = re.compile(r"TSC [0-9a-f]+ .*?\bIPID ([0-9a-f]+)")
 _BANK_NAME = re.compile(r"(.+) Ext\. Error Code: ")
 _TROUBLE = re.compile(
-    r"(?:NMI )?(?:watchdog: )?BUG: soft lockup - CPU#\d+ stuck"
+    r"(?:NMI )?(?:watchdog: )?BUG: soft lockup - CPU#(\d+) stuck"
     r"|(?:NMI )?(?:watchdog: )?(?:CPU\d+: )?Watchdog detected hard LOCKUP on cpu \d+"
     r"|Kernel panic - not syncing"
+    r"|rcu: INFO: \S+ (?:self-)?detected (?:expedited )?stalls?\b"
     r"|Oops: "
     r"|kernel BUG at "
+    r"|BUG: Bad page "
 )
 _SEGFAULT = re.compile(r"(.+)\[(\d+)\]: segfault at ")
 _TRAP = re.compile(r"traps: (.+)\[(\d+)\] (?:trap |general protection fault)")
@@ -89,8 +93,8 @@ class CoreMachineCheck:
 
 @dataclass(frozen=True, slots=True)
 class UnblamedMachineCheck:
-    logged_by_cpu: int
-    bank: int
+    logged_by_cpu: int | None
+    bank: int | None
     corrected: bool
     message: str
     raw_ts: float
@@ -100,6 +104,7 @@ class UnblamedMachineCheck:
 class KernelTrouble:
     message: str
     raw_ts: float
+    stuck_cpu: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +223,13 @@ def _open_record(raw_ts: float, text: str, body: str) -> _OpenRecord | None:
     return None
 
 
+def _without_details(raw_ts: float, text: str) -> UnblamedMachineCheck:
+    # why: only the kernel's Correctable Errors Collector takes an event before its details are printed or counted
+    return UnblamedMachineCheck(
+        logged_by_cpu=None, bank=None, corrected=True, message=f"{text.strip()}, with no details", raw_ts=raw_ts
+    )
+
+
 def _program_fault(raw_ts: float, text: str) -> ProgramFault | None:
     found = _SEGFAULT.match(text) or _TRAP.match(text)
     if found is None:
@@ -244,16 +256,25 @@ def parse_kernel_records(
 ) -> tuple[list[KernelEvent], list[tuple[float, str]]]:
     events: list[KernelEvent] = []
     record: _OpenRecord | None = None
+    logged: tuple[float, str] | None = None
     for raw_ts, text in lines:
-        trouble = _TROUBLE.match(text) is not None
+        anchor = _TROUBLE.match(text)
+        trouble = anchor is not None
         hardware = _HARDWARE_ERROR.match(text)
         body = "" if hardware is None else hardware.group(1)
         opened = None if hardware is None else _open_record(raw_ts, text, body)
-        if record is not None and (trouble or opened is not None or body in _SEVERITIES):
+        announced = body == MACHINE_CHECK_LOGGED
+        if logged is not None and (hardware is None or announced):
+            events.append(_without_details(*logged))
+        logged = (raw_ts, text) if announced else None
+        if record is not None and (trouble or opened is not None or announced or body in _SEVERITIES):
             events.append(record.event())
             record = None
         if trouble:
-            events.append(KernelTrouble(message=text.strip(), raw_ts=raw_ts))
+            stuck = anchor.group(1)
+            events.append(
+                KernelTrouble(message=text.strip(), raw_ts=raw_ts, stuck_cpu=None if stuck is None else int(stuck))
+            )
         elif opened is not None:
             record = opened
         elif record is not None and hardware is not None:
@@ -263,9 +284,13 @@ def parse_kernel_records(
                 record = None
         elif (fault := _program_fault(raw_ts, text)) is not None:
             events.append(fault)
-    if record is not None and final:
+    if not final:
+        return events, [*filter(None, [logged])] if record is None else record.lines
+    if record is not None:
         events.append(record.event())
-    return events, ([] if record is None or final else record.lines)
+    if logged is not None:
+        events.append(_without_details(*logged))
+    return events, []
 
 
 def _kmsg_lines(chunk: bytes) -> tuple[list[tuple[float, str]], list[str]]:
@@ -515,10 +540,27 @@ def mce_poll_problem(path: Path = MCE_POLL) -> str | None:
         seconds = int(path.read_text().strip())
     except (OSError, ValueError) as exc:
         return f"machine-check poll interval unreadable: {exc}; set it: {command}"
-    if seconds > MCE_POLL_MAX_S:
-        return (
-            f"machine-check poll every {seconds} s, above {MCE_POLL_MAX_S} s, so corrected errors log late: {command}"
-        )
+    if 0 < seconds <= MCE_POLL_MAX_S:
+        return None
+    return (
+        f"machine-check poll every {seconds} s, above {MCE_POLL_MAX_S} s, so corrected errors log late: {command}"
+        if seconds > 0  # equivalent-mutant(change constant): a poll of 1 s returned above
+        else f"machine-check poll off ({path} is {seconds}), so corrected errors may never be logged: {command}"
+    )
+
+
+def mce_corrected_problem(root: Path = MCE_POLL.parent) -> str | None:
+    for name, effect in MCE_CORRECTED_SWITCHES:
+        switch = root / name
+        try:
+            value = int(switch.read_text().strip())
+        except (OSError, ValueError) as exc:
+            return f"machine-check switch {switch} unreadable: {exc}, so corrected errors may never be logged"
+        if value:
+            return (
+                f"corrected machine checks are {effect} ({switch} is {value}), so a core that makes them could pass: "
+                f"echo 0 | sudo tee {switch}, or drop mce={name} from the kernel command line"
+            )
     return None
 
 
@@ -533,6 +575,24 @@ def mce_settle_s(path: Path = MCE_POLL) -> float:
 
 
 @contextmanager
+def hand_run_mce_poll(
+    say: Callable[[str], None], wait: Callable[[float], object], root: Path = MCE_POLL.parent
+) -> Iterator[tuple[str, ...]]:
+    """The poll raised while a test started by hand runs. Raising it makes the kernel log what the CPU still held from
+    before, so the test begins one poll later. Such a test has no preflight that refuses, so what still hides a
+    corrected error or logs it late is said and handed to the caller."""
+    poll = root / MCE_POLL.name
+    with fast_mce_poll(say, poll):
+        gaps = tuple(filter(None, (mce_corrected_problem(root), mce_poll_problem(poll))))
+        for gap in gaps:
+            say(gap)
+        settle = mce_settle_s(poll)
+        say(f"log check of {settle:g} s before the first load: what it finds is from before the run")
+        wait(settle)
+        yield gaps
+
+
+@contextmanager
 def fast_mce_poll(say: Callable[[str], None], path: Path = MCE_POLL) -> Iterator[int]:
     try:
         before = int(path.read_text().strip())
@@ -540,7 +600,7 @@ def fast_mce_poll(say: Callable[[str], None], path: Path = MCE_POLL) -> Iterator
         say(f"machine-check poll not raised: {path} unreadable: {exc}")
         before = None
     raised = False
-    if before is not None and before > MCE_POLL_MAX_S:
+    if before is not None and not 0 < before <= MCE_POLL_MAX_S:
         try:
             path.write_text(f"{MCE_POLL_MAX_S}\n")
         except OSError as exc:
@@ -549,7 +609,7 @@ def fast_mce_poll(say: Callable[[str], None], path: Path = MCE_POLL) -> Iterator
             raised = True
             say(f"machine-check poll raised from {before} s to {MCE_POLL_MAX_S} s for this run")
     try:
-        yield MCE_POLL_KERNEL_DEFAULT_S if before is None else before
+        yield before if before is not None and before > 0 else MCE_POLL_KERNEL_DEFAULT_S
     finally:
         if raised:
             try:

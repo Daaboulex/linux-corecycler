@@ -13,10 +13,11 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
@@ -39,24 +40,26 @@ from corecycler.cli import EXIT_ASKS, EXIT_LOCKED, EXIT_MEANINGS, EXIT_REFUSED
 from corecycler.config import tools
 from corecycler.config.paths import atomic_write, child_environment, data_dir, hand_back
 from corecycler.engine import detector as kernel
+from corecycler.gui.smu_tab import SHAPER_POINTS
 from corecycler.gui.style import (
     SESSION_STATUS_LABELS,
     button_qss,
+    event_text,
     pause_text,
     power_text,
     shown_status,
     stage_label,
-    theme,
     tuner_phase_label,
+    wear,
 )
 from corecycler.gui.tool_prompt import ensure_tool
-from corecycler.gui.widgets import add_setting, note, setting_grid, spoken
+from corecycler.gui.widgets import add_setting, copyable, data_table, note, setting_grid, spoken
 from corecycler.history.timefmt import format_local
 from corecycler.monitor.frequency import cpu_ranges, read_power_state
 from corecycler.monitor.power_profile import power_profile
 from corecycler.smu.writer_lock import running_driver
-from corecycler.tuner.live import ONE_CORE_STAGES, config_to_json, read_stored
-from corecycler.tuner.live_hw import sched_ext_note
+from corecycler.tuner.live import ONE_CORE_STAGES, SPLIT_LEFT_AT_ZERO, config_to_json, read_stored, split_of
+from corecycler.tuner.live_hw import MODULE_COMMAND, sched_ext_note
 from corecycler.tuner.machine.types import (
     HELD_STATUSES,
     KNOB_FLOOR,
@@ -64,6 +67,7 @@ from corecycler.tuner.machine.types import (
     Mode,
     PauseReason,
     Phase,
+    Split,
     Stage,
     Stored,
 )
@@ -142,7 +146,12 @@ KNOB_TEXT: dict[str, dict[str, tuple[str, str, str]]] = {
             f" {WARM_HOLD[0]:.0f} {DEGREES}, or from {REST_MARGIN_C:.0f} {DEGREES} above the Tctl read before its"
             " load when that is warmer, over the same span and below the hot loads' hold.",
         ),
-        "idle": ("Idle segment", "s", "A few cores wake briefly between long rests, where the clocks boost highest."),
+        "idle": (
+            "Idle segment",
+            "s",
+            "A few cores wake briefly between long rests, where the clocks boost highest. Under two minutes they may"
+            " wake too little to be judged.",
+        ),
         "transient_window_s": (
             "Clean time needed, changing loads",
             "s",
@@ -196,6 +205,18 @@ ORDER_LABELS = {
     Method.RANDOM: "Random",
 }
 THREADS = {"1t": "one thread", "2t": "two threads"}
+BOTH = "Both mode"
+BUTTON_TELLS = {
+    "Start": "Start a new session with these settings",
+    "Pause": "Pause: a one-core test finishes first, an all-core test stops",
+    "Stop": "Stop now; the session stays paused",
+    "Abort": "Put every owned core back to its baseline and end the session; Resume can take it up again",
+    "Resume": "Go on with this session",
+    "Validate": "Prove a completed session's values again",
+    BOTH: "Prove a completed session's values together with the Curve Shaper table computed from them",
+    "Continue": "After a setup change: carry the proven values into a new session",
+    "Restart": "After a setup change: start over with the same settings",
+}
 SINGULAR = {"counts": "count", "passes": "pass", "times": "time", "cores": "core"}
 SET_BY_THE_TAB = ("mode", "method", "selected", "stage_seconds", "starts")
 STAGE_DEFAULT = next(f.default for f in fields(MachineConfig) if f.name == "stage_seconds")
@@ -284,22 +305,27 @@ class SessionView:
     problem: str | None
     test: dict | None
     events: tuple[dict, ...]
+    pause: dict | None
     endurance: tuple[int, int] | None = None
 
+    def _paused_over(self, reason: PauseReason) -> bool:
+        return self.pause is not None and self.pause["message"].startswith(f"{reason.value}:")
+
     def setup_changed(self) -> bool:
-        paused = [event for event in self.events if event["severity"] == "paused"]
-        return (
-            self.status == "paused"
-            and bool(paused)
-            and paused[-1]["message"].startswith(f"{PauseReason.SETUP_CHANGED.value}:")
-        )
+        return self._paused_over(PauseReason.SETUP_CHANGED)
+
+    def written_by_another(self, boot: str) -> str | None:
+        """The pause over another program's CO write in this boot, the only one a resume can take back."""
+        theirs = self._paused_over(PauseReason.OUTSIDE_WRITE) and self.pause["boot_id"].replace("-", "") == boot
+        return self.pause["message"] if theirs else None
 
 
 def read_view(db: HistoryDB, boot: str) -> SessionView | None:
-    newest = db.list_machine_sessions(limit=1)
-    if not newest:
+    stored = db.list_machine_sessions()
+    if not stored:
         return None
-    session_id, status = newest[0].id, newest[0].status
+    shown = next((each for each in stored if each.status in HELD_STATUSES), stored[0])
+    session_id, status = shown.id, shown.status
     stored, problem = read_stored(db, session_id)
     test = db.open_tuner_test(session_id, boot)
     enduring = test is not None and test["stage"] == Stage.ENDURANCE
@@ -310,8 +336,75 @@ def read_view(db: HistoryDB, boot: str) -> SessionView | None:
         problem,
         test,
         tuple(db.get_tuner_events(session_id, limit=30)),
+        db.last_tuner_event(session_id, "paused") if status == "paused" else None,
         db.endurance_tally(session_id) if enduring else None,
     )
+
+
+NEXT_STEP = "next_step"
+GOES_ON = ("Resume", "Start")
+
+
+def facts_table(name: str, headers: list[str], rows: list[list[str]]) -> QTableWidget:
+    table = data_table(name, headers)
+    table.setRowCount(len(rows))
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+    table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    table.verticalHeader().hide()
+    for row, cells in enumerate(rows):
+        for column, cell in enumerate(cells):
+            table.setItem(row, column, QTableWidgetItem(cell))
+    table.setSizeAdjustPolicy(QTableWidget.SizeAdjustPolicy.AdjustToContents)
+    return table
+
+
+class SplitDialog(QDialog):
+    """A completed session's split, the CO per core and the Curve Shaper table Both mode would write and prove."""
+
+    def __init__(self, session_id: int, found: Split, parent: QWidget | None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{BOTH}: session {session_id}")
+        limits, bounds = dict(found.limits), dict(found.bounds)
+        self.cores = facts_table(
+            "CO per core",
+            ["Core", "CO", "Single-core limit", "Failed at"],
+            [
+                [
+                    str(core),
+                    str(value),
+                    f"{limits[core]}, CO past it" if core in found.past else str(limits[core]),
+                    f"{bounds[core].value} in test {bounds[core].test} ({bounds[core].stage})"
+                    if core in bounds
+                    else "",
+                ]
+                for core, value in found.co
+            ],
+        )
+        self.shaper = facts_table(
+            "Curve Shaper", ["Band", *SHAPER_POINTS], [[band, *map(str, points)] for band, points in found.shaper]
+        )
+        left = "\n".join(f"{cells} left at 0: {reason}" for cells, reason in SPLIT_LEFT_AT_ZERO)
+        self.shaper.setToolTip(left)
+        self.shaper.setAccessibleDescription(left)
+        binding = ", ".join(f"core {core}" for core in found.binding)
+        self.start = QPushButton("Start")
+        self.start.clicked.connect(self.accept)
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.reject)
+        self.cancel.setDefault(True)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(self.start)
+        buttons.addWidget(self.cancel)
+        column = QVBoxLayout(self)
+        column.addWidget(QLabel(f"CO per core, as session {session_id} holds it after its all-core stages"))
+        column.addWidget(self.cores)
+        column.addWidget(QLabel(f"Curve Shaper: Max at 50 C set by {binding}, {found.gap} between CO and limit"))
+        column.addWidget(self.shaper)
+        column.addWidget(QLabel("Start writes both and proves them in a new session."))
+        column.addLayout(buttons)
 
 
 class TunerTab(QWidget):
@@ -319,6 +412,7 @@ class TunerTab(QWidget):
     tuner_core_testing = Signal(int, str)
     tuner_core_elapsed = Signal(int, float)
     tuner_core_info = Signal(int, int, str)
+    tuner_core_gone = Signal(int)
 
     def __init__(
         self,
@@ -336,6 +430,7 @@ class TunerTab(QWidget):
         self._test_running = False
         self._view: SessionView | None = None
         self._shown: dict[int, tuple[str, int, str]] = {}
+        self._tell_again = False
         self._newest_event: int | None = None
         self._knobs: dict[str, QWidget] = {}
         self._stage_spins: dict[str, QDoubleSpinBox] = {}
@@ -409,6 +504,7 @@ class TunerTab(QWidget):
         column.addWidget(self._advanced)
         column.addStretch(1)
         scroll = QScrollArea()
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setMinimumWidth(group.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width())
@@ -445,14 +541,16 @@ class TunerTab(QWidget):
 
     def _build_live(self) -> QVBoxLayout:
         column = QVBoxLayout()
-        self._status = QLabel("No tuning session")
+        self._status = copyable("No tuning session")
+        self._status.setWordWrap(True)
         self._range = QLabel("")
         self._range.setWordWrap(True)
-        self._driver = QLabel("")
-        self._driver.setStyleSheet(f"color: {theme.COLOR_TEXT_DIM};")
+        self._driver = copyable("")
+        self._driver.setWordWrap(True)
+        wear(self._driver, "color: $COLOR_TEXT_DIM;")
         self._test = QLabel("")
         self._test.setWordWrap(True)
-        self._reminder = QLabel("")
+        self._reminder = copyable("")
         self._reminder.setWordWrap(True)
         column.addWidget(self._status)
         column.addWidget(self._range)
@@ -470,20 +568,25 @@ class TunerTab(QWidget):
             ("Validate", lambda: self._on_session("validate")),
             ("Continue", lambda: self._on_session("continue")),
             ("Restart", lambda: self._on_session("restart")),
+            (BOTH, self._on_both),
         ):
             button = QPushButton(name)
+            button.setToolTip(BUTTON_TELLS[name])
+            button.setAccessibleDescription(BUTTON_TELLS[name])
             button.clicked.connect(action)
             buttons.addWidget(button, *divmod(len(self._buttons), 4))
             self._buttons[name] = button
-        self._buttons["Start"].setStyleSheet(button_qss(theme.BTN_GREEN))
-        self._buttons["Abort"].setStyleSheet(button_qss(theme.BTN_RED))
+        for name in GOES_ON:
+            wear(self._buttons[name], button_qss("BTN_GREEN", f'[{NEXT_STEP}="true"]'))
+        wear(self._buttons["Abort"], button_qss("BTN_RED"))
         column.addLayout(buttons)
-        self._cores = QTableWidget(0, 4)
-        self._cores.setHorizontalHeaderLabels(["Core", "Tuner value", "Phase", "Failed at"])
+        self._cores = data_table("Tuned cores", ["Core", "Tuner value", "Phase", "Failed at"])
         self._cores.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self._cores.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._cores.verticalHeader().hide()
         column.addWidget(self._cores, 1)
         self._events = QPlainTextEdit()
+        self._events.setAccessibleName("Session log")
         self._events.setReadOnly(True)
         column.addWidget(self._events, 1)
         return column
@@ -523,11 +626,16 @@ class TunerTab(QWidget):
         self._test_running = running
         self._enable_controls()
 
+    def tell_cores_again(self) -> None:
+        self._tell_again = True
+        self.refresh()
+
     def refresh(self) -> None:
         self._reap()
         running = self.is_running
         if running != self._running:
             self._running = running
+            self._tell_again = True
             self.tuner_running_changed.emit(running)
         seen = self._view
         self._view = read_view(self._db, kernel.read_boot_id()) if self._db is not None else None
@@ -556,23 +664,27 @@ class TunerTab(QWidget):
         view = self._view
         return view if view is not None and view.status in HELD_STATUSES else None
 
+    def _tell(self, status: str) -> None:
+        self._status.setText(status)
+        self._status.setToolTip(status)
+
     def _show(self) -> None:
         view = self._view
-        if view is None:
-            self._status.setText("No tuning session")
-            return
-        pause = [event for event in view.events if event["severity"] == "paused"]
-        reason = f". {pause_text(pause[-1]['message'])}" if view.status == "paused" and pause else ""
-        shown = shown_status(view.status, self._running)
-        status = SESSION_STATUS_LABELS.get(shown, shown)
-        unread = "" if view.problem is None else f"; {view.problem}"
-        self._status.setText(f"Session {view.session_id}: {status}{reason}{unread}")
         self._show_test(view)
         self._show_cores(view)
         self._show_events(view)
+        if view is None:
+            off = "History is off: no history database is open, so no session is shown"
+            self._tell("No tuning session" if self._db else off)
+            return
+        reason = "" if view.pause is None else f". {pause_text(view.pause['message'])}"
+        shown = shown_status(view.status, self._running)
+        status = SESSION_STATUS_LABELS.get(shown, shown)
+        unread = "" if view.problem is None else f"; {view.problem}"
+        self._tell(f"Session {view.session_id}: {status}{reason}{unread}")
 
-    def _show_test(self, view: SessionView) -> None:
-        test = view.test if self._running else None
+    def _show_test(self, view: SessionView | None) -> None:
+        test = view.test if view is not None and self._running else None
         if test is None:
             self._test.setText("")
             return
@@ -595,10 +707,14 @@ class TunerTab(QWidget):
         cores = sorted(self._topology.cores.items()) if self._topology is not None else ()
         return tuple(core for core, info in cores if cpus.intersection(info.logical_cpus))
 
-    def _show_cores(self, view: SessionView) -> None:
-        records = view.stored.cores if view.stored is not None else ()
+    def _show_cores(self, view: SessionView | None) -> None:
+        records = view.stored.cores if view is not None and view.stored is not None else ()
         self._cores.setRowCount(len(records))
-        testing = self._loaded_cores(view.test) if view.test is not None and self._running else ()
+        for core in self._shown.keys() - {record.core for record in records}:
+            del self._shown[core]
+            self.tuner_core_gone.emit(core)
+        testing = self._loaded_cores(view.test) if records and view.test is not None and self._running else ()
+        again, self._tell_again = self._tell_again, False
         for row, record in enumerate(records):
             fail = "" if record.fb is None else str(record.fb)
             texts = (str(record.core), str(record.value), tuner_phase_label(record.phase), fail)
@@ -606,19 +722,21 @@ class TunerTab(QWidget):
                 self._cores.setItem(row, column, QTableWidgetItem(text))
             state = "testing" if record.core in testing else GRID_STATE[record.phase]
             shown = (state, record.value, record.phase.value)
-            if self._shown.get(record.core) != shown:
+            if again or self._shown.get(record.core) != shown:
                 self._shown[record.core] = shown
-                self.tuner_core_testing.emit(record.core, state)
                 self.tuner_core_info.emit(record.core, record.value, record.phase.value)
+                self.tuner_core_testing.emit(record.core, state)
 
-    def _show_events(self, view: SessionView) -> None:
-        newest = view.events[-1]["id"] if view.events else None
+    def _show_events(self, view: SessionView | None) -> None:
+        events = view.events if view is not None else ()
+        newest = events[-1]["id"] if events else None
         if newest == self._newest_event:
             return
         self._newest_event = newest
         self._events.setPlainText(
             "\n".join(
-                f"{format_local(event['timestamp'])}  {event['severity']}: {event['message']}" for event in view.events
+                f"{format_local(event['timestamp'])}  {event_text(event['severity'], event['message'])}"
+                for event in events
             )
         )
         self._events.verticalScrollBar().setValue(self._events.verticalScrollBar().maximum())
@@ -636,11 +754,23 @@ class TunerTab(QWidget):
             idle and readable and status in ("running", "paused", "aborted", "quarantined")
         )
         self._buttons["Validate"].setEnabled(idle and readable and status == "completed")
+        self._buttons[BOTH].setEnabled(
+            idle and readable and status == "completed" and view.stored.config.mode is Mode.CO
+        )
         for name in ("Continue", "Restart"):
             self._buttons[name].setEnabled(idle and readable and view.setup_changed())
+        self._mark_the_next_step()
 
-    def _note(self, text: str) -> None:
-        log.info("tuner tab: %s", text)
+    def _mark_the_next_step(self) -> None:
+        next_step = next((name for name in GOES_ON if self._buttons[name].isEnabled()), GOES_ON[-1])
+        for name in GOES_ON:
+            button = self._buttons[name]
+            button.setProperty(NEXT_STEP, name == next_step)
+            button.style().unpolish(button)  # equivalent-mutant: polish alone re-reads the sheet too; Qt names both
+            button.style().polish(button)  # equivalent-mutant: unpolish alone re-reads the sheet too; Qt names both
+
+    def _note(self, text: str, logged: str = "") -> None:
+        log.info("tuner tab: %s %s", text, logged)
         self._driver.setText(text)
 
     def _tools_ready(self) -> bool:
@@ -670,8 +800,9 @@ class TunerTab(QWidget):
         self._launch(["--start", "--config", str(path)])
 
     def _ask(self, lines: list[str], args: list[str]) -> None:
-        box = QMessageBox(QMessageBox.Icon.Question, "Start tuning?", "\n".join(lines), parent=self)
-        start = box.addButton("Start", QMessageBox.ButtonRole.AcceptRole)
+        named = next((name for name in ("Continue", "Validate") if f"--{name.lower()}" in args), "Start")
+        box = QMessageBox(QMessageBox.Icon.Question, f"{named} tuning?", "\n".join(lines), parent=self)
+        start = box.addButton(named, QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         if box.clickedButton() is start:
@@ -684,21 +815,50 @@ class TunerTab(QWidget):
         extra: list[str] | None = []
         if action == "resume" and view.status == "quarantined":
             extra = self._reengage(view.session_id)
+        elif action == "resume":
+            written = view.written_by_another(kernel.read_boot_id())
+            extra = [] if written is None else self._take_back(view.session_id, written)
         if extra is None:
             return
         self._launch([f"--{action}", "--session", str(view.session_id), *extra])
+
+    def _on_both(self) -> None:
+        view = self._view
+        if view is None or view.stored is None or not self._tools_ready() or not self._scheduler_allows():
+            return
+        found = split_of(self._db, view.stored)
+        if isinstance(found, str):
+            self._note(f"{BOTH}: {found}")
+            return
+        dialog = SplitDialog(view.session_id, found, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if accepted:
+            self._launch(["--start", "--both", str(view.session_id)])
 
     def _reengage(self, session_id: int) -> list[str] | None:
         answer = QMessageBox.question(
             self,
             "Re-engage Tuning",
             f"Session {session_id} is quarantined: it crashed three times in a row with no test surviving."
-            " Re-engage it on proven ground? Each core starts again from its last proven value, or from stock"
-            " where none is proven.",
+            " Re-engage it on proven ground? A core proven at a value that survived keeps it; every other core"
+            " proves again three steps behind its last survived value, or from stock where none survived.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         return ["--reengage"] if answer == QMessageBox.StandardButton.Yes else None
+
+    def _take_back(self, session_id: int, pause: str) -> list[str] | None:
+        answer = QMessageBox.question(
+            self,
+            "Take the cores back",
+            f"Session {session_id} is paused. {pause_text(pause)}.\n"
+            "Each core is named with the tuner's value, then the value it holds now.\n"
+            "Write the tuner's values again and go on?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ["--take-back"] if answer == QMessageBox.StandardButton.Yes else None
 
     def _on_abort(self) -> None:
         view = self._view
@@ -730,14 +890,14 @@ class TunerTab(QWidget):
     def _signal(self, number: signal.Signals, meaning: str) -> None:
         pid = running_driver()
         if pid is None:
-            self._note("no tuner driver is running")
+            self._note("No tuner is running")
             return
         try:
             os.kill(pid, number)
         except OSError as e:
-            self._note(f"could not ask driver {pid} to {meaning}: {e}")
+            self._note(f"Could not ask the tuner to {meaning}: {e}", f"driver {pid}")
             return
-        self._note(f"asked driver {pid} to {meaning}")
+        self._note(f"Asked the tuner to {meaning}", f"driver {pid}")
 
     def _launch(self, args: list[str]) -> None:
         state = data_dir() / "tuner"
@@ -746,7 +906,7 @@ class TunerTab(QWidget):
         command = [sys.executable, "-m", "corecycler.tuner.live_hw", "--write", *args]
         if self._db is not None:
             command += ["--db", str(self._db.path)]
-        environment = child_environment()
+        environment = {**child_environment(), **tools.configured_environment()}
         with output.open("w") as out:
             self._child = subprocess.Popen(
                 command,
@@ -758,7 +918,7 @@ class TunerTab(QWidget):
             )
         self._launched = args
         hand_back(output)
-        self._note(f"started the driver: {' '.join(args)}")
+        self._note("Tuner started", " ".join(args))
         self._enable_controls()
 
     def _reap(self) -> None:
@@ -773,7 +933,8 @@ class TunerTab(QWidget):
         last = (
             next((line for line in reversed(lines) if line.strip()), "") if code in (EXIT_REFUSED, EXIT_LOCKED) else ""
         )
-        self._note(f"the driver ended: {meaning}" + (f": {labelled(last)}" if last else ""))
+        reason = labelled(last.removeprefix(f"{MODULE_COMMAND}: "))
+        self._note(f"Tuner ended: {meaning}" + (f": {reason}" if reason else ""))
         failure = next((line.partition(DATABASE_FAILED)[2] for line in reversed(lines) if DATABASE_FAILED in line), "")
         if failure:
             QMessageBox.critical(self, "The history database failed", failure)

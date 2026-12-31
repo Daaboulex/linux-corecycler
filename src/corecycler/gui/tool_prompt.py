@@ -32,11 +32,23 @@ def ensure_tool(parent: QWidget, key: str) -> bool:
     chosen = _ask(parent, key)
     if chosen is None:
         return False
-    tools.record_path(key, str(chosen))
+    refused = tools.refusal(str(chosen))
+    if refused is not None:
+        QMessageBox.warning(parent, _TITLE, f"{key}: {refused}")
+        return False
+    try:
+        tools.record_path(key, str(chosen))
+        unrecorded = ""
+    except (OSError, TypeError, ValueError) as exc:
+        unrecorded = f"{tools.paths_file()}: {exc}"
     confirmed = tools.resolve(key)
     if confirmed.path is None:
         QMessageBox.warning(parent, _TITLE, f"{key}: {confirmed.problem}")
         return False
+    if unrecorded:
+        QMessageBox.warning(
+            parent, "Not recorded", f"{key} is used until the app closes. It was not recorded: {unrecorded}"
+        )
     return True
 
 

@@ -24,7 +24,7 @@ class TestMemoryParsersRobust:
     @given(data=st.binary(max_size=600))
     def test_decode_spd_never_crashes(self, data):
         r = decode_spd_timings(data)
-        assert r is None or r.tCK_ps > 0
+        assert isinstance(r, str) or r.tCK_ps > 0
 
     @settings(max_examples=400, deadline=None)
     @given(text=st.text(max_size=900))

@@ -55,9 +55,9 @@ class Sensors:
 
     The CPU temperatures come from the first of CPU_DRIVERS present, else
     coretemp. ``hottest`` is the highest of all its temperature inputs, the
-    value the thermal stop compares; ``tctl`` is the input labelled Tctl (the
-    first input when none is labelled); ``tccd`` is each CCD's own input keyed
-    from 0. Voltages are every input of the CPU driver, amdgpu and the Super
+    value the thermal stop compares; ``tctl`` is the input labelled Tctl, and
+    no other input stands in where the driver labels none; ``tccd`` is each
+    CCD's own input keyed from 0. Voltages are every input of the CPU driver, amdgpu and the Super
     I/O chips, named "chip:label" ("chip@bus:label" when two devices share a
     name). A value that cannot be read is None, never 0.
     """
@@ -72,7 +72,7 @@ class Sensors:
         cpu = next((by_name[name] for name in (*CPU_DRIVERS, FALLBACK_CPU_DRIVER) if name in by_name), None)
         self.temps = sorted(cpu.glob("temp*_input"), key=lambda p: int(p.name[4:-6])) if cpu is not None else []
         labels = [_label(path) for path in self.temps]
-        self.tctl = labels.index("Tctl") if "Tctl" in labels else (0 if self.temps else None)
+        self.tctl = labels.index("Tctl") if "Tctl" in labels else None
         self.tccd = sorted(
             (int(found.group(1)) - 1, index)
             for index, label in enumerate(labels)
@@ -98,6 +98,9 @@ class Sensors:
 
     def available(self) -> bool:
         return bool(self.temps)
+
+    def has_tctl(self) -> bool:
+        return self.tctl is not None
 
     def read(self) -> SensorRead:
         temps = [_milli(path) for path in self.temps]

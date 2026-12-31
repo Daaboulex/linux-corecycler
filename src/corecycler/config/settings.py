@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC
 from typing import TYPE_CHECKING
 
 from corecycler.engine.backends.base import FFTPreset, StressMode
 
-from .paths import atomic_write, user_home
+from .paths import atomic_write, read_stored, user_home
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,6 +31,7 @@ class TestProfile:
     fft_min: int | None = None
     fft_max: int | None = None
     threads: int = 1
+    tests: list[str] | None = None
     seconds_per_core: int = 600
     iterations_per_core: int = 0
     cycle_count: int = 1
@@ -73,25 +73,45 @@ class AppSettings:
         return self.profiles[0] if self.profiles else TestProfile()
 
 
-def load_settings() -> AppSettings:
-    """Load settings from disk, or return defaults."""
-    settings_file = CONFIG_DIR / "settings.json"
-    if not settings_file.exists():
-        return AppSettings()
+PLAIN_TYPES = {"str": (str,), "int": (int,), "float": (int, float), "bool": (bool,)}
+TIMER_SECONDS = (0.001, 2147483.0)
 
+
+def _settings_from_json(data: dict) -> AppSettings:
+    if not isinstance(data, dict):
+        raise TypeError("it is no JSON object")
+    raw_profiles = data.pop("profiles", None)
+    profiles = [TestProfile(**p) for p in raw_profiles] if raw_profiles is not None else [TestProfile()]
+    if data.get("work_dir") == "/tmp/corecycler":
+        data["work_dir"] = ""
+    settings = AppSettings(**data, profiles=profiles)
+    wrong = [
+        f.name
+        for f in fields(settings)
+        if f.type in PLAIN_TYPES and type(getattr(settings, f.name)) not in PLAIN_TYPES[f.type]
+    ]
+    if wrong:
+        raise TypeError(f"wrong types for {', '.join(wrong)}")
+    shortest, longest = TIMER_SECONDS
+    if not shortest <= settings.poll_interval <= longest:
+        raise ValueError(f"poll_interval {settings.poll_interval} is outside {shortest}..{longest}")
+    return settings
+
+
+def read_settings() -> tuple[AppSettings, str | None]:
+    """The settings on disk, or the defaults and why the file there cannot be used. That file stays as it is."""
+    settings_file = CONFIG_DIR / "settings.json"
     try:
-        data = json.loads(settings_file.read_text())
-        raw_profiles = data.pop("profiles", None)
-        profiles = [TestProfile(**p) for p in raw_profiles] if raw_profiles is not None else [TestProfile()]
-        if data.get("work_dir") == "/tmp/corecycler":
-            data["work_dir"] = ""
-        return AppSettings(**data, profiles=profiles)
-    except (json.JSONDecodeError, TypeError, KeyError) as e:
-        corrupt = settings_file.with_suffix(".json.corrupt")
-        log.warning("Settings file unreadable (%s) — moved to %s, using defaults", e, corrupt)
-        with contextlib.suppress(OSError):
-            settings_file.replace(corrupt)
-        return AppSettings()
+        stored = read_stored(settings_file)
+        return AppSettings() if stored is None else _settings_from_json(json.loads(stored)), None
+    except (OSError, TypeError, ValueError) as e:
+        problem = f"{settings_file}: {e}"
+        log.warning("Settings not read, defaults in use: %s", problem)
+        return AppSettings(), problem
+
+
+def load_settings() -> AppSettings:
+    return read_settings()[0]
 
 
 def save_settings(settings: AppSettings) -> None:

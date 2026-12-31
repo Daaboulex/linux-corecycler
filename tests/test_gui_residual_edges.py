@@ -21,8 +21,9 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
 from corecycler.gui import memory_tab as mem
 from corecycler.gui import monitor_tab as mon
 from corecycler.gui import smu_tab as st
+from corecycler.gui import style
 from corecycler.gui.style import theme
-from corecycler.monitor.memory import DIMMInfo
+from corecycler.monitor.memory import SPD_NO_EEPROM, DIMMInfo, SPDTimingData
 from tests._heavy_lock import GPU_LINE, held_by_another_tool, holder_seen_by_another_tool, said_by
 from tests._sensors import FakeSensors, a_tick
 
@@ -43,10 +44,46 @@ def _reader(available=True, **attrs):
 
 def _spd(available=True, temps=(45.0, 46.5)):
     reader = _reader(available, read_temperatures=list(temps))
-    reader.spd_timings = None
     reader.addresses = [f"0x{0x50 + n:02x}" for n in range(len(temps))]
-    reader.eeprom_count = 0
+    reader.spd_modules = [(address, SPD_NO_EEPROM) for address in reader.addresses] if available else []
     return reader
+
+
+SPD_4800 = SPDTimingData(
+    tCK_ps=416,
+    freq_mt=4800,
+    tCL=40,
+    tRCD=40,
+    tRP=40,
+    tRAS=77,
+    tRC=117,
+    tWR_ns=30.0,
+    tRFC1_ns=295,
+    tRFCsb_ns=130,
+    checksum="ok",
+)
+SPD_5600 = SPDTimingData(
+    tCK_ps=357,
+    freq_mt=5600,
+    tCL=46,
+    tRCD=45,
+    tRP=45,
+    tRAS=90,
+    tRC=135,
+    tWR_ns=30.0,
+    tRFC1_ns=295,
+    tRFCsb_ns=130,
+    checksum="ok",
+)
+
+
+@pytest.fixture(autouse=True)
+def quiet_kernel(monkeypatch):
+    from corecycler.engine.memory_faults import Reported
+
+    watch = MagicMock()
+    watch.ended.return_value = Reported()
+    monkeypatch.setattr(mem, "FaultWatch", lambda: watch)
 
 
 DENIED = "dmidecode exited 1: /sys/firmware/dmi/tables/smbios_entry_point: Permission denied"
@@ -112,6 +149,7 @@ class TestMemoryTabInventory:
         tab._spd_reader.read_temperatures.return_value = [51.0, 52.0]
         tab._update_temperatures()
         assert tab._temp_labels[1].text() == "DIMM at 0x51: 52.0C"
+        assert [label.styleSheet() for label in tab._temp_labels] == ["padding: 4px;"] * 2
         tab._load_dimm_info()
         assert len(tab._temp_labels) == 2
         assert tab._temp_labels[0].text() == "DIMM at 0x50: 51.0C"
@@ -173,20 +211,113 @@ class TestMemoryTabInventory:
         with pytest.raises(ValueError):
             tab._load_dimm_info()
 
+    def _rows(self, tab):
+        table = tab._spd_table
+        return [
+            [table.item(row, column).text() for column in range(table.columnCount()) if table.item(row, column)]
+            for row in range(table.rowCount())
+        ]
+
     @pytest.mark.req("T23.memory.facts")
-    def test_the_spd_timings_say_which_part_could_not_be_read(self, monkeypatch):
+    def test_without_a_sensor_the_spd_box_says_so_and_shows_no_table(self, monkeypatch):
         tab = self._tab(monkeypatch)
-        assert tab._spd_unavailable_label.text().endswith("no spd5118 sensor is loaded")
+        assert tab._spd_unavailable_label.text() == "No SPD timings: no spd5118 sensor is loaded"
+        assert (tab._spd_unavailable_label.isVisibleTo(tab), tab._spd_table.isVisibleTo(tab)) == (True, False)
+        assert tab._spd_table.rowCount() == 0
+
+    @pytest.mark.req("T23.memory.modules")
+    def test_every_module_has_its_own_row_and_an_unread_one_says_why_across_its_row(self, monkeypatch):
         tab = self._tab(monkeypatch, spd_available=True)
-        assert tab._spd_unavailable_label.text().endswith("the spd5118 sensors expose no EEPROM")
-        tab._spd_reader.eeprom_count = 1
+        tab._spd_reader.spd_modules = [("0x50", SPD_4800), ("0x51", SPD_NO_EEPROM), ("0x52", SPD_5600)]
         tab._update_spd_labels()
-        assert tab._spd_unavailable_label.text().endswith("no SPD EEPROM could be read as DDR5")
+        table = tab._spd_table
+        assert (tab._spd_unavailable_label.isVisibleTo(tab), table.isVisibleTo(tab)) == (False, True)
+        assert [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())] == [
+            "DIMM",
+            "Speed",
+            "tCL",
+            "tRCD",
+            "tRP",
+            "tRAS",
+            "tRC",
+            "tRFC1",
+            "tRFCsb",
+            "tWR",
+            "Checksum",
+        ]
+        assert self._rows(tab) == [
+            ["0x50", "4800 MT/s", "40", "40", "40", "77", "117", "295 ns", "130 ns", "30 ns", "ok"],
+            ["0x51", "unread: no EEPROM exposed"],
+            ["0x52", "5600 MT/s", "46", "45", "45", "90", "135", "295 ns", "130 ns", "30 ns", "ok"],
+        ]
+        assert [table.columnSpan(row, 1) for row in range(3)] == [1, table.columnCount() - 1, 1]
+        assert [table.columnSpan(row, 0) for row in range(3)] == [1, 1, 1]
+        assert table.verticalHeader().isHidden()
+        assert table.font() == tab._fclk_label.font()
+
+    @pytest.mark.req("T23.memory.modules")
+    def test_filling_the_spd_table_draws_no_complaint_from_qt(self, monkeypatch):
+        from PySide6.QtCore import qInstallMessageHandler
+
+        tab = self._tab(monkeypatch, spd_available=True)
+        tab._spd_reader.spd_modules = [("0x50", SPD_4800), ("0x51", SPD_NO_EEPROM)]
+        said: list = []
+        before = qInstallMessageHandler(lambda _kind, _where, message: said.append(message))
+        try:
+            tab._update_spd_labels()
+        finally:
+            qInstallMessageHandler(before)
+        assert said == []
+
+    @pytest.mark.req("T23.memory.modules")
+    def test_a_refresh_shows_only_what_the_modules_say_now(self, monkeypatch):
+        tab = self._tab(monkeypatch, spd_available=True)
+        tab._spd_reader.spd_modules = [("0x50", SPD_NO_EEPROM), ("0x51", SPD_4800)]
+        tab._update_spd_labels()
+        tab._spd_reader.spd_modules = [("0x50", SPD_4800)]
+        tab._update_spd_labels()
+        assert self._rows(tab) == [
+            ["0x50", "4800 MT/s", "40", "40", "40", "77", "117", "295 ns", "130 ns", "30 ns", "ok"]
+        ]
+        assert tab._spd_table.columnSpan(0, 1) == 1
+        tab._spd_reader.spd_modules = []
+        tab._update_spd_labels()
+        assert (tab._spd_unavailable_label.isVisibleTo(tab), tab._spd_table.isVisibleTo(tab)) == (True, False)
+
+    @pytest.mark.req("T23.memory.modules")
+    def test_the_spd_table_is_as_tall_as_its_rows_and_is_read_not_worked(self, monkeypatch):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QAbstractItemView
+
+        tab = self._tab(monkeypatch, spd_available=True)
+        tab._spd_reader.spd_modules = [(f"0x5{n}", SPD_4800) for n in range(4)]
+        tab._update_spd_labels()
+        tab.resize(1000, 900)
+        tab.show()
+        _qapp().processEvents()
+        table = tab._spd_table
+        rows = sum(table.rowHeight(row) for row in range(table.rowCount()))
+        assert table.visualItemRect(table.item(3, 0)).bottom() < table.viewport().height()
+        assert table.viewport().height() == rows
+        assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert table.selectionMode() == QAbstractItemView.SelectionMode.NoSelection
+        assert table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
+        assert table.focusPolicy() == Qt.FocusPolicy.NoFocus
+        tab._spd_reader.spd_modules = [("0x50", SPD_4800)]
+        tab._update_spd_labels()
+        _qapp().processEvents()
+        assert table.viewport().height() - table.rowHeight(0) < table.rowHeight(0)
+
+    @pytest.mark.req("T23.memory.base")
+    def test_the_spd_box_says_base_timings_and_that_the_active_ones_are_unknown(self, monkeypatch):
+        tab = self._tab(monkeypatch)
+        assert tab._spd_group.toolTip() == "Base timings decoded from SPD. Active timings unknown."
+        assert tab._spd_group.accessibleDescription() == tab._spd_group.toolTip()
 
     @pytest.mark.req("T23.memory.facts")
     def test_the_smu_line_says_the_pm_table_was_read_at_start(self, monkeypatch):
         tab = self._tab(monkeypatch)
-        assert "ryzen_smu: no PM table when the app started" in tab._deps_label.text()
+        assert "ryzen_smu gave no PM table when the app started" in tab._deps_label.text()
 
 
 class TestMemoryTabLabels:
@@ -208,6 +339,32 @@ class TestMemoryTabLabels:
         tab._update_clock_labels(MagicMock(fclk_mhz=1.0, uclk_mhz=2000.0, mclk_mhz=4000.0))
         assert tab._fclk_label.text() == "FCLK: 1 MHz"
 
+    @pytest.mark.req("UNREAD.shown")
+    def test_a_clock_or_voltage_that_is_missing_is_muted_until_it_can_be_read_again(self, monkeypatch):
+        tab = self._tab(monkeypatch)
+
+        def show(**table):
+            tab._update_clock_labels(MagicMock(**table))
+            tab._update_voltage_labels(MagicMock(**table))
+
+        clocks = (tab._fclk_label, tab._uclk_label, tab._mclk_label, tab._ratio_label)
+        labels = (*clocks, tab._vdd_label, tab._vddq_label)
+
+        def looks():
+            return [label.property(style.SHEET) for label in labels]
+
+        uncalibrated = MagicMock(pm_table_version=0x620205, raw_floats=())
+        for missing in (
+            tab._set_clocks_unavailable,
+            lambda: tab._show_uncalibrated(uncalibrated),
+            lambda: show(fclk_mhz=0.0, uclk_mhz=0.0, mclk_mhz=0.0, vdd_mem_v=0.0, vddq_v=0.0),
+        ):
+            missing()
+            named = ["FCLK: --", "UCLK: --", "MCLK: --", "FCLK:UCLK --", "VDD: --", "VDDQ: --"]
+            assert ([label.text() for label in labels], looks()) == (named, ["color: $COLOR_MUTED;"] * 6)
+            show(fclk_mhz=2000.0, uclk_mhz=2000.0, mclk_mhz=3000.0, vdd_mem_v=1.35, vddq_v=1.3)
+            assert looks() == ["", "", "", "color: $COLOR_PASS;", "", ""]
+
     def test_a_matched_clock_ratio_reads_as_one_to_one(self, monkeypatch):
         tab = self._tab(monkeypatch)
         pm = MagicMock(fclk_mhz=2000.0, uclk_mhz=2000.0, mclk_mhz=4000.0)
@@ -219,6 +376,8 @@ class TestMemoryTabLabels:
         tab._update_voltage_labels(MagicMock(vdd_mem_v=1.35, vddq_v=1.30))
         assert tab._vdd_label.text() == "VDD: 1.350V"
         assert tab._vddq_label.text() == "VDDQ: 1.300V"
+        tab._update_voltage_labels(MagicMock(vdd_mem_v=1.0, vddq_v=0.95))
+        assert (tab._vdd_label.text(), tab._vddq_label.text()) == ("VDD: 1.000V", "VDDQ: 0.950V")
 
     def test_absent_voltages_read_as_blank(self, monkeypatch):
         tab = self._tab(monkeypatch)
@@ -327,11 +486,11 @@ class TestMemoryStressLifecycle:
         libc = MagicMock()
         libc.prctl.return_value = 0
         monkeypatch.setattr(execution, "_libc", lambda: libc)
-        proc = MagicMock()
+        proc = MagicMock(pid=4242, returncode=0)
         proc.communicate.return_value = ("ok", "")
-        proc.returncode = 0
         popen = MagicMock(return_value=proc)
         monkeypatch.setattr(subprocess, "Popen", popen)
+        monkeypatch.setattr(os, "killpg", MagicMock(side_effect=ProcessLookupError))
         worker = mem._StressWorker("stressapptest", 1, io.BytesIO())
         worker.run()
 
@@ -378,7 +537,13 @@ class TestMemoryStressLifecycle:
         monkeypatch.setattr(subprocess, "Popen", started)
         monkeypatch.setattr(os, "getpgid", lambda pid: pid)
         killed = []
-        monkeypatch.setattr(os, "killpg", lambda group, how: killed.append((group, how)))
+
+        def killpg(group, how):
+            if killed:
+                raise ProcessLookupError(group)
+            killed.append((group, how))
+
+        monkeypatch.setattr(os, "killpg", killpg)
         seen = []
         worker.done.connect(lambda verdict, output: seen.append(verdict))
         worker.run()
@@ -538,3 +703,64 @@ class TestMemoryContract:
             tab._stop_btn.clicked.disconnect()
         tab._stop_btn.click()
         assert worker.stop.called is connected
+
+
+class TestMemoryTabPlainWords:
+    def _tab(self, monkeypatch, *, found=(), spd_available=False, pm_available=False):
+        from types import SimpleNamespace
+
+        _qapp()
+        monkeypatch.setattr(mem, "SPD5118Reader", lambda: _spd(spd_available))
+        monkeypatch.setattr(mem, "read_dimm_info", lambda: ([], DENIED))
+        monkeypatch.setattr(
+            mem.tools, "resolve", lambda key: SimpleNamespace(path=f"/bin/{key}" if key in found else None)
+        )
+        return mem.MemoryTab(pm_available)
+
+    @pytest.mark.req("UI5.plain_memory")
+    def test_the_tools_line_names_only_what_is_missing(self, monkeypatch):
+        tab = self._tab(monkeypatch)
+        assert tab._deps_label.text() == (
+            "Not installed: dmidecode, stressapptest, stress-ng. spd5118 sensor not loaded. "
+            "ryzen_smu gave no PM table when the app started"
+        )
+        tab = self._tab(monkeypatch, found=("dmidecode", "stressapptest"), spd_available=True, pm_available=True)
+        assert tab._deps_label.text() == "Not installed: stress-ng"
+        tab = self._tab(monkeypatch, found=("dmidecode", "stressapptest", "stress-ng"), spd_available=True)
+        assert tab._deps_label.text() == "ryzen_smu gave no PM table when the app started"
+
+    @pytest.mark.req("UI5.plain_memory")
+    def test_nothing_missing_shows_no_tools_line(self, monkeypatch):
+        tab = self._tab(
+            monkeypatch, found=("dmidecode", "stressapptest", "stress-ng"), spd_available=True, pm_available=True
+        )
+        assert tab._deps_label.text() == ""
+        assert not tab._deps_label.isVisibleTo(tab)
+        missing = self._tab(monkeypatch)
+        assert missing._deps_label.isVisibleTo(missing)
+
+    @pytest.mark.req("UI5.plain_memory")
+    def test_the_headings_are_in_sentence_case_and_no_text_holds_a_dash_or_a_chain_of_bars(self, monkeypatch):
+        from PySide6.QtWidgets import QGroupBox, QLabel
+
+        tab = self._tab(monkeypatch)
+        titles = [box.title() for box in tab.findChildren(QGroupBox)]
+        assert {"Memory controller (PM table)", "SPD timings: JEDEC base profile (DDR5)", "Memory stress test"} <= set(
+            titles
+        )
+        assert tab._temp_group.title() == "DIMM temperatures (SPD5118)"
+        assert tab._mc_missing_label.text() == "Needs the ryzen_smu driver"
+        assert tab._spd_unavailable_label.text() == "No SPD timings: no spd5118 sensor is loaded"
+        shown = titles + [label.text() for label in tab.findChildren(QLabel)]
+        assert [text for text in shown if "\u2014" in text or " | " in text] == []
+
+    @pytest.mark.req("UI5.plain_memory")
+    def test_refresh_is_as_wide_as_its_label(self, monkeypatch):
+        from PySide6.QtWidgets import QPushButton
+
+        tab = self._tab(monkeypatch)
+        tab.resize(1000, 700)
+        tab.show()
+        _qapp().processEvents()
+        (refresh,) = [b for b in tab.findChildren(QPushButton) if b.text() == "Refresh"]
+        assert refresh.width() == refresh.sizeHint().width()

@@ -1,4 +1,4 @@
-"""One live memory budget for every stressapptest instance the app launches."""
+"""One live memory budget for every memory stress instance the app launches."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ PER_INSTANCE_COVERAGE_FLOOR_MB = 256
 _KIB_PER_MIB = 1024
 _BYTES_PER_MIB = 1024 * 1024
 _CGROUP_LIMIT_FILES = ("memory.max", "memory.high")
+_FILE_CACHE = ("inactive_file", "active_file")
 
 
 class MemoryBudgetUnavailable(RuntimeError):
@@ -50,7 +51,7 @@ class MemoryBudget:
             f"{OS_AND_APP_HEADROOM_PERCENT} percent of the {self.ceiling_mb} MB ceiling), "
             f"usable {self.usable_mb} MB, {self.instances} x {self.per_instance_mb} MB "
             f"(floor {self.minimum_per_instance_mb} MB each: coverage floor "
-            f"{PER_INSTANCE_COVERAGE_FLOOR_MB} MB, stressapptest minimum {self.launch_minimum_mb} MB)"
+            f"{PER_INSTANCE_COVERAGE_FLOOR_MB} MB, launch minimum {self.launch_minimum_mb} MB)"
         )
 
 
@@ -120,22 +121,22 @@ def _own_cgroup(self_cgroup: Path) -> str | None:
 
 
 def _cgroup_memory(own: str | None, cgroup_base: Path) -> tuple[int | None, int | None, str | None]:
+    """The limit with the least room left under it, on the lanes' cgroup or one above it; its use; and where it is."""
     if own is None:
         return None, None, None
-    tightest: tuple[int, Path, str] | None = None
+    limits: list[tuple[int, int, Path, str]] = []
     node = cgroup_base / own.lstrip("/")
     while True:
         for name in _CGROUP_LIMIT_FILES:
             limit = _cgroup_limit(node / name)
-            if limit is not None and (tightest is None or limit < tightest[0]):
-                tightest = (limit, node, name)
+            if limit is not None:
+                limits.append((limit, _cgroup_used(node), node, name))
         if node == cgroup_base or node.parent == node:
             break
         node = node.parent
-    if tightest is None:
+    if not limits:
         return None, None, None
-    limit_bytes, node, name = tightest
-    used_bytes = _cgroup_used(node / "memory.current")
+    limit_bytes, used_bytes, node, name = min(limits, key=lambda found: found[0] - found[1])
     relative = node.relative_to(cgroup_base).as_posix()
     source = f"{name} at /{'' if relative == '.' else relative}"
     return limit_bytes // _BYTES_PER_MIB, used_bytes // _BYTES_PER_MIB, source
@@ -157,11 +158,17 @@ def _cgroup_limit(path: Path) -> int | None:
     return _byte_count(path, text.strip(), "a byte count or 'max'")
 
 
-def _cgroup_used(path: Path) -> int:
+def _cgroup_used(node: Path) -> int:
+    """What the cgroup holds less its file cache, which the kernel drops when the room is needed."""
+    path = node / "memory.current"
     text = _present_text(path)
     if text is None:
         raise MemoryBudgetUnavailable(f"{path} is missing, so the memory in use under its limit is unknown")
-    return _byte_count(path, text.strip(), "a byte count")
+    held = _byte_count(path, text.strip(), "a byte count")
+    stat = node / "memory.stat"
+    counts = dict(line.partition(" ")[::2] for line in (_present_text(stat) or "").splitlines())
+    cache = sum(_byte_count(stat, counts.get(name, "0"), "a byte count") for name in _FILE_CACHE)
+    return held - min(held, cache)
 
 
 def _byte_count(path: Path, text: str, expected: str) -> int:

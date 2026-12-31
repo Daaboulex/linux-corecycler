@@ -7,11 +7,6 @@
   },
   "packageFile": "flake.nix",
   "hashes": [],
-  "verify": {
-    "binary": null,
-    "args": null,
-    "check": "wrapper"
-  },
   "description": "CoreCycler packaged for NixOS - per-core CPU stability tester and AMD PBO Curve Optimizer tuner for Linux",
   "topics": [
     "nix",

@@ -92,6 +92,36 @@ class TestEnsureTool:
         tools.set_configured_paths({})
         assert tools.load_configured_paths() == {"y-cruncher": str(candidate)}
 
+    @pytest.mark.req("E6.tools")
+    def test_a_path_that_cannot_be_recorded_is_used_until_the_app_closes_and_says_so(
+        self, on_path, candidate, config_dir, monkeypatch
+    ):
+        on_path({})
+        _qapp()
+        config_dir.parent.mkdir()
+        config_dir.write_text("{not json")
+        monkeypatch.setattr(tool_prompt, "_ask", lambda parent, key: candidate)
+        warned: list[str] = []
+        monkeypatch.setattr(tool_prompt.QMessageBox, "warning", lambda parent, title, text: warned.append(text))
+        assert tool_prompt.ensure_tool(None, "y-cruncher") is True
+        assert config_dir.read_text() == "{not json"
+        (told,) = warned
+        assert told.startswith(f"y-cruncher is used until the app closes. It was not recorded: {config_dir}: Expecting")
+
+    @pytest.mark.req("E6.tools")
+    def test_a_variable_that_names_a_missing_file_stays_in_the_way_of_the_chosen_one_and_is_named(
+        self, on_path, candidate, config_dir, monkeypatch
+    ):
+        on_path({})
+        _qapp()
+        variable = tools.env_var("y-cruncher")
+        monkeypatch.setenv(variable, "/gone/y-cruncher")
+        monkeypatch.setattr(tool_prompt, "_ask", lambda parent, key: candidate)
+        warned: list[str] = []
+        monkeypatch.setattr(tool_prompt.QMessageBox, "warning", lambda parent, title, text: warned.append(text))
+        assert tool_prompt.ensure_tool(None, "y-cruncher") is False
+        assert warned == [f"y-cruncher: refused: {variable}='/gone/y-cruncher' is not an executable file"]
+
     def test_cancelling_leaves_nothing_recorded(self, on_path, candidate, config_dir, monkeypatch):
         on_path({})
         _qapp()
@@ -115,6 +145,21 @@ class TestEnsureTool:
         monkeypatch.setattr(tool_prompt, "QMessageBox", Reporting)
         assert tool_prompt.ensure_tool(None, "y-cruncher") is False
         assert "not an executable file" in warned[0]
+
+    @pytest.mark.req("E6.tools")
+    def test_a_chosen_file_that_cannot_run_replaces_no_recorded_path(self, on_path, tmp_path, config_dir, monkeypatch):
+        on_path({})
+        _qapp()
+        tools.record_path("y-cruncher", "/opt/y-cruncher-0.8/y-cruncher")
+        tarball = tmp_path / "y-cruncher-0.9.tar.xz"
+        tarball.write_text("")
+        monkeypatch.setattr(tool_prompt, "_ask", lambda parent, key: str(tarball))
+        warned: list[str] = []
+        monkeypatch.setattr(tool_prompt.QMessageBox, "warning", lambda parent, title, text: warned.append(text))
+        assert tool_prompt.ensure_tool(None, "y-cruncher") is False
+        assert warned == [f"y-cruncher: refused: {str(tarball)!r} is not an executable file"]
+        assert json.loads(config_dir.read_text()) == {"y-cruncher": "/opt/y-cruncher-0.8/y-cruncher"}
+        assert tools.configured_paths() == {"y-cruncher": "/opt/y-cruncher-0.8/y-cruncher"}
 
 
 class TestAskWiring:

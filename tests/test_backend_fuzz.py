@@ -72,5 +72,6 @@ class TestCpuSignalDeaths:
         assert exit_signal(-sig, None).outcome is Outcome.CPU_SIGNAL
 
     @pytest.mark.parametrize("sig", [signal.SIGABRT, signal.SIGTRAP])
-    def test_an_abort_or_trap_with_no_message_is_unexplained(self, sig):
-        assert exit_signal(-sig, None).outcome is Outcome.UNEXPLAINED
+    @pytest.mark.req("SUSPECT.abort")
+    def test_an_abort_or_trap_with_no_message_is_a_suspect(self, sig):
+        assert exit_signal(-sig, None).outcome is Outcome.ABORTED

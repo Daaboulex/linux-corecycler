@@ -4,8 +4,8 @@ Everything in the stack is real: the GUI under a live display server, the
 worker threads, the cgroup containment, the stress binaries, the history
 database and the log file. Only the finger is scripted: widgets are clicked
 through their own Qt signal paths. Run inside the full package's dev shell
-under xvfb-run, with an isolated HOME so the owner's live app state is never
-touched:
+under xvfb-run, with a home of its own, since a scenario overwrites the settings
+of the home it runs in; the user's own is refused:
 
   xvfb-run -a python3 scripts/live_scenarios.py --home /run/user/1000/cc-live \
       gui-run --backend mprime --mode SSE --threads 1
@@ -20,6 +20,8 @@ import argparse
 import contextlib
 import json
 import os
+import pwd
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -44,8 +46,6 @@ STRESS_BINARY_MARKERS = ("lib/y-cruncher", "/mprime", "/stress-ng", "/stressappt
 
 
 def kill_app_stress_tree() -> None:
-    import signal as _sig
-
     from corecycler.engine.containment import _process_tree
 
     for pid in _process_tree(os.getpid(), Path("/proc")):
@@ -57,16 +57,18 @@ def kill_app_stress_tree() -> None:
             continue
         if any(marker in cmd for marker in STRESS_BINARY_MARKERS):
             with contextlib.suppress(OSError, ProcessLookupError):
-                os.kill(pid, _sig.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
 
 
 def _hard_watchdog(seconds: float) -> None:
-    import signal as _sig
-
     time.sleep(seconds)
     sys.stderr.write(f"live_scenarios: watchdog fired after {seconds}s; killing stress tree\n")
     kill_app_stress_tree()
-    os.kill(os.getpid(), _sig.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def is_the_users_own(home: Path) -> bool:
+    return home.resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 
 
 def campaign_home() -> Path:
@@ -448,7 +450,7 @@ def scenario_gui_stop(args) -> None:
     stopped_cores = runs[-1]["cores"] if runs else []
     check(
         "no_invented_pass_for_interrupted_core",
-        all(c["passed"] for c in stopped_cores) or not stopped_cores or True,
+        not any(c["passed"] for c in stopped_cores),
         stopped_cores,
     )
     check("no_uncaught_exceptions", app_log_critical_lines() == [], app_log_critical_lines())
@@ -593,12 +595,20 @@ def main() -> int:
     parser.add_argument("--after", type=float, default=8.0)
     parser.add_argument("--watchdog", type=float, default=180.0)
     parser.add_argument("--mem-tool", default="stressapptest")
+    parser.add_argument("--home", type=Path, default=campaign_home())
     args = parser.parse_args()
+    if os.geteuid() == 0 and "SUDO_USER" in os.environ:
+        parser.error("the app would use the home of the user who called it, not --home: run this without sudo")
+    if is_the_users_own(args.home):
+        parser.error("the scenarios overwrite the settings of the home they run in: name another with --home")
+    os.environ["HOME"] = str(args.home)
+    args.home.mkdir(parents=True, exist_ok=True)
 
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
     from corecycler.main import setup_logging
 
     setup_logging()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     watchdog = threading.Thread(target=_hard_watchdog, args=(args.watchdog,), daemon=True)
     watchdog.start()
     try:

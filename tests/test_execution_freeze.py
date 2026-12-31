@@ -267,7 +267,9 @@ def test_missing_input_for_more_than_half_the_wall_time_is_no_verdict_at_the_dea
     unread = unread_while(lambda elapsed: any(start <= elapsed < start + 0.3 for start in (0.1, 0.5)))
     verdict, wall = run_held(tmp_path, unread, 1.0, 0.5, in_wall_time=True)
     assert verdict.outcome is Outcome.HELD_TOO_LONG
-    assert verdict.detail.startswith(f"the hold's reading went unread for 0.6 of 1.0 s, {UNREAD_LIMIT_SAYS}; ")
+    assert verdict.detail.startswith(
+        f"the hold's reading went unread for 0.6 of {verdict.duration_seconds:.1f} s, {UNREAD_LIMIT_SAYS}; "
+    )
     assert verdict.detail.endswith(HOLD_SAYS)
     assert wall >= 0.95
 

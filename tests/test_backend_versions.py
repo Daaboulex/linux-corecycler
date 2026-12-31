@@ -17,8 +17,9 @@ import pytest
 from corecycler.engine import containment, execution
 from corecycler.engine.backends.base import StressConfig, StressMode
 from corecycler.engine.backends.mprime import VERIFIED_MPRIME_VERSIONS, MprimeBackend
+from tests._contract_hw import require
 
-pytestmark = pytest.mark.contract
+pytestmark = pytest.mark.contract("tools")
 
 _MPRIME_OVERRIDE = os.environ.get("CORECYCLER_MPRIME_BIN", "")
 
@@ -29,7 +30,7 @@ MODE_TO_FFT_MARKER = {
     StressMode.AVX512: "AVX-512 FFT",
 }
 
-CPUS = (5, 21)
+CPUS = tuple(sorted(os.sched_getaffinity(0))[-2:])
 
 
 def _backend() -> MprimeBackend:
@@ -38,7 +39,7 @@ def _backend() -> MprimeBackend:
         backend._binary = _MPRIME_OVERRIDE
         return backend
     if not backend.is_available():
-        pytest.skip("mprime not installed on this host")
+        require(False, "mprime not installed on this host")
     return backend
 
 
@@ -51,11 +52,11 @@ def test_the_packaged_mprime_is_a_verified_version():
     )
 
 
+@pytest.mark.contract("tools", "session")
 @pytest.mark.parametrize("mode", list(MODE_TO_FFT_MARKER))
 def test_each_mode_produces_its_own_fft_path(mode, tmp_path):
     backend = _backend()
-    if containment.available_mechanism(refresh=True) is None:
-        pytest.skip("no systemd cgroup scope available on this host")
+    require(containment.available_mechanism(refresh=True) is not None, "no systemd cgroup scope available on this host")
     config = StressConfig(mode=mode, threads=2)
     backend.prepare(tmp_path, config)
     backend.assert_prepared(tmp_path)
@@ -94,7 +95,7 @@ def _flags_in_help(binary_key: str, names: tuple[str, ...], flags: set[str]) -> 
 
     resolution = tools.resolve(binary_key)
     if resolution.path is None:
-        pytest.skip(f"{binary_key} not installed on this host")
+        require(False, f"{binary_key} not installed on this host")
     result = subprocess.run(
         [str(resolution.path), "--help"],
         capture_output=True,
@@ -129,23 +130,23 @@ def test_stress_ng_still_documents_every_flag_the_backend_uses():
     )
 
 
-def test_stress_ng_still_offers_the_cpu_methods_the_modes_map_to():
+@pytest.mark.parametrize("option", ["--cpu-method", "--matrix-method"])
+def test_stress_ng_still_offers_the_methods_the_backend_runs(option, tmp_path):
     from corecycler.config import tools
-    from corecycler.engine.backends.stress_ng import _mode_to_method
+    from corecycler.engine.backends.stress_ng import StressNgBackend
 
     resolution = tools.resolve("stress-ng")
     if resolution.path is None:
-        pytest.skip("stress-ng not installed on this host")
+        require(False, "stress-ng not installed on this host")
     result = subprocess.run(
-        [str(resolution.path), "--cpu-method", "which"],
+        [str(resolution.path), option, "which"],
         capture_output=True,
         text=True,
         timeout=30,
     )
     offered = set((result.stdout + result.stderr).split())
-    wanted = {_mode_to_method(m) for m in (StressMode.SSE, StressMode.AVX, StressMode.AVX2)}
-    missing = sorted(wanted - offered)
-    assert not missing, f"stress-ng no longer offers cpu-method(s) {missing}"
+    command = StressNgBackend().get_command(StressConfig(), tmp_path)
+    assert command[command.index(option) + 1] in offered, f"stress-ng no longer offers the backend's {option}"
 
 
 def test_stressapptest_still_documents_every_flag_the_backend_uses():

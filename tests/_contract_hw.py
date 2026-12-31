@@ -2,10 +2,10 @@
 
 Two tiers, because a live check can need the hardware, the privileges, or both:
 
-    CORECYCLER_HW_CONTRACTS=1 pytest -m contract       # this machine has the hardware
-    CORECYCLER_HW_PRIVILEGED=1 pytest -m contract      # and this process has the rights
+    python scripts/fit.py --grant sys --grant smu -- -m contract   # a probe run on this machine
+    CORECYCLER_HW_PRIVILEGED=1                                     # and this process has the rights
 
-Under the first, an absent hardware resource is a HARD FAILURE: a drift-check
+In a probe run, a cell given grants, an absent hardware resource is a HARD FAILURE: a drift-check
 that silently green-skips on the very machine meant to run it would hide a gap
 (the owner's never-silent rule). Reading MSRs (CAP_SYS_RAWIO), dmidecode
 (root) and the SMU mailbox (the corecycler group) additionally need privileges
@@ -21,7 +21,7 @@ import os
 
 import pytest
 
-HW_CONTRACTS = os.environ.get("CORECYCLER_HW_CONTRACTS") == "1"
+HW_CONTRACTS = bool(os.environ.get("CORECYCLER_GRANTS"))
 HW_PRIVILEGED = os.environ.get("CORECYCLER_HW_PRIVILEGED") == "1"
 
 
@@ -29,7 +29,7 @@ def require(resource_present: bool, reason: str) -> None:
     if resource_present:
         return
     if HW_CONTRACTS:
-        pytest.fail(f"hardware-contract resource absent under CORECYCLER_HW_CONTRACTS=1: {reason}")
+        pytest.fail(f"hardware-contract resource absent in a probe run: {reason}")
     pytest.skip(reason)
 
 

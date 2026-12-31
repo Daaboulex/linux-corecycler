@@ -7,7 +7,7 @@ import pytest
 
 from corecycler.tuner.live import stored_from_json, stored_to_json
 from corecycler.tuner.machine import bisect
-from corecycler.tuner.machine.session import transition
+from corecycler.tuner.machine.session import ALLCORE_LOADS, transition
 from corecycler.tuner.machine.types import (
     Abort,
     Close,
@@ -70,6 +70,12 @@ def until_core(core: int):
     return step
 
 
+def passed_again(fake: Fake) -> None:
+    while fake.worker is None or fake.worker.spec.load not in ALLCORE_LOADS:
+        assert fake.progress()
+    fake.deliver()
+
+
 def until_the_bisect_ends(fake: Fake) -> None:
     while fake.state.flow.bisect is not None:
         assert fake.progress()
@@ -85,7 +91,7 @@ def crash(*evidence: Evidence):
 
 def suspect(core: int):
     def step(fake: Fake) -> None:
-        fake.dead_suspects = (core,)
+        fake.dead_suspects = ((core, 0),)
 
     return step
 
@@ -108,7 +114,7 @@ def fail_the_next_commit(fake: Fake) -> None:
 
 def lose_the_verdict(fake: Fake) -> None:
     fail_the_next_commit(fake)
-    fake.deliver()
+    fake.deliver(Report(Group.SILICON, 1.0))
     resume(fake)
 
 
@@ -183,12 +189,18 @@ def test_a_value_that_fails_validation_is_backed_off_and_the_session_completes_w
         pytest.param((-3, -2), None, Stage.LIVE1, (), id="running"),
         pytest.param((-3, -2), None, Stage.LIVE1, (pause, Fake.deliver), id="paused by the user"),
         pytest.param((-3, -2), None, Stage.LIVE1, (pause, Fake.deliver, resume), id="paused and resumed"),
-        pytest.param((-3, -2), None, Stage.ENDURANCE, (deliver(), until_the_bisect_ends), id="its exact replay passed"),
+        pytest.param(
+            (-3, -2),
+            None,
+            Stage.ENDURANCE,
+            (deliver(), until_the_bisect_ends, passed_again),
+            id="its exact replay passed",
+        ),
         pytest.param(
             (-3, -2, 0),
             None,
             Stage.ENDURANCE,
-            (STOCK_RECORD, until(Stage.ENDURANCE), Fake.deliver),
+            (STOCK_RECORD, until(Stage.ENDURANCE), Fake.deliver, passed_again),
             id="the test with a record at stock passed again",
         ),
         pytest.param((-3, -2), None, Stage.SOAK, (deliver(), until(Stage.SOAK), Fake.deliver), id="SOAK passed again"),
@@ -367,14 +379,13 @@ def test_an_abort_while_a_validation_failure_is_unresolved_ends_aborted_and_rest
 
 
 @pytest.mark.req("L30.e.failed")
-def test_an_abort_while_the_resume_reads_the_boot_keeps_a_failure_at_a_core_not_owned_unresolved():
+def test_an_abort_keeps_a_failure_at_a_core_not_owned_unresolved():
     fake = completed((-3, 0, -2), (0, 2))
     fake.post(ValidateProfile(1))
     until_stage(fake, Stage.ENDURANCE)
     fake.deliver(Report(Group.SILICON, 1.0, named=(1,)))
-    resuming = transition(fake.state, Resume(1), fake.world()).state
-    assert resuming.pause.reason is PauseReason.RESUMING
-    assert transition(resuming, Abort(), fake.world()).state.lifecycle is Lifecycle.ABORTED
+    assert fake.state.lifecycle is Lifecycle.PAUSED
+    assert transition(fake.state, Abort(), fake.world()).state.lifecycle is Lifecycle.ABORTED
 
 
 def dead_boot_in_finalize() -> tuple[Fake, dict[int, int], list[Stage]]:
@@ -711,18 +722,17 @@ def test_validation_is_refused_naming_why(change, reason):
     assert result.state == fake.state
 
 
-@pytest.mark.req("L24.b", "L30.b.setup")
+@pytest.mark.req("L24.b", "L30.b.setup", "L24.d.reproof.full")
 def test_validation_on_a_changed_setup_pauses_and_can_be_continued_under_it():
     fake = completed()
     moved = replace(fake.world(), setup=(("bios", "B"),))
     result = transition(fake.state, ValidateProfile(1), moved)
     assert result.refused is None
     assert (result.state.lifecycle, result.state.pause.reason) == (Lifecycle.PAUSED, PauseReason.SETUP_CHANGED)
-    assert "the setup changed since session 1 started: bios was A, is now B" in result.state.pause.detail
-    assert "continue or restart under it" in result.state.pause.detail
+    assert result.state.pause.detail == "BIOS A to B. Put it back and Resume, or Continue or Restart."
     child = transition(result.state, ContinueOnSetup(2), moved).state
     assert (child.session_id, child.lifecycle) == (2, Lifecycle.RUNNING)
-    assert child.flow.validating == result.state.flow.validating
+    assert (child.flow.validating, child.flow.stage) == (None, Stage.SEARCH)
 
 
 @pytest.mark.req("EVENTS.user.validate_held")

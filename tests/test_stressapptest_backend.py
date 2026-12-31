@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from corecycler.engine import execution
+from corecycler.engine.backends import stressapptest
 from corecycler.engine.backends.base import Outcome, StressConfig, StressMode
 from corecycler.engine.backends.stressapptest import ALLOCATION_REFUSALS, StressapptestBackend
+from corecycler.engine.memory_budget import MemoryBudget
 from tests.test_execution import (
     holds_the_deadline_until,
     lane,
@@ -20,6 +22,23 @@ from tests.test_execution import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _room(per_instance_mb: int, minimum_mb: int = 256) -> MemoryBudget:
+    return MemoryBudget(
+        total_mb=32768,
+        available_mb=per_instance_mb + 1024,
+        cgroup_limit_mb=None,
+        cgroup_used_mb=None,
+        cgroup_limit_source=None,
+        ceiling_mb=per_instance_mb + 1024,
+        headroom_mb=1024,
+        usable_mb=per_instance_mb,
+        instances=1,
+        per_instance_mb=per_instance_mb,
+        launch_minimum_mb=5,
+        minimum_per_instance_mb=minimum_mb,
+    )
 
 
 def _sat_accepts(size_mb: int, copy_threads: int) -> bool:
@@ -40,10 +59,38 @@ class TestStressapptestBackend:
         assert "-s" in cmd
         assert "86400" in cmd
 
-    def test_no_budget_means_no_size_flag(self, tmp_path, on_path):
+    @pytest.mark.req("SAT.sized")
+    def test_a_run_nobody_sized_takes_what_the_live_budget_leaves_at_each_launch(self, tmp_path, on_path, monkeypatch):
         on_path({"stressapptest": "/usr/bin/stressapptest"})
-        cmd = StressapptestBackend().get_command(StressConfig(memory_mb=None), tmp_path)
-        assert "-M" not in cmd
+        asked, free = [], iter([_room(9216), _room(256)])
+        monkeypatch.setattr(stressapptest, "memory_budget", lambda *given: asked.append(given) or next(free))
+        backend = StressapptestBackend()
+        launched = [backend.get_command(StressConfig(threads=2), tmp_path) for _ in range(2)]
+        assert [cmd[cmd.index("-M") + 1] for cmd in launched] == ["9216", "256"]
+        assert asked == [(1, StressapptestBackend.minimum_memory_mb(2))] * 2
+
+    @pytest.mark.req("SAT.sized")
+    def test_a_run_nobody_sized_is_not_launched_with_too_little_room_and_its_core_gets_no_verdict(
+        self, tmp_path, on_path, monkeypatch
+    ):
+        on_path({"stressapptest": "/usr/bin/stressapptest"})
+        monkeypatch.setattr(stressapptest, "memory_budget", lambda *_given: _room(255))
+        launched = []
+        monkeypatch.setattr(execution, "launch", lambda *given, **_kw: launched.append(given))
+        supervisor, _, _ = make_supervisor(StressapptestBackend())
+        verdict = run_one(supervisor, lane(tmp_path), 5.0)
+        assert (verdict.outcome, verdict.verdict, launched) == (Outcome.NOT_STARTED, None, [])
+        assert "Not enough free memory for stressapptest: total 32768 MB, available 1279 MB" in verdict.detail
+
+    @pytest.mark.req("K20.last")
+    @pytest.mark.parametrize(("megabytes", "seconds"), [(512, 0.512), (60_000, 60.0)])
+    def test_the_last_check_of_all_its_memory_is_allowed_a_second_per_thousand_megabytes(
+        self, tmp_path, on_path, megabytes, seconds
+    ):
+        on_path({"stressapptest": "/usr/bin/stressapptest"})
+        backend = StressapptestBackend()
+        command = ["systemd-run", "--scope", *backend.get_command(StressConfig(memory_mb=megabytes), tmp_path)]
+        assert backend.last_check_s(command) == seconds
 
     def test_the_budget_becomes_the_size_flag(self, tmp_path, on_path):
         on_path({"stressapptest": "/usr/bin/stressapptest"})

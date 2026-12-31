@@ -15,6 +15,7 @@ from corecycler.config.settings import (
     TestProfile,
     load_profile,
     load_settings,
+    read_settings,
     save_profile,
     save_settings,
 )
@@ -180,7 +181,8 @@ class TestSaveLoadSettings:
         (tmp_path / "settings.json").write_text('{"work_dir": 42, "profiles": "bad"}')
         assert load_settings() == AppSettings()
 
-    def test_a_file_with_an_unknown_key_is_set_aside_and_the_defaults_load(self, tmp_path, monkeypatch):
+    @pytest.mark.req("UI5.settings_unread")
+    def test_a_file_with_an_unknown_key_stays_as_it_is_and_the_defaults_load(self, tmp_path, monkeypatch):
         monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", tmp_path)
         data = {
             "work_dir": "/tmp/test",
@@ -194,8 +196,11 @@ class TestSaveLoadSettings:
             "profiles": [{"name": "Default"}],
         }
         (tmp_path / "settings.json").write_text(json.dumps(data))
-        assert load_settings() == AppSettings()
-        assert json.loads((tmp_path / "settings.json.corrupt").read_text()) == data
+        read, problem = read_settings()
+        assert read == AppSettings()
+        assert problem.startswith(f"{tmp_path / 'settings.json'}: ") and "unknown_field" in problem
+        assert json.loads((tmp_path / "settings.json").read_text()) == data
+        assert [path.name for path in tmp_path.iterdir()] == ["settings.json"]
 
     def test_save_creates_dir(self, tmp_path, monkeypatch):
         config_dir = tmp_path / "deep" / "nested"
@@ -347,15 +352,74 @@ class TestJSONEdgeCases:
         assert loaded.profiles[0].seconds_per_core == 999999
 
 
-class TestCorruptSettingsPreserved:
-    def test_corrupt_settings_moved_aside_not_silently_reset(self, tmp_path, monkeypatch):
-        import corecycler.config.settings as settings_mod
+class TestSettingsThatCannotBeUsed:
+    @pytest.mark.req("UI5.settings_unread")
+    @pytest.mark.parametrize(
+        ("content", "reason"),
+        [
+            (b"{not valid json", "Expecting property name enclosed in double quotes"),
+            (b"", "Expecting value"),
+            (b"\xff\xfe", "can't decode byte 0xff"),
+            (b"null", "it is no JSON object"),
+            (b"[]", "it is no JSON object"),
+            (b'{"window_width": "wide", "record_history": 1}', "wrong types for window_width, record_history"),
+            (b'{"window_height": true}', "wrong types for window_height"),
+            (b'{"profiles": 5}', "'int' object is not iterable"),
+            (b'{"poll_interval": 0}', "poll_interval 0 is outside 0.001..2147483.0"),
+            (b'{"poll_interval": NaN}', "poll_interval nan is outside 0.001..2147483.0"),
+            (b'{"poll_interval": 1e9}', "poll_interval 1000000000.0 is outside 0.001..2147483.0"),
+        ],
+    )
+    def test_the_defaults_load_the_file_stays_as_it_is_and_the_reason_is_told_and_logged(
+        self, tmp_path, monkeypatch, caplog, content, reason
+    ):
+        monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", tmp_path)
+        file = tmp_path / "settings.json"
+        file.write_bytes(content)
+        read, problem = read_settings()
+        assert read == AppSettings()
+        assert problem.startswith(f"{file}: ") and reason in problem
+        assert problem in caplog.text
+        assert [(path.name, path.read_bytes()) for path in tmp_path.iterdir()] == [("settings.json", content)]
 
-        monkeypatch.setattr(settings_mod, "CONFIG_DIR", tmp_path)
-        bad = tmp_path / "settings.json"
-        bad.write_text("{not valid json")
+    @pytest.mark.req("UI5.settings_unread")
+    def test_a_file_that_may_not_be_opened_is_told_like_any_other(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", tmp_path)
+        (tmp_path / "settings.json").mkdir()
+        read, problem = read_settings()
+        assert read == AppSettings() and "Is a directory" in problem
 
-        loaded = settings_mod.load_settings()
-        assert loaded.work_dir == settings_mod.AppSettings().work_dir
-        assert not bad.exists()
-        assert (tmp_path / "settings.json.corrupt").read_text() == "{not valid json"
+    @pytest.mark.req("UI5.settings_unread")
+    @pytest.mark.parametrize("link", ["the file", "its folder"])
+    def test_a_link_that_leads_nowhere_is_told_and_never_read_as_no_settings(self, tmp_path, monkeypatch, link):
+        folder, away = tmp_path / "corecycler", tmp_path / "not mounted" / "corecycler"
+        monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", folder)
+        if link == "its folder":
+            folder.symlink_to(away)
+        else:
+            folder.mkdir()
+            (folder / "settings.json").symlink_to(away / "settings.json")
+        read, problem = read_settings()
+        assert read == AppSettings()
+        assert problem.startswith(f"{folder / 'settings.json'}: ") and "No such file" in problem
+
+    @pytest.mark.req("UI5.settings_unread")
+    def test_a_folder_that_may_not_be_searched_is_told_and_never_read_as_no_settings(self, tmp_path, monkeypatch):
+        folder = tmp_path / "corecycler"
+        monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", folder)
+        folder.mkdir()
+        (folder / "settings.json").write_text("{}")
+        folder.chmod(0)
+        try:
+            read, problem = read_settings()
+        finally:
+            folder.chmod(0o700)
+        assert read == AppSettings() and "Permission denied" in problem
+
+    @pytest.mark.req("UI5.settings_unread")
+    @pytest.mark.parametrize("seconds", [0.001, 1, 2147483.0])
+    def test_settings_that_can_be_used_have_no_problem_to_tell(self, tmp_path, monkeypatch, seconds):
+        monkeypatch.setattr("corecycler.config.settings.CONFIG_DIR", tmp_path)
+        assert read_settings() == (AppSettings(), None)
+        save_settings(AppSettings(poll_interval=seconds, history_retention_days=0))
+        assert read_settings() == (AppSettings(poll_interval=seconds, history_retention_days=0), None)

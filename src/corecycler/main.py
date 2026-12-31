@@ -216,7 +216,7 @@ def _install_signal_handlers(app, cleanup) -> None:
         app.quit()
 
     def handler(signum, frame) -> None:
-        QTimer.singleShot(0, quit_from_event_loop)  # equivalent-mutant: any delay defers the quit to the event loop
+        QTimer.singleShot(0, quit_from_event_loop)  # equivalent-mutant(change constant): any delay defers the quit
 
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, handler)
@@ -299,11 +299,9 @@ def main() -> int:
 
         print(USAGE)
         return 0
-    from corecycler.cli import COMMANDS
+    from corecycler.cli import cli_main
 
-    if argv and argv[0] in COMMANDS:
-        from corecycler.cli import cli_main
-
+    if argv and not argv[0].startswith("-"):
         return cli_main(argv)
 
     # These categories warn about session services a root process cannot use.
@@ -374,24 +372,8 @@ def main() -> int:
 
     import atexit
 
-    def _cleanup_on_exit():
-        """Kill any running stress processes on forced exit."""
-        try:
-            if window._worker and window._worker.isRunning():
-                window._worker.scheduler.force_stop()
-                if not window._worker.wait(3000):
-                    window._worker.terminate()
-                    window._worker.wait(2000)
-        except Exception as e:
-            print(f"exit cleanup: stress worker stop failed: {e}", file=sys.stderr)
-
-        try:
-            window._memory_tab.force_stop()
-        except Exception as e:
-            print(f"exit cleanup: memory stop failed: {e}", file=sys.stderr)
-
-    atexit.register(_cleanup_on_exit)
-    _install_signal_handlers(app, _cleanup_on_exit)
+    atexit.register(window.stop_tests)
+    _install_signal_handlers(app, window.stop_tests)
     _install_exception_hooks(window)
 
     window.show()

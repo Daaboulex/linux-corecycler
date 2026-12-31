@@ -11,8 +11,8 @@ are their own module, `nixosModules.drivers` (`hardware.corecycler`), which the 
 includes: each driver is off until turned on, and a machine that wants the drivers without the
 tuner imports only `nixosModules.drivers`. The old `services.corecycler.ryzenSmu`, `zenpower`
 and `it87` options still work as renames. `machineCheckPoll.enable` (on by default) lets the
-`corecycler` group raise the kernel's machine-check poll to 5 s, which the tuner does only
-while a run lasts. `hangReset.enable` (off by default) makes a hung machine reset itself so an
+`corecycler` group raise the kernel's machine-check poll to 5 s, which every run and test does
+only while it lasts. `hangReset.enable` (off by default) makes a hung machine reset itself so an
 unattended run resumes after the reboot: it panics on an oops, a soft or hard lockup and an RCU
 stall, reboots 10 s after a panic, and has systemd feed the board's hardware watchdog; it acts on
 every stall on the machine, and it refuses when the watchdog driver is blacklisted. With
@@ -58,12 +58,16 @@ at build, naming both: a kernel loads one module of a name.
 
 ### Package-only (no module)
 
-```nix
-# FOSS-only (stress-ng + stressapptest bundled, no unfree software)
-environment.systemPackages = [ inputs.corecycler.packages.${pkgs.system}.default ];
+The FOSS-only variant bundles stress-ng and stressapptest and no unfree software:
 
-# Full (also bundles mprime and y-cruncher, x86_64-linux only)
-environment.systemPackages = [ inputs.corecycler.packages.${pkgs.system}.full ];
+```nix
+environment.systemPackages = [ inputs.corecycler.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+```
+
+The full variant also bundles mprime and y-cruncher, and builds for x86_64-linux only:
+
+```nix
+environment.systemPackages = [ inputs.corecycler.packages.${pkgs.stdenv.hostPlatform.system}.full ];
 ```
 
 | Variant | Backends | Unfree |

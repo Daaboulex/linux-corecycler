@@ -290,6 +290,7 @@ def _build_versioned_pm_table(
     mclk: float = 0.0,
     vddcr_soc: float = 0.0,
     vdd_mem: float = 0.0,
+    vddq: float = 0.0,
 ) -> bytes:
     """A zeroed table of a known version's size with each given value at that version's offset."""
     offsets = PM_TABLE_OFFSETS[version]
@@ -299,6 +300,7 @@ def _build_versioned_pm_table(
         (offsets.uclk, uclk),
         (offsets.mclk, mclk),
         (offsets.vddcr_soc, vddcr_soc),
+        (offsets.vddq, vddq),
     ):
         if value:
             struct.pack_into("<f", raw, offset, value)
@@ -472,6 +474,24 @@ class TestVersionDispatch:
         smu_dir = _make_smu_dir(tmp_path, version_int=0x00620205, raw_bytes=raw)
         result = PMTableReader(sysfs_path=smu_dir).read()
         assert result.is_calibrated is False
+
+    @pytest.mark.parametrize(
+        ("refused", "value", "said"),
+        [
+            ("vdd_mem", 5.0, "vdd_mem=5 vddq=1.1"),
+            ("vddq", 5.0, "vdd_mem=1.4 vddq=5"),
+            ("vdd_mem", 0.0001, "vdd_mem=0.0001 vddq=1.1"),
+        ],
+    )
+    def test_a_table_the_memory_check_refuses_names_every_value_it_judged(self, tmp_path, caplog, refused, value, said):
+        rails = {"vdd_mem": 1.4, "vddq": 1.1} | {refused: value}
+        raw = _build_versioned_pm_table(0x620205, fclk=2000.0, uclk=3000.0, mclk=3000.0, vddcr_soc=1.25, **rails)
+        smu_dir = _make_smu_dir(tmp_path, version_int=0x00620205, raw_bytes=raw)
+        assert PMTableReader(sysfs_path=smu_dir).read().is_calibrated is False
+        assert [record.getMessage() for record in caplog.records] == [
+            "PM table v0x00620205 decoded implausible memory values "
+            f"(fclk=2000 uclk=3000 mclk=3000 vddcr_soc=1.25 {said}) — treating as uncalibrated"
+        ]
 
     def test_all_zero_stays_calibrated(self, tmp_path):
         """All-zero memory fields (absent) remain calibrated — zero is plausible."""
@@ -658,8 +678,26 @@ class TestReadPowerLimits:
     def test_implausible_values_fail_closed_per_field(self, tmp_path):
         from corecycler.smu.pmtable import read_power_limits
 
-        smu_dir = self._tree(tmp_path, 0x00620205, self._floats(ppt=1e9, tdc=190.0, edc=5.0))
+        smu_dir = self._tree(tmp_path, 0x00620205, self._floats(ppt=1e9, tdc=190.0, edc=2500.0))
         assert read_power_limits(smu_dir) == (None, 190.0, None)
+
+    @pytest.mark.parametrize(
+        ("value", "read"),
+        [
+            (1000.0000610351562, 1000.0000610351562),
+            (2000.0001220703125, 2000.0001220703125),
+            (1.0000001192092896, 1.0000001192092896),
+            (2001.0, None),
+            (0.4000000059604645, None),
+            (float("inf"), None),
+            (float("nan"), None),
+        ],
+    )
+    def test_a_limit_reads_as_the_firmware_stores_any_value_the_driver_can_set(self, tmp_path, value, read):
+        from corecycler.smu.pmtable import read_power_limits
+
+        smu_dir = self._tree(tmp_path, 0x00620205, self._floats(ppt=value, tdc=value, edc=value))
+        assert read_power_limits(smu_dir) == (read, read, read)
 
     def test_zero_reads_as_absent(self, tmp_path):
         from corecycler.smu.pmtable import read_power_limits

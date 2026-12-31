@@ -8,6 +8,8 @@ import json
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
+from corecycler.config.paths import atomic_write
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -58,8 +60,12 @@ def export_run_json_file(
         include_events=include_events,
         include_telemetry=include_telemetry,
     )
+    _write(path, text)
+
+
+def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    atomic_write(path, text)
 
 
 _CSV_COLUMNS = [
@@ -99,9 +105,7 @@ def export_run_csv(db: HistoryDB, run_id: int) -> str:
 
 
 def export_run_csv_file(db: HistoryDB, run_id: int, path: Path) -> None:
-    text = export_run_csv(db, run_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    _write(path, export_run_csv(db, run_id))
 
 
 def export_runs_bulk_csv(db: HistoryDB, run_ids: list[int]) -> str:
@@ -122,9 +126,7 @@ def export_runs_bulk_csv(db: HistoryDB, run_ids: list[int]) -> str:
 
 
 def export_runs_bulk_csv_file(db: HistoryDB, run_ids: list[int], path: Path) -> None:
-    text = export_runs_bulk_csv(db, run_ids)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    _write(path, export_runs_bulk_csv(db, run_ids))
 
 
 def _build_csv(run, results) -> str:

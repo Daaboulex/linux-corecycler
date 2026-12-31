@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import sys
 from pathlib import Path
@@ -11,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from corecycler.engine import topology
-from corecycler.engine.backends import ycruncher
+from corecycler.engine.backends import base, ycruncher
 from corecycler.engine.backends.base import (
     FFTPreset,
     LaneSignal,
@@ -23,8 +25,85 @@ from corecycler.engine.backends.base import (
     StressResult,
 )
 from corecycler.engine.backends.mprime import FFT_RANGES, MODE_TO_CPU_FLAGS, MprimeBackend
-from corecycler.engine.backends.stress_ng import StressNgBackend, _mode_to_method
-from corecycler.engine.backends.ycruncher import ALL_TESTS, MODE_TO_ALGORITHMS, YCruncherBackend
+from corecycler.engine.backends.stress_ng import StressNgBackend
+from corecycler.engine.backends.ycruncher import (
+    ALL_TESTS,
+    BEYOND_THE_MODE,
+    LAUNCHER_ORDER,
+    TEST_CHOICES,
+    YCruncherBackend,
+)
+
+
+def _named(path: Path) -> str:
+    return f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()[:12]}"
+
+
+@pytest.mark.req("RUN.program")
+class TestTheProgramARunStarts:
+    def _mprime(self, path: Path) -> MprimeBackend:
+        backend = MprimeBackend()
+        backend._binary = str(path)
+        return backend
+
+    def test_it_is_named_by_its_file_and_that_file_s_digest(self, tmp_path):
+        program = tmp_path / "mprime"
+        program.write_bytes(b"one build")
+        assert self._mprime(program).program_text(StressConfig()) == _named(program) == "mprime 35b5c9836731"
+
+    def test_another_build_in_the_same_place_reads_as_another(self, tmp_path):
+        program = tmp_path / "mprime"
+        backend = self._mprime(program)
+        program.write_bytes(b"one build")
+        first = backend.program_text(StressConfig())
+        program.write_bytes(b"the next build")
+        assert backend.program_text(StressConfig()) == _named(program) != first
+
+    def test_another_build_behind_the_same_link_reads_as_another_though_its_size_and_date_are_equal(self, tmp_path):
+        link = tmp_path / "mprime"
+        shown = []
+        for number, build in enumerate((b"build one", b"build two")):
+            program = tmp_path / f"store-{number}" / "mprime"
+            program.parent.mkdir()
+            program.write_bytes(build)
+            os.utime(program, (1, 1))
+            link.unlink(missing_ok=True)
+            link.symlink_to(program)
+            shown.append(self._mprime(link).program_text(StressConfig()) == _named(program))
+        assert shown == [True, True]
+
+    def test_another_file_in_the_same_place_reads_as_another_though_its_size_and_date_are_equal(self, tmp_path):
+        program, following = tmp_path / "mprime", tmp_path / "next"
+        for path, build in ((program, b"build one"), (following, b"build two")):
+            path.write_bytes(build)
+            os.utime(path, (1, 1))
+        first = self._mprime(program).program_text(StressConfig())
+        following.replace(program)
+        assert self._mprime(program).program_text(StressConfig()) == _named(program) != first
+
+    def test_a_file_is_read_once_while_it_stays_the_same(self, tmp_path, monkeypatch):
+        program = tmp_path / "mprime"
+        program.write_bytes(b"read once")
+        reads, digest = [], hashlib.file_digest
+        monkeypatch.setattr(base.hashlib, "file_digest", lambda *given: reads.append(1) or digest(*given))
+        shown = {self._mprime(program).program_text(StressConfig()) for _ in range(3)}
+        assert (shown, reads) == ({_named(program)}, [1])
+
+    def test_y_cruncher_names_the_binary_it_starts_for_the_settings(self, tmp_path, monkeypatch):
+        launcher = _install(tmp_path / "yc")
+        _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN4_FLAGS)
+        ushio, kagari = (launcher.parent / "Binaries" / name for name in ("08-NHM ~ Ushio", "19-ZN2 ~ Kagari"))
+        ushio.write_bytes(b"SSE")
+        backend = YCruncherBackend()
+        backend._binary = str(launcher)
+        assert backend.program_text(StressConfig(mode=StressMode.SSE)) == _named(ushio)
+        assert backend.program_text(StressConfig(binary="19-ZN2 ~ Kagari")) == _named(kagari)
+        assert "needs CPU flags this CPU lacks" in backend.program_text(StressConfig(binary="24-ZN5 ~ Komari"))
+
+    def test_one_that_is_not_installed_or_cannot_be_read_is_named_with_the_reason(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(MprimeBackend, "is_available", lambda self: False)
+        assert MprimeBackend().program_text(StressConfig()) == "mprime binary not found"
+        assert self._mprime(tmp_path).program_text(StressConfig()) == f"{tmp_path.name} unreadable: Is a directory"
 
 
 class TestStressConfig:
@@ -83,6 +162,9 @@ class TestOutcome:
             Outcome.NOT_STARTED: "startup",
             Outcome.COMPUTATION: "computation",
             Outcome.CLOCK_STRETCH: "clock_stretch",
+            Outcome.ABORTED: "aborted",
+            Outcome.HUNG: "hung",
+            Outcome.SOFT_LOCKUP: "soft_lockup",
         }
         assert {outcome: outcome.value for outcome in stored} == stored
         assert all(outcome == value for outcome, value in stored.items())
@@ -90,13 +172,21 @@ class TestOutcome:
     def test_every_value_is_distinct(self):
         assert len({outcome.value for outcome in Outcome}) == len(Outcome)
 
-    def test_silicon_outranks_environment_outranks_apparatus_outranks_pass(self):
-        order = [OutcomeKind.SILICON, OutcomeKind.ENVIRONMENT, OutcomeKind.APPARATUS, OutcomeKind.PASS]
+    @pytest.mark.req("SUSPECT.rank")
+    def test_silicon_outranks_environment_outranks_apparatus_outranks_a_suspect_outranks_a_cut_short_lane_and_pass(
+        self,
+    ):
+        order = [OutcomeKind.SILICON, OutcomeKind.ENVIRONMENT, OutcomeKind.APPARATUS, OutcomeKind.SUSPECT]
         by_rank = sorted(Outcome, key=lambda outcome: outcome.rank)
-        assert [order.index(outcome.kind) for outcome in by_rank] == sorted(
-            order.index(outcome.kind) for outcome in Outcome
+        assert by_rank[-2:] == [Outcome.CUT_SHORT, Outcome.PASS]
+        assert [order.index(outcome.kind) for outcome in by_rank[:-2]] == sorted(
+            order.index(outcome.kind) for outcome in by_rank[:-2]
         )
-        assert by_rank[-1] is Outcome.PASS
+        assert {outcome for outcome in Outcome if outcome.kind is OutcomeKind.SUSPECT} == {
+            Outcome.ABORTED,
+            Outcome.HUNG,
+            Outcome.SOFT_LOCKUP,
+        }
 
     def test_a_pass_is_never_a_signal(self):
         with pytest.raises(ValueError, match="never a signal"):
@@ -240,6 +330,8 @@ class TestMprimeBackend:
         with pytest.raises(OSError, match=missing):
             MprimeBackend().prepare(work, StressConfig(mode=mode))
         assert not (work / "prime.txt").exists()
+        with pytest.raises(OSError, match=missing):
+            MprimeBackend().will_run(StressConfig(mode=mode))
 
     def test_avx512_runs_on_a_cpu_that_reports_it(self, tmp_path):
         MprimeBackend().prepare(tmp_path, StressConfig(mode=StressMode.AVX512))
@@ -536,13 +628,15 @@ class TestStressNgBackend:
         assert "--temp-path" in cmd
         assert str(tmp_path) in cmd
 
-    def test_get_command_avx_method(self, tmp_path):
+    @pytest.mark.req("NG.checked")
+    @pytest.mark.parametrize("mode", list(StressMode))
+    def test_the_checked_matrix_product_runs_on_every_lane_cpu_whatever_a_profile_names(self, tmp_path, mode):
         backend = StressNgBackend()
         backend._binary = "/usr/bin/stress-ng"
-        cfg = StressConfig(mode=StressMode.AVX)
-        cmd = backend.get_command(cfg, tmp_path)
-        idx = cmd.index("--cpu-method")
-        assert cmd[idx + 1] == "fft"
+        cmd = backend.get_command(StressConfig(mode=mode, threads=3, cpus=(0, 1, 2)), tmp_path)
+        load, checked = ["--cpu", "3", "--cpu-method", "matrixprod"], ["--matrix", "3", "--matrix-method", "prod"]
+        rest = ["--verify", "--abort", "--metrics-brief", "--temp-path", str(tmp_path)]
+        assert cmd == ["/usr/bin/stress-ng", *load, *rest, *checked]
 
     def test_get_command_no_binary_raises(self, tmp_path, on_path):
         on_path({})
@@ -550,32 +644,14 @@ class TestStressNgBackend:
         with pytest.raises(RuntimeError, match="stress-ng binary not found"):
             backend.get_command(StressConfig(), tmp_path)
 
-    def test_get_supported_modes(self):
-        backend = StressNgBackend()
-        modes = backend.get_supported_modes()
-        assert StressMode.SSE in modes
-        assert StressMode.AVX in modes
-        assert StressMode.AVX2 in modes
-        assert StressMode.AVX512 not in modes
+    @pytest.mark.req("NG.checked")
+    def test_it_offers_no_choice_of_instruction_set(self):
+        assert StressNgBackend().get_supported_modes() == [StressMode.SSE]
 
     def test_the_command_ends_every_stressor_when_one_fails(self, tmp_path):
         backend = StressNgBackend()
         backend._binary = "/usr/bin/stress-ng"
         assert "--abort" in backend.get_command(StressConfig(), tmp_path)
-
-    @pytest.mark.parametrize("mode", [StressMode.SSE, StressMode.AVX, StressMode.AVX2])
-    def test_one_cpu_stressor_runs_per_lane_cpu(self, tmp_path, mode):
-        backend = StressNgBackend()
-        backend._binary = "/usr/bin/stress-ng"
-        cmd = backend.get_command(StressConfig(mode=mode, threads=3, cpus=(0, 1, 2)), tmp_path)
-        assert cmd[cmd.index("--cpu") + 1] == "3"
-
-    def test_sse_adds_the_checked_matrix_twin_one_per_lane_cpu(self, tmp_path):
-        backend = StressNgBackend()
-        backend._binary = "/usr/bin/stress-ng"
-        cmd = backend.get_command(StressConfig(mode=StressMode.SSE, threads=3, cpus=(0, 1, 2)), tmp_path)
-        assert "--matrix" in cmd
-        assert cmd[cmd.index("--matrix") + 1] == "3"
 
     @pytest.mark.parametrize(
         "line",
@@ -643,21 +719,6 @@ class TestStressNgBackend:
         assert StressNgBackend().findings("\n" + refusal + "\n", tmp_path) == (
             LaneSignal(Outcome.NOT_STARTED, refusal),
         )
-
-
-class TestModeToMethod:
-    @pytest.mark.parametrize(
-        "mode,expected",
-        [
-            (StressMode.SSE, "matrixprod"),
-            (StressMode.AVX, "fft"),
-            (StressMode.AVX2, "fft"),
-            (StressMode.AVX512, "matrixprod"),
-            (StressMode.CUSTOM, "matrixprod"),
-        ],
-    )
-    def test_mode_mapping(self, mode, expected):
-        assert _mode_to_method(mode) == expected
 
 
 _CAPTURED_PASS_OUTPUT = """\
@@ -765,7 +826,7 @@ def _prepared(launcher: Path, tmp_path: Path, config: StressConfig | None = None
     backend._binary = str(launcher)
     work_dir = tmp_path / "run"
     work_dir.mkdir(exist_ok=True)
-    backend.prepare(work_dir, config or StressConfig(cpus=(3,)))
+    backend.prepare(work_dir, config or StressConfig(mode=StressMode.CUSTOM, cpus=(3,)))
     return backend, work_dir
 
 
@@ -853,7 +914,7 @@ class TestYCruncherBackend:
     def test_compute_binary_walks_the_launchers_order(self, tmp_path, vendor, flags, absent, expected):
         launcher = _install(tmp_path / "yc", tuple(name for name in _YCRUNCHER_BINARIES if name not in absent))
         binaries = launcher.parent / "Binaries"
-        found = ycruncher.compute_binary(binaries, frozenset(flags.split()), vendor)
+        found = ycruncher.compute_binary(binaries, frozenset(flags.split()), vendor, StressMode.CUSTOM)
         assert found == (None if expected is None else binaries / expected)
 
     def test_only_flags_every_cpu_reports_count(self, tmp_path, monkeypatch):
@@ -947,16 +1008,18 @@ class TestYCruncherBackend:
         _, work_dir = _prepared(launcher, tmp_path, StressConfig(cpus=(3,), memory_mb=memory_mb))
         assert int(_config_fields(work_dir)["TotalMemory"]) >= 2**20
 
+    @pytest.mark.req("YC.ceiling")
     @pytest.mark.parametrize("mode", list(StressMode))
-    def test_the_config_runs_the_modes_tests(self, tmp_path, monkeypatch, mode):
+    @pytest.mark.parametrize("tests", [(), ("BKT",), ("SFTv4", "N63")])
+    def test_the_config_runs_the_named_tests_and_every_test_when_none_is_named(
+        self, tmp_path, monkeypatch, mode, tests
+    ):
         launcher = _install(tmp_path / "yc")
         _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN3_FLAGS)
-        _, work_dir = _prepared(launcher, tmp_path, StressConfig(mode=mode, cpus=(3,)))
+        _, work_dir = _prepared(launcher, tmp_path, StressConfig(mode=mode, cpus=(3,), tests=tests))
         listed = re.search(r"Tests : \[(.*?)\]", (work_dir / "stress.cfg").read_text(), re.DOTALL)
         assert listed is not None
-        named = re.findall(r'"(\w+)"', listed[1])
-        assert named == list(MODE_TO_ALGORITHMS[mode])
-        assert named and set(named) <= set(ALL_TESTS)
+        assert re.findall(r'"(\w+)"', listed[1]) == list(tests or ALL_TESTS)
 
     def test_get_supported_modes(self):
         backend = YCruncherBackend()
@@ -968,6 +1031,12 @@ class TestYCruncherBackend:
 
     def test_real_pass_output_finds_nothing(self, tmp_path):
         assert YCruncherBackend().findings(_CAPTURED_PASS_OUTPUT, tmp_path) == ()
+
+    @pytest.mark.req("VERDICT.floor")
+    @pytest.mark.parametrize(("output", "set_up"), [("", 1), (_CAPTURED_PASS_OUTPUT, 3)])
+    def test_it_has_set_up_every_test_it_finished_and_the_one_it_is_on(self, output, set_up):
+        assert YCruncherBackend().set_ups(output) == set_up
+        assert MprimeBackend().set_ups(output) == StressNgBackend().set_ups(output) == 0
 
     @pytest.mark.parametrize(
         ("output", "named"),
@@ -1020,21 +1089,95 @@ class TestYCruncherBackend:
         assert [signal.outcome for signal in found] == [Outcome.NOT_STARTED]
 
 
-class TestYCruncherModeMapping:
+class TestYCruncherCeiling:
+    @pytest.mark.req("YC.ceiling")
+    @pytest.mark.parametrize(
+        ("vendor", "flags", "mode", "expected"),
+        [
+            ("AuthenticAMD", _ZEN5_FLAGS, StressMode.CUSTOM, "24-ZN5 ~ Komari"),
+            ("AuthenticAMD", _ZEN5_FLAGS, StressMode.AVX512, "24-ZN5 ~ Komari"),
+            ("AuthenticAMD", _ZEN4_FLAGS, StressMode.AVX512, "22-ZN4 ~ Kizuna"),
+            ("AuthenticAMD", _ZEN4_FLAGS, StressMode.AVX2, "19-ZN2 ~ Kagari"),
+            ("AuthenticAMD", _ZEN4_FLAGS, StressMode.AVX, "12-BD2 ~ Miyu"),
+            ("AuthenticAMD", _ZEN4_FLAGS, StressMode.SSE, "08-NHM ~ Ushio"),
+            ("AuthenticAMD", _ZEN3_FLAGS, StressMode.AVX512, "19-ZN2 ~ Kagari"),
+            ("GenuineIntel", _SKYLAKE_X_FLAGS, StressMode.AVX512, "17-SKX ~ Kotori"),
+            ("GenuineIntel", _SKYLAKE_X_FLAGS, StressMode.AVX2, "14-BDW ~ Kurumi"),
+            ("GenuineIntel", _SKYLAKE_X_FLAGS, StressMode.AVX, "11-SNB ~ Hina"),
+            ("GenuineIntel", _SKYLAKE_X_FLAGS, StressMode.SSE, "08-NHM ~ Ushio"),
+        ],
+    )
+    def test_the_binary_is_the_strongest_one_the_instruction_set_allows(self, tmp_path, vendor, flags, mode, expected):
+        binaries = _install(tmp_path / "yc").parent / "Binaries"
+        assert ycruncher.compute_binary(binaries, frozenset(flags.split()), vendor, mode) == binaries / expected
+
+    @pytest.mark.req("YC.ceiling")
+    @pytest.mark.parametrize("vendor", sorted(LAUNCHER_ORDER))
     @pytest.mark.parametrize("mode", list(StressMode))
-    def test_every_mode_maps(self, mode):
-        assert mode in MODE_TO_ALGORITHMS
+    def test_no_mode_ever_leads_to_a_binary_that_needs_more_than_it_allows(self, tmp_path, vendor, mode):
+        binaries = _install(tmp_path / "yc").parent / "Binaries"
+        every_flag = frozenset().union(*(required for _, required in LAUNCHER_ORDER[vendor]))
+        allowed = [name for name, required in LAUNCHER_ORDER[vendor] if not required & BEYOND_THE_MODE[mode]]
+        assert ycruncher.compute_binary(binaries, every_flag, vendor, mode) == binaries / allowed[0]
 
-    def test_sse_is_scalar_only(self):
-        assert MODE_TO_ALGORITHMS[StressMode.SSE] == ("BKT",)
+    @pytest.mark.req("YC.ceiling")
+    def test_each_instruction_set_shuts_out_the_one_above_it_and_the_last_two_none(self):
+        assert {
+            StressMode.SSE: {"avx"},
+            StressMode.AVX: {"avx2"},
+            StressMode.AVX2: {"avx512f"},
+            StressMode.AVX512: set(),
+            StressMode.CUSTOM: set(),
+        } == BEYOND_THE_MODE
 
-    @pytest.mark.parametrize("mode", [StressMode.AVX2, StressMode.AVX512, StressMode.CUSTOM])
-    def test_a_mode_without_its_own_list_names_every_test(self, mode):
-        assert MODE_TO_ALGORITHMS[mode] == ALL_TESTS
+    @pytest.mark.req("YC.ceiling")
+    def test_prepare_starts_the_binary_the_instruction_set_leads_to(self, tmp_path, monkeypatch):
+        launcher = _install(tmp_path / "yc")
+        _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN4_FLAGS)
+        backend, work_dir = _prepared(launcher, tmp_path, StressConfig(mode=StressMode.SSE, cpus=(3,)))
+        assert backend.get_command(StressConfig(cpus=(3,)), work_dir)[0] == str(
+            launcher.parent / "Binaries" / "08-NHM ~ Ushio"
+        )
 
-    def test_every_mode_names_only_tests_the_binary_offers(self):
-        for algos in MODE_TO_ALGORITHMS.values():
-            assert algos and set(algos) <= set(ALL_TESTS)
+    @pytest.mark.req("YC.ceiling")
+    def test_prepare_refuses_when_nothing_installed_stays_within_the_instruction_set(self, tmp_path, monkeypatch):
+        launcher = _install(tmp_path / "yc", ("22-ZN4 ~ Kizuna",))
+        _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN4_FLAGS)
+        binaries = launcher.parent / "Binaries"
+        with pytest.raises(OSError) as refused:
+            _prepared(launcher, tmp_path, StressConfig(mode=StressMode.SSE, cpus=(3,)))
+        assert str(refused.value) == f"no y-cruncher binary for this CPU (AuthenticAMD) within SSE in {binaries}"
+        assert not (tmp_path / "run" / "stress.cfg").exists()
+        _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN3_FLAGS)
+        with pytest.raises(OSError) as refused:
+            _prepared(launcher, tmp_path, StressConfig(mode=StressMode.CUSTOM, cpus=(3,)))
+        assert str(refused.value) == f"no y-cruncher binary for this CPU (AuthenticAMD) in {binaries}"
+
+    @pytest.mark.req("YC.ceiling")
+    def test_will_run_names_the_binary_prepare_would_start(self, tmp_path, monkeypatch):
+        launcher = _install(tmp_path / "yc")
+        _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN4_FLAGS)
+        backend = YCruncherBackend()
+        backend._binary = str(launcher)
+        assert backend.will_run(StressConfig(mode=StressMode.SSE)) == "08-NHM ~ Ushio"
+        assert backend.will_run(StressConfig(mode=StressMode.AVX512)) == "22-ZN4 ~ Kizuna"
+        assert backend.will_run(StressConfig(mode=StressMode.SSE, binary="19-ZN2 ~ Kagari")) == "19-ZN2 ~ Kagari"
+        with pytest.raises(OSError, match="needs CPU flags this CPU lacks"):
+            backend.will_run(StressConfig(binary="24-ZN5 ~ Komari"))
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_program_with_nothing_to_choose_names_nothing_and_offers_no_tests(self):
+        assert MprimeBackend().will_run(StressConfig()) is None
+        assert MprimeBackend().test_choices() == ()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_test_choices_start_with_every_test_and_name_only_tests_the_program_has(self):
+        choices = YCruncherBackend().test_choices()
+        assert choices is TEST_CHOICES
+        assert choices[0] == ("All tests", ALL_TESTS)
+        assert [tests for _, tests in choices[1:]] == [("BKT", "BBP", "SFTv4", "SNT", "SVT"), ("BKT",)]
+        assert len({label for label, _ in choices}) == len(choices)
+        assert all(tests and set(tests) <= set(ALL_TESTS) for _, tests in choices)
 
 
 class TestMprimeConstants:

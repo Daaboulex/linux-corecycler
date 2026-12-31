@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from corecycler.tuner.machine import search
@@ -123,6 +125,224 @@ def test_a_crash_in_a_reclaim_leaves_the_core_proven_at_the_value_it_reclaimed_f
 def test_a_crash_landing_that_fails_tries_nothing_at_or_past_its_new_fail_bound():
     rec = passed(search.on_fail(hung_at(-20), CFG, Klass.T1, 60.0).record, K)
     assert (rec.phase, rec.value, rec.fb) == (Phase.PROVEN, -16, -17)
+
+
+def scripted(verdicts: dict[int, list[str]]) -> tuple[list[tuple[int, str]], CoreRecord]:
+    rec = search.resolve_start(CoreRecord(0), CFG)
+    left = {value: list(run) for value, run in verdicts.items()}
+    ran = []
+    while rec.phase is not Phase.PROVEN:
+        verdict = left[rec.value].pop(0) if left.get(rec.value) else "pass"
+        ran.append((rec.value, verdict))
+        if verdict == "crash":
+            rec = search.on_crash(rec, CFG).record
+        else:
+            rec = (search.on_pass if verdict == "pass" else search.on_fail)(rec, CFG, Klass.T1, 60.0).record
+    return ran, rec
+
+
+def ruled_out_and_tested_again(ran: list[tuple[int, str]]) -> list[tuple[int, int]]:
+    again, ruled_out = [], None
+    for value, verdict in ran:
+        if ruled_out is not None and value <= ruled_out:
+            again.append((value, ruled_out))
+        if verdict != "pass":
+            ruled_out = value if ruled_out is None else max(ruled_out, value)
+    return again
+
+
+WALK_TO_MINUS_11 = {-15: ["fail"], -12: ["fail"]}
+
+
+@pytest.mark.req("L05.ruled_out", "L05.G2")
+def test_a_value_that_passed_and_then_failed_its_proof_is_never_tested_again_and_the_core_settles_above_it():
+    ran, rec = scripted({**WALK_TO_MINUS_11, -11: ["pass", "fail"], -10: ["pass", "pass", "fail"]})
+    assert ran[:9] == [
+        (-5, "pass"),
+        (-10, "pass"),
+        (-15, "fail"),
+        (-11, "pass"),
+        (-12, "fail"),
+        (-11, "fail"),
+        (-10, "pass"),
+        (-10, "fail"),
+        (-9, "pass"),
+    ]
+    assert ruled_out_and_tested_again(ran) == []
+    assert (rec.phase, rec.value, rec.fb) == (Phase.PROVEN, -9, -10)
+
+
+@pytest.mark.req("L05.ruled_out", "K12.reclaim.bound")
+def test_a_failure_after_a_crash_landing_moves_toward_stock_and_never_back_to_the_value_that_crashed():
+    ran, rec = scripted({**WALK_TO_MINUS_11, -11: ["pass", "fail"], -10: ["pass", "crash"], -7: ["fail"]})
+    assert ran[6:9] == [(-10, "crash"), (-7, "fail"), (-6, "pass")]
+    assert ruled_out_and_tested_again(ran) == []
+    assert (rec.phase, rec.value, rec.fb, rec.crash_count) == (Phase.PROVEN, -6, -7, 1)
+
+
+@pytest.mark.req("L05.ruled_out", "K12.reclaim")
+def test_a_core_that_passes_everything_after_a_crash_reclaims_up_to_the_value_that_crashed_and_never_tests_it():
+    ran, rec = scripted({**WALK_TO_MINUS_11, -11: ["pass", "fail"], -10: ["pass", "crash"]})
+    assert [value for value, _ in ran[6:]] == [-10, *[-7] * K, *[-8] * K, *[-9] * K]
+    assert ruled_out_and_tested_again(ran) == []
+    assert (rec.phase, rec.value, rec.fb) == (Phase.PROVEN, -9, -10)
+
+
+def late_record(fake, corrected: bool, value: int) -> None:
+    """A machine check of an earlier test of core 0, read before its next one."""
+    fake.unread.add(1)
+    fake.fire((Evidence(0, corrected, value),))
+
+
+def next_test_at(fake) -> int:
+    while fake.worker is None:
+        assert fake.progress()
+    return fake.worker.spec.value
+
+
+@pytest.mark.req("L05.ruled_out", "L18.d.3.core")
+@pytest.mark.parametrize(("corrected", "next_value", "settled"), [(True, -4, -3), (False, -2, -1)])
+def test_a_walk_that_fails_after_a_late_record_of_its_best_value_goes_on_above_what_failed(
+    corrected, next_value, settled
+):
+    fake = fresh(1, [-20], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    assert next_test_at(fake) == -5
+    fake.deliver()
+    late_record(fake, corrected, -5)
+    assert next_test_at(fake) == next_value
+    fake.deliver(Report(Group.SILICON, 1.0))
+    run_to_rest(fake, 2000)
+    core = fake.state.core(0)
+    assert (fake.state.lifecycle, fake.state.pause) == (Lifecycle.COMPLETED, None)
+    assert (core.value, core.fb) == (settled, next_value)
+
+
+@pytest.mark.req("L05.ruled_out", "L18.d.3.core")
+def test_a_fine_walk_left_without_a_best_pass_goes_on_one_step_below_stock_and_settles_above_what_failed():
+    fake = fresh(1, [-20], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    assert next_test_at(fake) == -5
+    fake.deliver()
+    assert next_test_at(fake) == -10
+    fake.deliver(Report(Group.SILICON, 1.0))
+    assert next_test_at(fake) == -6
+    fake.deliver()
+    late_record(fake, True, -6)
+    assert next_test_at(fake) == -5
+    fake.deliver(Report(Group.SILICON, 1.0))
+    assert (fake.state.core(0).phase, next_test_at(fake)) == (Phase.FINE, -1)
+    run_to_rest(fake, 2000)
+    core = fake.state.core(0)
+    assert (fake.state.lifecycle, core.value, core.fb) == (Lifecycle.COMPLETED, -4, -5)
+
+
+@pytest.mark.req("L05.ruled_out", "K12.reclaim.bound", "L18.d.3.core")
+@pytest.mark.parametrize(("late", "failed"), [(-7, -6), (-8, -7)], ids=["the floor", "the value being reclaimed"])
+def test_a_reclaim_that_fails_after_a_late_record_never_calls_a_failed_value_proven(late, failed):
+    fake = fresh(1, [-20], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while next_test_at(fake) != -10:
+        fake.deliver()
+    fake.crash()
+    fake.post(Resume(1))
+    while fake.state.core(0).reclaim_floor is None:
+        assert fake.progress()
+    next_test_at(fake)
+    fake.deliver()
+    late_record(fake, True, late)
+    assert next_test_at(fake) == failed
+    fake.deliver(Report(Group.SILICON, 1.0))
+    core = fake.state.core(0)
+    assert (core.phase, core.value, core.fb) == (Phase.PROVE, failed + 1, failed)
+    run_to_rest(fake, 2000)
+    assert (fake.state.lifecycle, fake.state.core(0).value) == (Lifecycle.COMPLETED, failed + 1)
+
+
+TESTED = (Phase.COARSE, Phase.FINE, Phase.PROVE)
+
+
+def met_next(rec: CoreRecord, ran: frozenset[int], cfg: MachineConfig) -> list[tuple[str, int, CoreRecord]]:
+    """Every result a core can meet next: its test passing, failing or killing the machine, and the machine dying on,
+    or a record turning up of, a value the core ran before. A failure at stock ends the walk and is left out."""
+    met = []
+    if rec.phase in TESTED:
+        met.append(("pass", rec.value, search.on_pass(rec, cfg, Klass.T1, 1.0).record))
+        if rec.value != 0:
+            met.append(("fail", rec.value, search.on_fail(rec, cfg, Klass.T1, 1.0).record))
+            met.append(("crash", rec.value, search.on_crash(rec, cfg).record))
+    for value in sorted(ran):
+        met.append(("died", value, search.crashed_at(rec, value, cfg)))
+        met += [
+            ("record", value, search.back_off_in_place(rec, value, cfg, steps)) for steps in (1, search.CRASH_STEPS)
+        ]
+    return met
+
+
+def told_apart(rec: CoreRecord, cfg: MachineConfig) -> CoreRecord:
+    """The record without what no search rule reads: how many crashes, how far a walk is past its first test, and how
+    far over its budget or under it, which here one test spends or none comes near."""
+    spent = cfg.walk_budget_s + 1.0 if rec.walk_seconds > cfg.walk_budget_s else 0.0
+    return replace(rec, crash_count=0, walk_tests=min(rec.walk_tests, 1), walk_seconds=spent)
+
+
+def goes_round(steps: dict[CoreRecord, set[CoreRecord]]) -> list[CoreRecord]:
+    """A record its own passes and failures lead back to, if there is one."""
+    settled: set[CoreRecord] = set()
+    for first in steps:
+        path, ahead = [first], [iter(steps.get(first, ()))]
+        while ahead:
+            after = next(ahead[-1], None)
+            if after is None:
+                settled.add(path.pop())
+                ahead.pop()
+            elif after in path:
+                return [*path, after]
+            elif after not in settled:
+                path.append(after)
+                ahead.append(iter(steps.get(after, ())))
+    return []
+
+
+@pytest.mark.req("L05.ruled_out", "K12.reclaim.bound")
+@pytest.mark.parametrize("budget", [0.5, 1000.0], ids=["a budget one test spends", "no budget in the way"])
+@pytest.mark.parametrize("start", [0, -4])
+@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("coarse", [2, 3])
+def test_no_order_of_results_leaves_a_core_at_or_behind_a_failed_value_deepens_it_or_walks_without_an_end(
+    coarse, k, start, budget
+):
+    cfg = replace(CFG, max_offset=-6, coarse_step=coarse, k_1t=k, walk_budget_s=budget)
+    unstarted = CoreRecord(0, start=start)
+    begun = search.resolve_start(unstarted, cfg)
+    reached: set[tuple[CoreRecord, frozenset[int]]] = set()
+    ahead = [(unstarted, frozenset({begun.value})), (begun, frozenset())]
+    walked: dict[CoreRecord, set[CoreRecord]] = {}
+    while ahead:
+        rec, ran = ahead.pop()
+        if rec.phase in TESTED:
+            ran |= {rec.value} - {0}
+        if (rec, ran) in reached:
+            continue
+        reached.add((rec, ran))
+        for what, value, after in met_next(rec, ran, cfg):
+            after = told_apart(after, cfg)
+            told = f"{what} at {value}: {rec} to {after}"
+            assert cfg.max_offset <= after.value <= 0, told
+            if what != "pass":
+                assert after.fb is not None and after.fb >= value, told
+                assert rec.phase is Phase.NOT_STARTED or after.value >= rec.value, told
+            if rec.fb is not None:
+                assert after.fb is not None and after.fb >= rec.fb, told
+            if after.fb is not None:
+                still_open = (after.value, after.best, after.reclaim_floor)
+                assert all(held is None or held > after.fb for held in still_open), told
+            if what in ("pass", "fail"):
+                walked.setdefault(rec, set()).add(after)
+            ahead.append((after, ran))
+    assert {Phase.PROVE, Phase.PROVEN} <= {rec.phase for rec, _ in reached}
+    assert any(rec.reclaim_floor is not None for rec, _ in reached)
+    assert goes_round(walked) == []
 
 
 @pytest.mark.req("K12.reclaim.stock")

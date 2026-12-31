@@ -115,8 +115,9 @@ def test_the_driver_imports_without_loading_pyside6():
 
 @pytest.mark.req("L25.a")
 def test_the_stage_engine_and_the_stress_runner_never_name_a_knob_writer():
-    writers = {name for name in vars(RyzenSMU) if name.startswith("set_")} | {"write_co"}
-    assert {"set_co_offset", "set_all_co", "set_curve_shaper"} <= writers
+    writers = {name for name in vars(RyzenSMU) if name.startswith(("set_", "put_back_"))}
+    writers |= {"write_co", "put_back_co", "write_shaper", "put_back_shaper"}
+    assert {"set_co_offset", "put_back_co_offset", "set_all_co", "set_curve_shaper", "put_back_curve_shaper"} <= writers
     runner = next(
         node
         for node in ast.parse((SRC / "tuner" / "live_hw.py").read_text()).body

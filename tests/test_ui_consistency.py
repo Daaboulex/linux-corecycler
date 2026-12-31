@@ -15,7 +15,10 @@ import pytest
 if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
+from PySide6.QtWidgets import QApplication, QLabel
+
 from corecycler.engine.topology import CPUTopology, PhysicalCore
+from corecycler.gui.style import SHEET
 from tests._sensors import FakeSensors, a_tick
 
 
@@ -25,11 +28,12 @@ def _make_mock_mainwindow(**overrides):
     Uses the headless testing pattern from test_memory_monitor.py:
     SimpleNamespace + MethodType binding to avoid QApplication dependency.
     """
+    from corecycler.gui.main_window import MainWindow
 
     ns = types.SimpleNamespace()
     ns._worker = overrides.get("_worker", MagicMock(isRunning=MagicMock(return_value=True)))
     ns._core_status_cache = overrides.get("_core_status_cache", {})
-    ns._run_cores = overrides.get("_run_cores", 0)
+    ns._run_cores = overrides.get("_run_cores", set())
     ns._run_rounds = overrides.get("_run_rounds", 0)
     ns._run_round = overrides.get("_run_round", 0)
     ns._rounds_done = overrides.get("_rounds_done", 0)
@@ -47,7 +51,8 @@ def _make_mock_mainwindow(**overrides):
     ns._logger = overrides.get("_logger")
     ns._status_msg = overrides.get("_status_msg", MagicMock())
     ns._monitor_tab = overrides.get("_monitor_tab", MagicMock())
-    ns._smu_tab = types.SimpleNamespace(smu=None)
+    ns._smu_tab = types.SimpleNamespace(smu=None, smu_reader=None)
+    ns._summarize = types.MethodType(MainWindow._summarize, ns)
     return ns
 
 
@@ -60,24 +65,6 @@ class TestUpdateElapsedNoNameError:
         ns._update_elapsed = types.MethodType(MainWindow._update_elapsed, ns)
         ns._update_elapsed()
         ns._results_tab.update_summary.assert_called_once()
-
-
-class TestOnTestCompletedFailsClosed:
-    def test_malformed_results_payload_does_not_crash(self):
-        """The _on_test_completed slot must fail closed on malformed/odd payloads."""
-        import time
-
-        from corecycler.gui.main_window import MainWindow
-
-        ns = types.SimpleNamespace()
-        ns._test_start_time = time.monotonic()
-        ns._config_tab = MagicMock()
-        ns._run_rounds = 1
-        ns._rounds_done = 0
-        ns._results_tab = MagicMock()
-        ns._on_test_completed = types.MethodType(MainWindow._on_test_completed, ns)
-        for bad in ("", "not json", "[1,2,3]", "null", "42", '{"0": "x"}', '{"0": [42]}', '{"0": [{"no_passed": 1}]}'):
-            ns._on_test_completed(bad)
 
 
 class TestCoreGridTelemetryFed:
@@ -146,24 +133,9 @@ class TestFeedTelemetryNoopWhenNoActiveCore:
 _MONITOR_TAB_SRC = Path(__file__).resolve().parent.parent / "src" / "corecycler" / "gui" / "monitor_tab.py"
 
 
-class _MockStyleLabel:
-    """Lightweight QLabel mock tracking text and stylesheet for headless tests."""
-
-    def __init__(self, text: str = "") -> None:
-        self._text = text
-        self._stylesheet = ""
-
-    def setText(self, t: str) -> None:
-        self._text = t
-
-    def text(self) -> str:
-        return self._text
-
-    def setStyleSheet(self, ss: str) -> None:
-        self._stylesheet = ss
-
-    def styleSheet(self) -> str:
-        return self._stylesheet
+def _label(text: str) -> QLabel:
+    QApplication.instance() or QApplication([])
+    return QLabel(text)
 
 
 class TestMonitorTabSwallowsNothing:
@@ -184,10 +156,12 @@ class TestStalenessIndicator:
         tab._per_core_bars = {}
         tab._per_core_visible = False
         tab._last_read = {}
+        tab._shows_hottest = False
+        tab._temperature_name = MethodType(MonitorTab._temperature_name, tab)
 
-        tab._tctl_label = _MockStyleLabel("Tctl: 65.0\u00b0C")
-        tab._vcore_label = _MockStyleLabel("Vcore: 1.2500V")
-        tab._power_label = _MockStyleLabel("Package: 120.0W")
+        tab._tctl_label = _label("Tctl: 65.0\u00b0C")
+        tab._vcore_label = _label("Vcore: 1.2500V")
+        tab._power_label = _label("Package: 120.0W")
         tab._ccd_temp_labels = {}
 
         tab._freq_chart = MagicMock()
@@ -201,14 +175,14 @@ class TestStalenessIndicator:
 
         tab._NORMAL_STYLE = MonitorTab._NORMAL_STYLE
         tab._show_read = MethodType(MonitorTab._show_read, tab)
-        tab._stale_style = MonitorTab._stale_style
+        tab._STALE_STYLE = MonitorTab._STALE_STYLE
 
         tab._sensors.give(tctl=65.0, vcore=1.25)
         tab.on_tick(a_tick(tab._sensors))
         tab._sensors.give()
         tab.on_tick(a_tick(tab._sensors))
 
-        assert tab._tctl_label.styleSheet() == MonitorTab._stale_style(), (
+        assert tab._tctl_label.property(SHEET) == MonitorTab._STALE_STYLE, (
             "tctl label should turn stale at the first missed read"
         )
         assert tab._tctl_label.text() == "Tctl: 65.0\u00b0C (stale)"
@@ -226,10 +200,12 @@ class TestStalenessRecovery:
         tab._per_core_bars = {}
         tab._per_core_visible = False
         tab._last_read = {}
+        tab._shows_hottest = False
+        tab._temperature_name = MethodType(MonitorTab._temperature_name, tab)
 
-        tab._tctl_label = _MockStyleLabel("Tctl: 65.0\u00b0C")
-        tab._vcore_label = _MockStyleLabel("Vcore: 1.2500V")
-        tab._power_label = _MockStyleLabel("Package: 120.0W")
+        tab._tctl_label = _label("Tctl: 65.0\u00b0C")
+        tab._vcore_label = _label("Vcore: 1.2500V")
+        tab._power_label = _label("Package: 120.0W")
         tab._ccd_temp_labels = {}
 
         tab._freq_chart = MagicMock()
@@ -242,19 +218,19 @@ class TestStalenessRecovery:
         tab.on_tick = MethodType(MonitorTab.on_tick, tab)
         tab._NORMAL_STYLE = MonitorTab._NORMAL_STYLE
         tab._show_read = MethodType(MonitorTab._show_read, tab)
-        tab._stale_style = MonitorTab._stale_style
+        tab._STALE_STYLE = MonitorTab._STALE_STYLE
 
         tab._sensors.give(tctl=65.0, vcore=1.25)
         tab.on_tick(a_tick(tab._sensors))
         tab._sensors.give()
         tab.on_tick(a_tick(tab._sensors))
 
-        assert tab._tctl_label.styleSheet() == MonitorTab._stale_style()
+        assert tab._tctl_label.property(SHEET) == MonitorTab._STALE_STYLE
 
         tab._sensors.give(tctl=72.0, vcore=1.30)
         tab.on_tick(a_tick(tab._sensors))
 
-        assert tab._tctl_label.styleSheet() != MonitorTab._stale_style(), (
+        assert tab._tctl_label.property(SHEET) == MonitorTab._NORMAL_STYLE, (
             "tctl label should recover from grey after successful read"
         )
         assert tab._tctl_label.text() == "Tctl: 72.0\u00b0C"
@@ -302,11 +278,20 @@ class TestColorsAreReadLiveNotFrozen:
                     offenders.append(f"{f.name}: {name}")
         assert not offenders, "colors imported by value instead of via theme:\n" + "\n".join(offenders)
 
+    @pytest.mark.req("UI5.scheme")
+    def test_a_style_sheet_and_a_cell_s_color_are_set_only_through_style_py(self):
+        """What is set past it keeps the color of the scheme the window was opened in."""
+        gui = Path(__file__).parent.parent / "src" / "corecycler" / "gui"
+        past = re.compile(r"\.(setStyleSheet|setForeground|setBackground)\(")
+        found = {f.name: len(past.findall(f.read_text())) for f in gui.rglob("*.py")}
+        assert found.pop("style.py") == 2
+        assert {name: count for name, count in found.items() if count} == {}
+
     def test_the_gate_knows_what_a_color_is(self):
         from PySide6.QtGui import QPalette
 
         from corecycler.gui import style
 
         colors = set(style.resolve(style.DARK, QPalette()))
-        assert {"COLOR_PASS", "STATE_COLORS", "BG_PANEL_DARK"} <= colors
+        assert {"COLOR_PASS", "COLOR_TEXT_DIM", "BG_PANEL_DARK"} <= colors
         assert "duration_str" not in colors

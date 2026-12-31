@@ -70,6 +70,11 @@ class MSRReader:
             self._available = msr_problem() is None
         return self._available
 
+    def forget(self) -> None:
+        """Start over: the next energy read of each counter is its first again."""
+        self._core_energy_prev.clear()
+        self._pkg_energy_prev = None
+
     def read_core_power(self, cpu_ids: list[int]) -> dict[int, CorePowerReading]:
         """Read per-core power (watts) from AMD RAPL MSRs.
 
@@ -140,8 +145,7 @@ class MSRReader:
             with contextlib.suppress(OSError):
                 os.close(fd)
         self._fd_by_cpu.clear()
-        self._core_energy_prev.clear()
-        self._pkg_energy_prev = None
+        self.forget()  # equivalent-mutant(revert hunk): the old lines are the body of this method
 
     def _get_fd(self, cpu_id: int) -> int | None:
         """Get or open a read-only fd for /dev/cpu/N/msr."""

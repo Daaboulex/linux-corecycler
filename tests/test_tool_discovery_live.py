@@ -4,7 +4,7 @@ Every tool the running system has on PATH must resolve through config.tools,
 and at least one stress backend must be present. Marked slow + contract; the
 nix sandbox deselects `slow`, so it runs on real machines, by hand:
 
-    CORECYCLER_HW_CONTRACTS=1 pytest -m contract
+    python scripts/fit.py --grant tools -- -m contract tests/test_tool_discovery_live.py
 
 The distro half of the same contract runs `corecycler doctor` inside each
 distro's container (.github/workflows/distro-matrix.yml) -- the same
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from _contract_hw import require
 
-pytestmark = [pytest.mark.slow, pytest.mark.contract]
+pytestmark = [pytest.mark.slow, pytest.mark.contract("tools")]
 
 
 def _on_path() -> dict[str, str]:

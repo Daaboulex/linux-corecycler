@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 import subprocess
@@ -13,10 +14,14 @@ import pytest
 from corecycler.gui.style import theme
 from corecycler.monitor.memory import (
     SPD_DRAM_TYPE_DDR5,
+    SPD_NO_EEPROM,
+    SPD_NOT_DDR5,
+    SPD_UNREADABLE,
     SPD5118Reader,
     SPDTimingData,
     decode_spd_timings,
     parse_dmidecode_output,
+    spd_crc16,
 )
 from corecycler.smu.pmtable import PMTableData, compute_fclk_uclk_ratio
 from tests._sensors import a_tick
@@ -172,26 +177,6 @@ class TestPMTableDataMemoryFields:
         assert ratio == (1, 1)
 
 
-class _MockLabel:
-    """Lightweight mock of QLabel for headless testing of MemoryTab methods."""
-
-    def __init__(self, text: str = "") -> None:
-        self._text = text
-        self._stylesheet = ""
-
-    def text(self) -> str:
-        return self._text
-
-    def setText(self, text: str) -> None:
-        self._text = text
-
-    def styleSheet(self) -> str:
-        return self._stylesheet
-
-    def setStyleSheet(self, ss: str) -> None:
-        self._stylesheet = ss
-
-
 class _MockGroupBox:
     """Lightweight mock of QGroupBox for headless testing."""
 
@@ -205,51 +190,30 @@ class _MockGroupBox:
         return self._title
 
 
-class _MockVisibleLabel(_MockLabel):
-    """Mock QLabel that also tracks visibility state."""
-
-    def __init__(self, text: str = "") -> None:
-        super().__init__(text)
-        self._visible = True
-
-    def setVisible(self, v: bool) -> None:
-        self._visible = v
-
-    def isVisible(self) -> bool:
-        return self._visible
-
-    def setFont(self, f) -> None:
-        pass
-
-
 _pyside6_real = hasattr(__import__("sys").modules.get("PySide6", None), "__path__")
 _needs_pyside6 = pytest.mark.skipif(not _pyside6_real, reason="GUI tests require real PySide6")
 
 
 def _make_headless_tab():
-    """Create a mock MemoryTab-like object with mock labels for headless testing.
-
-    Avoids needing QApplication / pytest-qt by binding MemoryTab methods
-    to a plain namespace object with mock label attributes.
-    """
+    """Only what the clock, voltage and SPD updates touch of a MemoryTab: its labels and those methods."""
     import types
+
+    from PySide6.QtWidgets import QApplication, QLabel
 
     from corecycler.gui.memory_tab import MemoryTab
 
-    tab = types.SimpleNamespace()
-    tab._fclk_label = _MockLabel("FCLK: --")
-    tab._uclk_label = _MockLabel("UCLK: --")
-    tab._mclk_label = _MockLabel("MCLK: --")
-    tab._ratio_label = _MockLabel("FCLK:UCLK --")
-    tab._vdd_label = _MockLabel("VDD: --")
-    tab._vddq_label = _MockLabel("VDDQ: --")
-    tab._cal_label = _MockLabel("")
+    tab = types.SimpleNamespace(app=QApplication.instance() or QApplication([]))
+    tab._fclk_label = QLabel("FCLK: --")
+    tab._uclk_label = QLabel("UCLK: --")
+    tab._mclk_label = QLabel("MCLK: --")
+    tab._ratio_label = QLabel("FCLK:UCLK --")
+    tab._vdd_label = QLabel("VDD: --")
+    tab._vddq_label = QLabel("VDDQ: --")
+    tab._cal_label = QLabel("")
     tab._pm_available = True
     tab._spd_reader = MagicMock()
     tab._spd_reader.is_available.return_value = False
-    tab._primary_label = _MockLabel("Primary: --")
-    tab._secondary_label = _MockLabel("Secondary: --")
-    tab._spd_unavailable_label = _MockLabel("")
+    tab._spd_unavailable_label = QLabel("")
     tab._spd_group = _MockGroupBox("SPD Timings (DDR5)")
     tab._update_clock_labels = types.MethodType(MemoryTab._update_clock_labels, tab)
     tab._update_voltage_labels = types.MethodType(MemoryTab._update_voltage_labels, tab)
@@ -409,28 +373,37 @@ SPD_TIMING_OFFSETS = {
 }
 
 
+DDR5_4800 = {
+    "tck_ps": 416,
+    "tcl_ps": 16666,
+    "trcd_ps": 16666,
+    "trp_ps": 16666,
+    "tras_ps": 32000,
+    "trc_ps": 48666,
+    "twr_ps": 30000,
+    "trfc1_ns": 295,
+    "trfc2_ns": 160,
+    "trfcsb_ns": 130,
+}
+
+
 def _spd(dram_type: int = SPD_DRAM_TYPE_DDR5, **timings: int) -> bytes:
-    """A 48-byte SPD with each named timing packed at its JEDEC DDR5 byte offset."""
+    """A 48-byte DDR5-4800 SPD with each named timing replaced at its JEDEC DDR5 byte offset."""
     data = bytearray(48)
     data[2] = dram_type
-    for name, value in timings.items():
+    for name, value in {**DDR5_4800, **timings}.items():
         struct.pack_into("<H", data, SPD_TIMING_OFFSETS[name], value)
     return bytes(data)
 
 
 def _make_ddr5_4800_eeprom() -> bytes:
-    return _spd(
-        tck_ps=416,
-        tcl_ps=16666,
-        trcd_ps=16666,
-        trp_ps=16666,
-        tras_ps=32000,
-        trc_ps=48666,
-        twr_ps=30000,
-        trfc1_ns=295,
-        trfc2_ns=160,
-        trfcsb_ns=130,
-    )
+    return _spd()
+
+
+def _checked(base: bytes) -> bytes:
+    """The image padded to 512 bytes with the CRC of its first 510 stored low byte first."""
+    body = base.ljust(510, b"\x00")
+    return body + spd_crc16(body).to_bytes(2, "little")
 
 
 class TestSPDTimingDecode:
@@ -438,7 +411,7 @@ class TestSPDTimingDecode:
         """DDR5-4800 EEPROM returns correct primary timings in clock cycles."""
         eeprom = _make_ddr5_4800_eeprom()
         result = decode_spd_timings(eeprom)
-        assert result is not None
+        assert isinstance(result, SPDTimingData)
         assert result.tCL == 40
         assert result.tRCD == 40
         assert result.tRP == 40
@@ -449,7 +422,7 @@ class TestSPDTimingDecode:
         """DDR5-4800 EEPROM returns correct secondary timings."""
         eeprom = _make_ddr5_4800_eeprom()
         result = decode_spd_timings(eeprom)
-        assert result is not None
+        assert isinstance(result, SPDTimingData)
         assert result.tRFC1_ns == 295
         assert result.tRFCsb_ns == 130
         assert result.tWR_ns == 30.0
@@ -458,20 +431,66 @@ class TestSPDTimingDecode:
         """DDR5-4800 tCK_ps=416 yields freq_mt=4800."""
         eeprom = _make_ddr5_4800_eeprom()
         result = decode_spd_timings(eeprom)
-        assert result is not None
+        assert isinstance(result, SPDTimingData)
         assert result.freq_mt == 4800
 
-    def test_non_ddr5_returns_none(self):
-        """Non-DDR5 EEPROM (byte 2 != 0x12) returns None."""
-        assert decode_spd_timings(_spd(SPD_DRAM_TYPE_DDR4, tck_ps=416)) is None
+    @pytest.mark.req("T23.memory.decode")
+    def test_an_image_that_is_not_ddr5_says_so(self):
+        assert decode_spd_timings(_spd(SPD_DRAM_TYPE_DDR4)) == SPD_NOT_DDR5
 
-    def test_short_data_returns_none(self):
-        """Data shorter than 48 bytes returns None."""
-        assert decode_spd_timings(b"\x00" * 47) is None
+    @pytest.mark.req("T23.memory.decode")
+    def test_an_image_one_byte_short_of_the_base_timings_says_how_many_bytes_were_read(self):
+        assert decode_spd_timings(_spd()[:47]) == "47 of 48 bytes read"
+        assert isinstance(decode_spd_timings(_spd()[:48]), SPDTimingData)
 
-    def test_zero_tck_returns_none(self):
-        """Zero tCK_ps (bytes 20-21 = 0) returns None."""
-        assert decode_spd_timings(_spd(tcl_ps=16666)) is None
+    @pytest.mark.req("T23.memory.decode")
+    @pytest.mark.parametrize(
+        ("field", "named"),
+        [
+            ("tck_ps", "tCK"),
+            ("tcl_ps", "tAA"),
+            ("trcd_ps", "tRCD"),
+            ("trp_ps", "tRP"),
+            ("tras_ps", "tRAS"),
+            ("trc_ps", "tRC"),
+            ("twr_ps", "tWR"),
+            ("trfc1_ns", "tRFC1"),
+            ("trfcsb_ns", "tRFCsb"),
+        ],
+    )
+    def test_a_base_timing_that_reads_zero_is_named_instead_of_shown(self, field, named):
+        assert decode_spd_timings(_spd(**{field: 0})) == f"{named} reads 0"
+
+    @pytest.mark.req("T23.memory.decode")
+    def test_the_first_zero_in_byte_order_is_the_one_named_and_a_timing_not_shown_may_be_zero(self):
+        assert decode_spd_timings(_spd(trc_ps=0, trp_ps=0)) == "tRP reads 0"
+        assert isinstance(decode_spd_timings(_spd(trfc2_ns=0)), SPDTimingData)
+
+    @pytest.mark.req("T23.memory.decode")
+    def test_the_checksum_is_the_xmodem_crc16(self):
+        assert spd_crc16(b"123456789") == 0x31C3
+        assert spd_crc16(b"") == 0
+
+    @pytest.mark.req("T23.memory.decode")
+    def test_an_image_that_holds_the_crc_of_its_first_510_bytes_low_byte_first_checks_ok(self):
+        image = _checked(_spd())
+        assert (len(image), decode_spd_timings(image).checksum) == (512, "ok")
+        assert decode_spd_timings(image + bytes(512)).checksum == "ok"
+        swapped = image[:510] + image[511:512] + image[510:511]
+        assert decode_spd_timings(swapped).checksum == "mismatch"
+
+    @pytest.mark.req("T23.memory.decode")
+    @pytest.mark.parametrize("flipped", [0, 100, 509, 510, 511])
+    def test_one_changed_byte_is_a_mismatch_that_keeps_the_timings_shown(self, flipped):
+        image = bytearray(_checked(_spd()))
+        image[flipped] ^= 0x40
+        found = decode_spd_timings(bytes(image))
+        assert (found.checksum, found.tCL, found.freq_mt) == ("mismatch", 40, 4800)
+
+    @pytest.mark.req("T23.memory.decode")
+    @pytest.mark.parametrize("length", [48, 128, 511])
+    def test_an_image_too_short_to_hold_its_crc_is_not_checked(self, length):
+        assert decode_spd_timings(_checked(_spd())[:length]).checksum == "not checked"
 
     @pytest.mark.parametrize(("tcl_ps", "clocks"), [(15250, 32), (14750, 30)])
     def test_tcl_rounds_up_to_an_even_clock_count(self, tcl_ps, clocks):
@@ -483,176 +502,98 @@ class TestSPDTimingDecode:
 
     def test_the_source_address_is_passed_through(self):
         result = decode_spd_timings(_make_ddr5_4800_eeprom(), source="0x52")
-        assert result is not None
+        assert isinstance(result, SPDTimingData)
         assert result.source == "0x52"
 
 
-class TestSPDEepromDiscovery:
-    def _make_hwmon_with_eeprom(self, tmp_path, eeprom_data: bytes | None = None):
-        """Create hwmon dir with device symlink to i2c dir containing eeprom."""
-        hwmon0 = tmp_path / "hwmon0"
-        hwmon0.mkdir()
-        (hwmon0 / "name").write_text("spd5118\n")
-        (hwmon0 / "temp1_input").write_text("42500\n")
-
-        i2c_dir = tmp_path / "15-0050"
+class TestSPDModules:
+    def _sensor(self, tmp_path, name: str, device: str, eeprom: bytes | None):
+        hwmon = tmp_path / name
+        hwmon.mkdir()
+        (hwmon / "name").write_text("spd5118\n")
+        (hwmon / "temp1_input").write_text("42500\n")
+        i2c_dir = tmp_path / device
         i2c_dir.mkdir()
+        if eeprom is not None:
+            (i2c_dir / "eeprom").write_bytes(eeprom)
+        os.symlink(str(i2c_dir), str(hwmon / "device"))
+        return i2c_dir
 
-        if eeprom_data is not None:
-            (i2c_dir / "eeprom").write_bytes(eeprom_data)
+    @pytest.mark.req("T23.memory.modules")
+    def test_a_module_is_listed_by_its_address_with_its_base_timings(self, tmp_path):
+        self._sensor(tmp_path, "hwmon0", "15-0050", _make_ddr5_4800_eeprom())
+        ((address, found),) = SPD5118Reader(hwmon_base=tmp_path).spd_modules
+        assert isinstance(found, SPDTimingData)
+        assert (address, found.source, found.tCL, found.freq_mt) == ("0x50", "0x50", 40, 4800)
 
-        os.symlink(str(i2c_dir), str(hwmon0 / "device"))
-        return hwmon0, i2c_dir
+    @pytest.mark.req("T23.memory.modules")
+    def test_every_module_is_listed_in_address_order_and_an_unread_one_says_why(self, tmp_path):
+        self._sensor(tmp_path, "hwmon9", "15-0053", _spd(SPD_DRAM_TYPE_DDR4))
+        self._sensor(tmp_path, "hwmon4", "15-0051", None)
+        (self._sensor(tmp_path, "hwmon7", "15-0052", None) / "eeprom").mkdir()
+        self._sensor(tmp_path, "hwmon12", "15-0050", _make_ddr5_4800_eeprom())
+        modules = SPD5118Reader(hwmon_base=tmp_path).spd_modules
+        assert [address for address, _ in modules] == ["0x50", "0x51", "0x52", "0x53"]
+        assert modules[0][1].freq_mt == 4800
+        unreadable = f"{SPD_UNREADABLE}: {os.strerror(errno.EISDIR)}"
+        assert [found for _, found in modules[1:]] == [SPD_NO_EEPROM, unreadable, SPD_NOT_DDR5]
 
-    def test_discovers_eeprom_via_device_symlink(self, tmp_path):
-        """SPD5118Reader discovers eeprom path via hwmon device symlink."""
-        self._make_hwmon_with_eeprom(tmp_path, _make_ddr5_4800_eeprom())
-        reader = SPD5118Reader(hwmon_base=tmp_path)
-        assert (reader.eeprom_count, reader.addresses, reader.spd_timings.source) == (1, ["0x50"], "0x50")
-
-    def test_spd_timings_returns_data(self, tmp_path):
-        """spd_timings property returns SPDTimingData from first available eeprom."""
-        self._make_hwmon_with_eeprom(tmp_path, _make_ddr5_4800_eeprom())
-        reader = SPD5118Reader(hwmon_base=tmp_path)
-        result = reader.spd_timings
-        assert result is not None
-        assert isinstance(result, SPDTimingData)
-        assert result.tCL == 40
-        assert result.freq_mt == 4800
-
-    def test_spd_timings_none_when_no_eeprom(self, tmp_path):
-        """spd_timings returns None when no eeprom paths found."""
+    def test_a_sensor_whose_device_cannot_be_named_is_listed_under_its_hwmon_name(self, tmp_path):
         hwmon0 = tmp_path / "hwmon0"
         hwmon0.mkdir()
         (hwmon0 / "name").write_text("spd5118\n")
         (hwmon0 / "temp1_input").write_text("42500\n")
+        assert SPD5118Reader(hwmon_base=tmp_path).spd_modules == [("hwmon0", SPD_NO_EEPROM)]
+
+    def test_no_sensor_lists_no_module(self, tmp_path):
+        assert SPD5118Reader(hwmon_base=tmp_path).spd_modules == []
+
+    def test_the_eeproms_are_read_once(self, tmp_path):
+        i2c_dir = self._sensor(tmp_path, "hwmon0", "15-0050", _make_ddr5_4800_eeprom())
         reader = SPD5118Reader(hwmon_base=tmp_path)
-        assert reader.spd_timings is None
-
-    def test_spd_timings_none_when_non_ddr5(self, tmp_path):
-        """spd_timings returns None when eeprom contains non-DDR5 data."""
-        self._make_hwmon_with_eeprom(tmp_path, _spd(SPD_DRAM_TYPE_DDR4, tck_ps=416))
-        reader = SPD5118Reader(hwmon_base=tmp_path)
-        assert reader.spd_timings is None
-
-    def test_spd_timings_cached(self, tmp_path):
-        """spd_timings caches result (eeprom read only once)."""
-        _, i2c_dir = self._make_hwmon_with_eeprom(tmp_path, _make_ddr5_4800_eeprom())
-        reader = SPD5118Reader(hwmon_base=tmp_path)
-
-        result1 = reader.spd_timings
-        assert result1 is not None
-
+        first = reader.spd_modules
         (i2c_dir / "eeprom").unlink()
-        result2 = reader.spd_timings
-        assert result2 is result1
+        assert reader.spd_modules is first
+        assert isinstance(first[0][1], SPDTimingData)
 
 
 @_needs_pyside6
-class TestSPDTimingDisplay:
-    """Tests for _update_spd_labels display logic."""
+class TestSPDRow:
+    def test_a_read_module_shows_its_speed_its_clocks_and_its_nanoseconds(self):
+        from corecycler.gui.memory_tab import SPD_COLUMNS, _spd_row
 
-    def _make_spd_tab(self, spd_data):
-        """Create a headless tab with mock SPD reader returning given data."""
-        import types
-
-        from corecycler.gui.memory_tab import MemoryTab
-
-        tab = types.SimpleNamespace()
-        tab._primary_label = _MockVisibleLabel("Primary: --")
-        tab._secondary_label = _MockVisibleLabel("Secondary: --")
-        tab._spd_unavailable_label = _MockVisibleLabel("")
-        tab._spd_group = _MockGroupBox("SPD Timings (DDR5)")
-        tab._spd_reader = MagicMock()
-        tab._spd_reader.spd_timings = spd_data
-        tab._update_spd_labels = types.MethodType(MemoryTab._update_spd_labels, tab)
-        return tab
-
-    def test_primary_label_format(self):
-        """Primary label shows 'Primary: tCL-tRCD-tRP-tRAS-tRC' format."""
         spd = SPDTimingData(
             tCK_ps=416,
             freq_mt=4800,
             tCL=40,
-            tRCD=40,
-            tRP=40,
+            tRCD=39,
+            tRP=38,
             tRAS=77,
             tRC=117,
             tWR_ns=30.0,
             tRFC1_ns=295,
             tRFCsb_ns=130,
             source="0x50",
+            checksum="mismatch",
         )
-        tab = self._make_spd_tab(spd)
-        tab._update_spd_labels()
-        assert tab._primary_label.text() == "Primary: 40-40-40-77-117"
+        assert dict(zip(SPD_COLUMNS, _spd_row("0x50", spd), strict=True)) == {
+            "DIMM": "0x50",
+            "Speed": "4800 MT/s",
+            "tCL": "40",
+            "tRCD": "39",
+            "tRP": "38",
+            "tRAS": "77",
+            "tRC": "117",
+            "tRFC1": "295 ns",
+            "tRFCsb": "130 ns",
+            "tWR": "30 ns",
+            "Checksum": "mismatch",
+        }
 
-    def test_secondary_label_format(self):
-        """Secondary label shows 'Secondary: tRFC1: 295ns  tRFCsb: 130ns  tWR: 30ns'."""
-        spd = SPDTimingData(
-            tCK_ps=416,
-            freq_mt=4800,
-            tCL=40,
-            tRCD=40,
-            tRP=40,
-            tRAS=77,
-            tRC=117,
-            tWR_ns=30.0,
-            tRFC1_ns=295,
-            tRFCsb_ns=130,
-            source="0x50",
-        )
-        tab = self._make_spd_tab(spd)
-        tab._update_spd_labels()
-        assert tab._secondary_label.text() == "Secondary: tRFC1: 295ns  tRFCsb: 130ns  tWR: 30ns"
+    def test_an_unread_module_shows_its_address_and_why(self):
+        from corecycler.gui.memory_tab import _spd_row
 
-    def test_unavailable_when_none(self):
-        """None SPD data shows 'SPD Timings unavailable' message."""
-        tab = self._make_spd_tab(None)
-        tab._update_spd_labels()
-        assert "SPD Timings unavailable" in tab._spd_unavailable_label.text()
-        assert tab._spd_unavailable_label.isVisible()
-        assert not tab._primary_label.isVisible()
-        assert not tab._secondary_label.isVisible()
-
-    def test_group_title_shows_dimm_number(self):
-        spd = SPDTimingData(
-            tCK_ps=416,
-            freq_mt=4800,
-            tCL=40,
-            tRCD=40,
-            tRP=40,
-            tRAS=77,
-            tRC=117,
-            tWR_ns=30.0,
-            tRFC1_ns=295,
-            tRFCsb_ns=130,
-            source="0x50",
-        )
-        tab = self._make_spd_tab(spd)
-        tab._update_spd_labels()
-        assert tab._spd_group.title().endswith("(DIMM at 0x50)")
-
-    def test_labels_visible_when_data_available(self):
-        """Primary and secondary labels are visible when SPD data exists."""
-        spd = SPDTimingData(
-            tCK_ps=416,
-            freq_mt=4800,
-            tCL=40,
-            tRCD=40,
-            tRP=40,
-            tRAS=77,
-            tRC=117,
-            tWR_ns=30.0,
-            tRFC1_ns=295,
-            tRFCsb_ns=130,
-            source="0x50",
-        )
-        tab = self._make_spd_tab(spd)
-        tab._update_spd_labels()
-        assert tab._primary_label.isVisible()
-        assert tab._secondary_label.isVisible()
-        assert not tab._spd_unavailable_label.isVisible()
+        assert _spd_row("0x51", SPD_NO_EEPROM) == ["0x51", "unread: no EEPROM exposed"]
 
 
 @_needs_pyside6
@@ -696,18 +637,17 @@ class TestMemoryDriftEdges:
         (dev / "device").mkdir()
         with patch("pathlib.Path.resolve", side_effect=OSError):
             reader = SPD5118Reader(hwmon_base=tmp_path / "hwmon")
-        assert (reader.is_available(), reader.eeprom_count, reader.addresses) == (True, 0, ["hwmon0"])
+        assert (reader.is_available(), reader.spd_modules) == (True, [("hwmon0", SPD_NO_EEPROM)])
 
-    def test_spd_timings_eeprom_read_failure_returns_none(self, tmp_path):
+    def test_an_eeprom_that_fails_its_read_is_listed_as_unreadable(self, tmp_path):
         dev = tmp_path / "hwmon" / "hwmon0"
         dev.mkdir(parents=True)
         (dev / "name").write_text("spd5118\n")
         reader = SPD5118Reader(hwmon_base=tmp_path / "hwmon")
         bad = MagicMock()
-        bad.read_bytes.side_effect = OSError
-        reader._eeproms = [("0x50", bad)]
-        reader._spd_loaded = False
-        assert reader.spd_timings is None
+        bad.read_bytes.side_effect = PermissionError(errno.EACCES, "Permission denied")
+        reader._eeproms = [bad]
+        assert reader.spd_modules == [("hwmon0", f"{SPD_UNREADABLE}: Permission denied")]
 
     @pytest.mark.req("T23.memory.facts")
     def test_each_sensor_is_named_and_ordered_by_its_spd_address_not_its_hwmon_name(self, tmp_path):

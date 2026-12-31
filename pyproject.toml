@@ -22,17 +22,19 @@ dev = ["pytest>=8.0", "ruff>=0.8", "hypothesis>=6.100"]
 where = ["src"]
 
 [tool.pytest.ini_options]
+cache_dir = ".devshell/pytest"
 pythonpath = ["src"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 markers = [
   "slow: tests that take >5s (deselect with -m 'not slow')",
   "hardware: tests that verify hardware-specific detection behavior",
-  "contract: Ring B live drift tests -- real binary/hardware, run outside the sandbox (pytest -m contract)",
+  "contract(*grants): live drift tests of the real binaries and hardware, run only in a cell given every grant named (scripts/fit.py --grant)",
   "req: the requirement ids in tests/requirement_inventory.py that this test proves",
 ]
 
 [tool.ruff]
+cache-dir = ".devshell/ruff"
 target-version = "py314"
 line-length = 120
 
@@ -49,6 +51,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "TCH", "TID251"]
 "src/corecycler/config/paths.py" = ["TID251"]
 
 [tool.coverage.run]
+data_file = ".devshell/coverage"
 source = ["corecycler"]
 branch = false
 omit = ["*/main.py"]
@@ -62,3 +65,98 @@ exclude_lines = [
   "@(abc\\.)?abstractmethod",
   "if __name__ == .__main__.:",
 ]
+
+[tool.corecycler.rings]
+logic = [
+  "corecycler.tuner.machine",
+  "corecycler.tuner.orders",
+  "corecycler.tuner.wording",
+  "corecycler.smu.commands",
+]
+host = ["corecycler.host"]
+readers = [
+  "corecycler.config",
+  "corecycler.engine",
+  "corecycler.history",
+  "corecycler.monitor",
+  "corecycler.notify",
+  "corecycler.smu",
+  "corecycler.tuner",
+]
+shell = [
+  "corecycler.cli",
+  "corecycler.gui",
+  "corecycler.main",
+  "corecycler.tuner.live_hw",
+]
+
+[tool.corecycler.rings.allowed]
+"corecycler.cli" = ["names /proc/sysrq-trigger"]
+"corecycler.config.paths" = ["names /run/user"]
+"corecycler.engine.backends.mprime" = ["uses subprocess"]
+"corecycler.engine.containment" = [
+  "names /proc",
+  "names /proc/self/cgroup",
+  "names /proc/self/status",
+  "names /sys/fs/cgroup",
+  "uses subprocess",
+]
+"corecycler.engine.detector" = [
+  "names /dev/kmsg",
+  "names /proc/sys/kernel/random/boot_id",
+  "names /sys/devices/system/machinecheck/machinecheck0/check_interval",
+  "uses subprocess",
+]
+"corecycler.engine.execution" = [
+  "uses ctypes",
+  "uses os.killpg",
+  "uses shutil.rmtree",
+  "uses subprocess",
+]
+"corecycler.engine.heavy_test_lock" = ["uses fcntl"]
+"corecycler.engine.memory_budget" = ["names /proc", "names /sys/fs/cgroup"]
+"corecycler.engine.topology" = [
+  "names /proc/cpuinfo",
+  "names /sys/devices/system/cpu",
+]
+"corecycler.gui.memory_tab" = ["uses os.killpg", "uses subprocess"]
+"corecycler.gui.style" = ["uses subprocess"]
+"corecycler.gui.tuner_tab" = ["uses os.kill", "uses subprocess"]
+"corecycler.history.context" = ["names /sys/class/dmi/id/bios_version"]
+"corecycler.history.db" = ["uses sqlite3"]
+"corecycler.main" = [
+  "names /etc/xdg",
+  "names /proc",
+  "names /run/user/",
+  "uses socket",
+]
+"corecycler.monitor.cpu_usage" = ["names /proc/stat"]
+"corecycler.monitor.frequency" = [
+  "names /sys/devices/system/cpu",
+  "names /sys/firmware/acpi/platform_profile",
+]
+"corecycler.monitor.hwmon" = ["names /sys/class/hwmon"]
+"corecycler.monitor.memory" = ["names /sys/class/hwmon", "uses subprocess"]
+"corecycler.monitor.msr" = ["names /dev/cpu/", "names /dev/cpu/0/msr"]
+"corecycler.monitor.power" = [
+  "names /sys/class/hwmon",
+  "names /sys/class/powercap/intel-rapl",
+]
+"corecycler.monitor.power_profile" = ["uses PySide6.QtDBus"]
+"corecycler.notify" = ["uses subprocess"]
+"corecycler.smu.driver" = ["names /sys/kernel/ryzen_smu_drv", "uses fcntl"]
+"corecycler.smu.pmtable" = ["names /sys/kernel/ryzen_smu_drv"]
+"corecycler.smu.writer_lock" = ["names /proc/", "uses fcntl"]
+"corecycler.tuner.live_hw" = [
+  "names /proc",
+  "names /proc/cpuinfo",
+  "names /sys/bus/pci/devices",
+  "names /sys/class/dmi/id",
+  "names /sys/class/hwmon",
+  "names /sys/devices/system/cpu",
+  "names /sys/kernel/notes",
+  "names /sys/kernel/ryzen_smu_drv",
+  "names /sys/kernel/sched_ext",
+  "names /sys/module",
+]
+"corecycler.tuner.machine.types" = ["imports corecycler.engine.detector"]

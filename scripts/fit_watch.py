@@ -7,9 +7,15 @@ what lets the stack be written at all, as the kernel ends a process at once on a
 default is to end it.
 
 With FIT_CPU_RECORD naming a folder, each process writes there the CPU time each of its tests used,
-with every process the test started. With FIT_CPU_BUDGET naming a JSON file of CPU seconds per
-test, a test that uses more than its seconds writes every thread's stack to that same file and ends
-its process: a test spinning in a loop fails at the same work however busy the machine is.
+with every process the test started, and the most memory one of those processes held while it ran:
+its own exactly, another's as long as it lived for half a second. It writes them as its session
+finishes, since a worker that has said it is done may be ended before it does anything more.
+
+With FIT_CPU_BUDGET naming a JSON file of CPU seconds per test, a test that uses more than its
+seconds writes every thread's stack to that same file and ends its process: a test spinning in a
+loop fails at the same work however busy the machine is. A test whose processes do no work for as
+long as fit takes to call a step stuck ends its process the same way, named, whatever the other
+workers do.
 """
 
 from __future__ import annotations
@@ -21,38 +27,55 @@ import signal
 import sys
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import fit
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 WRITE_NEW = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
 
 
 class Watch:
-    def __init__(self, budgets: dict[str, float], out: int) -> None:
+    def __init__(self, budgets: dict[str, float], out: int, clock: Callable[[], float] = time.monotonic) -> None:
         self.budgets = budgets
         self.out = out
-        self.test: tuple[str, float, float] | None = None
+        self.clock = clock
+        self.test: tuple[str, float, float | None, fit.Quiet] | None = None
         self.used: dict[str, float] = {}
+        self.held: defaultdict[str, int] = defaultdict(int)
 
     def begin(self, test: str) -> float:
+        fit.forget_peak()
         start = fit.tree_cpu(os.getpid())
-        allowed = self.budgets.get(test)
-        self.test = None if allowed is None else (test, start, allowed)
+        self.test = (test, start, self.budgets.get(test), fit.Quiet(self.clock()))
         return start
 
     def end(self, test: str, start: float) -> None:
         self.test = None
         self.used[test] = fit.tree_cpu(os.getpid()) - start
+        self.hold(test)
+
+    def hold(self, test: str) -> None:
+        self.held[test] = max(self.held[test], fit.peak_mb(os.getpid()))
 
     def over(self) -> str | None:
         running = self.test
         if running is None:
             return None
-        test, start, allowed = running
+        test, start, allowed, quiet = running
+        self.hold(test)
         used = fit.tree_cpu(os.getpid()) - start
-        return f"\n{test} {fit.OVER}: {used:.1f} s of CPU, {allowed:.1f} s allowed\n" if used > allowed else None
+        if allowed is not None and used > allowed:
+            return f"\n{test} {fit.OVER}: {used:.1f} s of CPU, {allowed:.1f} s allowed\n"
+        if quiet.stuck(self.clock(), fit.tree_times(os.getpid())):
+            share, window = fit.IDLE_SHARE, fit.IDLE_S
+            return f"\n{test} {fit.STILL}: its processes used under {share:.0%} of one CPU for {window:.0f} s\n"
+        return None
 
     def report(self, said: str) -> None:
         os.write(self.out, said.encode())
@@ -88,7 +111,8 @@ def pytest_runtest_protocol(item: pytest.Item) -> object:
         watch.end(item.nodeid, start)
 
 
-def pytest_unconfigure(config: pytest.Config) -> None:
+def pytest_sessionfinish(session: pytest.Session) -> None:
     folder = os.environ.get(fit.RECORD)
     if folder:
-        Path(folder, f"{os.getpid()}.json").write_text(json.dumps(config.stash[WATCH].used))
+        watch = session.config.stash[WATCH]
+        Path(folder, f"{os.getpid()}.json").write_text(json.dumps({"cpu": watch.used, "mb": watch.held}))

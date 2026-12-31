@@ -100,11 +100,43 @@ def test_a_machine_without_a_cpu_sensor_reads_nothing_and_says_so(tmp_path):
         assert sensors.read() == SensorRead()
 
 
-def test_an_amd_driver_wins_over_coretemp_and_an_unlabelled_first_input_is_tctl(tmp_path):
+@pytest.mark.req("T22.F18")
+def test_an_amd_driver_wins_over_coretemp_and_an_unlabelled_first_input_is_not_called_tctl(tmp_path):
     hwmon(tmp_path, "coretemp", {"temp1_label": "Package id 0", "temp1_input": "90000"})
     hwmon(tmp_path, "k10temp", {"temp1_input": "61000", "temp2_input": "65000"})
-    read = Sensors(tmp_path / "class").read()
-    assert (read.tctl, read.hottest) == (61.0, 65.0)
+    sensors = Sensors(tmp_path / "class")
+    read = sensors.read()
+    assert (sensors.available(), sensors.has_tctl(), read.tctl, read.hottest) == (True, False, None, 65.0)
+
+
+@pytest.mark.req("T22.F18")
+def test_tctl_is_the_input_labelled_so_wherever_it_stands(tmp_path):
+    files = {"temp1_label": "Tdie", "temp1_input": "60000", "temp2_label": "Tctl", "temp2_input": "70000"}
+    hwmon(tmp_path, "zenpower", files)
+    sensors = Sensors(tmp_path / "class")
+    read = sensors.read()
+    assert (sensors.has_tctl(), read.tctl, read.hottest) == (True, 70.0, 70.0)
+
+
+@pytest.mark.req("T22.F18")
+def test_an_input_whose_label_cannot_be_read_is_named_in_the_log_and_is_not_tctl(tmp_path, monkeypatch, caplog):
+    device = hwmon(tmp_path, "k10temp", {"temp1_label": "Tctl", "temp1_input": "61000"})
+    label = device / "temp1_label"
+    read_text = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == label:
+            raise OSError(errno.EIO, "Input/output error")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with caplog.at_level("WARNING"):
+        sensors = Sensors(tmp_path / "class")
+    read = sensors.read()
+    assert (sensors.has_tctl(), read.tctl, read.hottest) == (False, None, 61.0)
+    assert [record.getMessage() for record in caplog.records] == [
+        f"hwmon label {label} is unreadable, so its input is read without a name: [Errno 5] Input/output error"
+    ]
 
 
 def test_a_read_never_scans_the_tree_again(tmp_path, monkeypatch):
@@ -246,6 +278,25 @@ def test_the_power_state_is_read_from_cpufreq_and_the_platform_profile(tmp_path)
         ("boost", "1"),
         ("scaling maximum MHz", "4300"),
     )
+
+
+@pytest.mark.parametrize(
+    ("policies", "boost", "shown"),
+    [
+        (("0", "0"), "0", "0"),
+        (("1", "0"), None, "1 on cpus 0; 0 on cpus 1"),
+        (("1", None), None, "1 on cpus 0; absent on cpus 1"),
+    ],
+)
+def test_boost_is_each_cpu_s_own_policy_switch_under_a_global_switch_that_reads_on(tmp_path, policies, boost, shown):
+    for cpu, policy in enumerate(policies):
+        cpufreq(tmp_path, cpu, "4380196", "4300000")
+        if policy is not None:
+            (tmp_path / f"cpu{cpu}" / "cpufreq" / "boost").write_text(policy + "\n")
+    (tmp_path / "cpufreq").mkdir()
+    (tmp_path / "cpufreq" / "boost").write_text("1\n")
+    state = read_power_state(tmp_path, tmp_path / "no_profile")
+    assert (state.boost, dict(state.named())["boost"]) == (boost, shown)
 
 
 @pytest.mark.req("T22.F2")

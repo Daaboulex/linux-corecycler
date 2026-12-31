@@ -37,6 +37,7 @@ from corecycler.engine.detector import (
 from tests._machine import core_bank_record
 
 REAL_MCE_SETTLE_S = detector_mod.mce_settle_s
+REAL_HAND_RUN_MCE_POLL = detector_mod.hand_run_mce_poll
 
 ZEN_BLOCK_HEADER = "mce: [Hardware Error]: Machine check events logged"
 ZEN_SEVERITY = "[Hardware Error]: Corrected error, no action required."
@@ -105,6 +106,9 @@ def _shape(event) -> tuple:
             return ("trouble", event.message)
         case ProgramFault():
             return ("program", event.process, event.pid, event.cpu, event.core)
+
+
+NO_DETAILS = ("unblamed", None, None, True)
 
 
 def _parse(lines: list[str], *, final: bool = True) -> list[tuple]:
@@ -219,13 +223,32 @@ class TestRecordParser:
             "clocksource: timekeeping watchdog on CPU3: Marking clocksource 'tsc' as unstable because the skew is "
             "too large:",
             "mce: CPU supports 32 MCE banks",
-            ZEN_BLOCK_HEADER,
+            "rcu: Hierarchical RCU implementation.",
+            "rcu: INFO: Expedited stall ended before state dump start",
+            "INFO: task kworker/3:1:123 blocked for more than 122 seconds.",
+            "BUG: workqueue lockup - pool cpus=3 node=0 flags=0x0 nice=0 stuck for 31s!",
             "usb 1-1: new device",
         ]
         assert _parse(lines) == []
 
     def test_a_soft_lockup_is_one_kernel_trouble_event(self):
         assert _parse(SOFT_LOCKUP) == [("trouble", SOFT_LOCKUP[0])]
+
+    @pytest.mark.req("SUSPECT.lockup")
+    @pytest.mark.parametrize(
+        ("line", "cpu"),
+        [
+            (SOFT_LOCKUP[0], 5),
+            ("NMI watchdog: BUG: soft lockup - CPU#17 stuck for 23s! [y-cruncher:99]", 17),
+            ("BUG: soft lockup - CPU#0 stuck for 22s! [swapper/0:0]", 0),
+            ("watchdog: CPU4: Watchdog detected hard LOCKUP on cpu 5", None),
+            ("Oops: general protection fault, probably for non-canonical address 0xdead: 0000 [#1] SMP NOPTI", None),
+            ("kernel BUG at mm/slub.c:4321!", None),
+        ],
+    )
+    def test_a_soft_lockup_names_the_cpu_it_is_stuck_on_and_no_other_trouble_names_one(self, line, cpu):
+        events, _ = parse_kernel_records([(1.0, line)], final=True)
+        assert [(type(event), event.stuck_cpu) for event in events] == [(KernelTrouble, cpu)]
 
     @pytest.mark.parametrize(
         "line",
@@ -235,8 +258,16 @@ class TestRecordParser:
             "Kernel panic - not syncing: Fatal machine check",
             "Oops: general protection fault, probably for non-canonical address 0xdead: 0000 [#1] SMP NOPTI",
             "kernel BUG at mm/slub.c:4321!",
+            "rcu: INFO: rcu_preempt self-detected stall on CPU",
+            "rcu: INFO: rcu_sched detected stalls on CPUs/tasks:",
+            "rcu: INFO: rcu_preempt detected expedited stalls on CPUs/tasks: { 7-... } 21119 jiffies s: 73 root: 0x2/.",
+            "rcu: INFO: rcu_preempt detected stall, but suppressed full report due to a stuck CSD-lock.",
+            "BUG: Bad page state in process mprime  pfn:1a2b3c",
+            "BUG: Bad page map in process y-cruncher  pte:8000000123456867 pmd:10a5f1067",
+            "BUG: Bad page cache in process kswapd0  pfn:1a2b3c",
         ],
     )
+    @pytest.mark.req("VERDICT.8")
     def test_each_trouble_anchor_is_kernel_trouble(self, line):
         assert _parse([line]) == [("trouble", line)]
 
@@ -274,8 +305,62 @@ class TestRecordParser:
         unrelated = "usb 1-1: new high-speed USB device number 2 using xhci_hcd"
         assert _parse([ZEN_SEVERITY, ZEN_BLOCK_STATUS, unrelated, *ZEN_BLOCK_DETAILS[1:]]) == [("core", 9, 0, True)]
 
-    def test_a_severity_line_closes_the_record_before_it(self):
-        assert _parse([*ZEN_UNCORRECTED_BLOCK, ZEN_SEVERITY], final=False) == [("core", 12, 1, False)]
+    @pytest.mark.parametrize(
+        "severity",
+        [
+            "System Fatal error.",
+            "Uncorrected, software restartable error.",
+            "Uncorrected, software containable error.",
+            "Deferred error, no action required.",
+            "Corrected error, no action required.",
+        ],
+    )
+    def test_a_severity_line_closes_the_record_before_it(self, severity):
+        lines = [*ZEN_UNCORRECTED_BLOCK, f"[Hardware Error]: {severity}"]
+        assert _parse(lines, final=False) == [("core", 12, 1, False)]
+
+    def test_a_record_whose_last_line_never_came_ends_where_the_next_one_begins(self):
+        assert _parse([*FALLBACK_RECORD[:3], *(line.replace("CPU 7", "CPU 3") for line in FALLBACK_RECORD)]) == [
+            ("core", 7, 5, True),
+            ("core", 3, 5, True),
+        ]
+
+    @pytest.mark.req("VERDICT.7")
+    @pytest.mark.parametrize(
+        ("lines", "found"),
+        [
+            ([ZEN_BLOCK_HEADER], [NO_DETAILS]),
+            ([ZEN_BLOCK_HEADER, "usb 1-1: new device"], [NO_DETAILS]),
+            ([ZEN_BLOCK_HEADER, *ZEN_BLOCK], [NO_DETAILS, ("core", 9, 0, True)]),
+            ([*ZEN_BLOCK, ZEN_BLOCK_HEADER], [("core", 9, 0, True), NO_DETAILS]),
+            ([ZEN_BLOCK_HEADER, *SOFT_LOCKUP], [NO_DETAILS, ("trouble", SOFT_LOCKUP[0])]),
+            ([ZEN_BLOCK_HEADER, *FALLBACK_RECORD], [("core", 7, 5, True)]),
+        ],
+        ids=[
+            "last line",
+            "another line next",
+            "a second one with its details",
+            "after a whole record",
+            "trouble next",
+            "the fallback's details",
+        ],
+    )
+    def test_a_machine_check_logged_without_its_details_is_a_corrected_one_that_blames_no_core(self, lines, found):
+        assert _parse(lines) == found
+
+    def test_a_logged_machine_check_waits_for_its_details_until_the_next_line_or_the_final_parse(self):
+        header = (2.5, ZEN_BLOCK_HEADER)
+        assert parse_kernel_records([header], final=False) == ([], [header])
+        events, carry = parse_kernel_records([header, *((2.6, line) for line in ZEN_BLOCK[1:])], final=False)
+        assert ([_shape(event) for event in events], carry) == ([("core", 9, 0, True)], [])
+        (event,), carry = parse_kernel_records([header, (2.6, "usb 1-1: new device")], final=False)
+        assert (event.raw_ts, event.message, carry) == (2.5, f"{ZEN_BLOCK_HEADER}, with no details", [])
+
+    def test_a_logged_machine_check_closes_the_record_before_it(self):
+        events, carry = parse_kernel_records(
+            [(1.0, line) for line in [*ZEN_UNCORRECTED_BLOCK, ZEN_BLOCK_HEADER]], final=False
+        )
+        assert ([_shape(event) for event in events], carry) == ([("core", 12, 1, False)], [(1.0, ZEN_BLOCK_HEADER)])
 
     def test_an_open_record_is_carried_until_the_final_parse(self):
         lines = [(2.5, line) for line in [ZEN_SEVERITY, ZEN_BLOCK_STATUS, ZEN_BLOCK_DETAILS[0]]]
@@ -1061,6 +1146,64 @@ def test_the_machine_check_poll_must_be_at_most_five_seconds(tmp_path):
     assert detector_mod.mce_poll_problem(tmp_path / "absent").startswith("machine-check poll interval unreadable: ")
 
 
+@pytest.mark.req("L18.d.4.poll")
+@pytest.mark.parametrize("seconds", [0, -3])
+def test_a_machine_check_poll_switched_off_refuses_because_nothing_would_log_a_corrected_error(tmp_path, seconds):
+    path = tmp_path / "check_interval"
+    path.write_text("1\n")
+    assert detector_mod.mce_poll_problem(path) is None
+    path.write_text(f"{seconds}\n")
+    assert detector_mod.mce_poll_problem(path) == (
+        f"machine-check poll off ({path} is {seconds}), so corrected errors may never be logged: echo 5 | sudo tee "
+        f"{path}, or on NixOS services.corecycler.machineCheckPoll.enable"
+    )
+
+
+@pytest.mark.req("L18.d.4.poll")
+@pytest.mark.parametrize("seconds", [0, -3])
+def test_a_run_switches_a_machine_check_poll_that_is_off_on_and_then_off_again(tmp_path, seconds):
+    path = tmp_path / "check_interval"
+    path.write_text(f"{seconds}\n")
+    said = []
+    with detector_mod.fast_mce_poll(said.append, path) as own:
+        assert (path.read_text(), own) == ("5\n", detector_mod.MCE_POLL_KERNEL_DEFAULT_S)
+    assert path.read_text() == f"{seconds}\n"
+    assert said == [
+        f"machine-check poll raised from {seconds} s to 5 s for this run",
+        f"machine-check poll back to {seconds} s",
+    ]
+
+
+def corrected_switches(root, **set_to):
+    for name in ("ignore_ce", "dont_log_ce"):
+        text = set_to.get(name, "0\n")
+        if text is not None:
+            (root / name).write_text(text)
+
+
+@pytest.mark.req("L18.d.4.ce")
+@pytest.mark.parametrize(("switch", "effect"), [("ignore_ce", "ignored"), ("dont_log_ce", "not logged")])
+def test_corrected_machine_checks_switched_off_refuse_naming_the_switch(tmp_path, switch, effect):
+    corrected_switches(tmp_path)
+    assert detector_mod.mce_corrected_problem(tmp_path) is None
+    corrected_switches(tmp_path, **{switch: "1\n"})
+    assert detector_mod.mce_corrected_problem(tmp_path) == (
+        f"corrected machine checks are {effect} ({tmp_path / switch} is 1), so a core that makes them could pass: "
+        f"echo 0 | sudo tee {tmp_path / switch}, or drop mce={switch} from the kernel command line"
+    )
+
+
+@pytest.mark.req("L18.d.4.ce")
+@pytest.mark.parametrize("switch", ["ignore_ce", "dont_log_ce"])
+@pytest.mark.parametrize("text", [None, "off\n"])
+def test_an_unreadable_corrected_machine_check_switch_refuses_naming_it(tmp_path, switch, text):
+    corrected_switches(tmp_path, **{switch: text})
+    assert detector_mod.mce_corrected_problem(tmp_path).startswith(
+        f"machine-check switch {tmp_path / switch} unreadable: "
+    )
+    assert detector_mod.mce_corrected_problem(tmp_path).endswith(", so corrected errors may never be logged")
+
+
 @pytest.mark.req("EC.G1")
 @pytest.mark.parametrize(
     ("written", "settle"),
@@ -1087,13 +1230,14 @@ def test_a_run_raises_a_slow_machine_check_poll_to_5_s_and_puts_it_back_even_whe
     assert said == ["machine-check poll raised from 300 s to 5 s for this run", "machine-check poll back to 300 s"]
 
 
-def test_a_machine_check_poll_already_at_5_s_is_left_alone(tmp_path):
+@pytest.mark.parametrize("seconds", [1, 5])
+def test_a_machine_check_poll_of_5_s_or_less_is_left_alone(tmp_path, seconds):
     path = tmp_path / "check_interval"
-    path.write_text("5\n")
+    path.write_text(f"{seconds}\n")
     said = []
     with detector_mod.fast_mce_poll(said.append, path) as own:
-        assert (path.read_text(), own) == ("5\n", 5)
-    assert (path.read_text(), said) == ("5\n", [])
+        assert (path.read_text(), own) == (f"{seconds}\n", seconds)
+    assert (path.read_text(), said) == (f"{seconds}\n", [])
 
 
 def test_a_machine_check_poll_that_cannot_be_raised_is_said_and_left_to_the_preflight(tmp_path):
@@ -1116,6 +1260,51 @@ def test_a_machine_check_poll_that_cannot_be_put_back_is_said(tmp_path):
         path.chmod(0o444)
     assert path.read_text() == "5\n"
     assert said[-1].startswith(f"machine-check poll stays at 5 s: writing 300 back to {path} failed: ")
+
+
+@pytest.mark.req("RUN.poll")
+@pytest.mark.parametrize(
+    ("ignored", "locked", "gaps"),
+    [
+        ("0\n", False, []),
+        ("0\n", True, ["machine-check poll every 300 s, above 5 s, so corrected errors log late: "]),
+        ("1\n", False, ["corrected machine checks are ignored"]),
+    ],
+    ids=["nothing hides one", "the poll stays slow", "the kernel ignores them"],
+)
+def test_a_test_by_hand_raises_the_poll_and_says_what_still_hides_or_delays_a_corrected_error(
+    tmp_path, monkeypatch, ignored, locked, gaps
+):
+    monkeypatch.setattr(detector_mod, "mce_settle_s", REAL_MCE_SETTLE_S)
+    poll = tmp_path / "check_interval"
+    poll.write_text("300\n")
+    for name, _ in detector_mod.MCE_CORRECTED_SWITCHES:
+        (tmp_path / name).write_text("0\n")
+    (tmp_path / "ignore_ce").write_text(ignored)
+    if locked:
+        poll.chmod(0o444)
+    said, waited = [], []
+    with REAL_HAND_RUN_MCE_POLL(
+        said.append, lambda s: waited.append((s, poll.read_text(), said[-1])), tmp_path
+    ) as found:
+        first = "log check of 6 s before the first load: what it finds is from before the run"
+        assert waited == [(6.0, "300\n" if locked else "5\n", first)]
+        during = list(said)
+    assert [gap.startswith(told) for gap, told in zip(found, gaps, strict=True)] == [True] * len(gaps)
+    assert during[1:] == [*found, first]
+    assert during[0].startswith(f"machine-check poll {'stays at' if locked else 'raised from'} 300 s")
+    assert poll.read_text() == "300\n"
+
+
+@pytest.mark.req("RUN.poll")
+def test_a_test_by_hand_waits_the_poll_it_runs_under(tmp_path, monkeypatch):
+    monkeypatch.setattr(detector_mod, "mce_settle_s", REAL_MCE_SETTLE_S)
+    corrected_switches(tmp_path)
+    (tmp_path / "check_interval").write_text("2\n")
+    said, waited = [], []
+    with REAL_HAND_RUN_MCE_POLL(said.append, waited.append, tmp_path) as found:
+        assert (found, waited) == ((), [3.0])
+    assert said == ["log check of 3 s before the first load: what it finds is from before the run"]
 
 
 @pytest.mark.parametrize("text", [None, "often\n"])

@@ -14,7 +14,7 @@ def problems(message: str, requirement_ids: set[str]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    sys.path.insert(0, str(Path.cwd()))  # equivalent-mutant: any place on the path finds the tests package
+    sys.path.insert(0, str(Path.cwd()))  # equivalent-mutant(change constant): any place on the path finds the package
     from tests.requirement_inventory import REQUIREMENTS
 
     found = problems(Path(argv[1]).read_text(), {req.id for req in REQUIREMENTS})

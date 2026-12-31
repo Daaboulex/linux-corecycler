@@ -23,12 +23,13 @@ from typing import TYPE_CHECKING
 
 from corecycler.config.paths import atomic_write, hand_back
 from corecycler.engine import containment
-from corecycler.engine.backends.base import LaneSignal, Outcome, StressResult, read_text
-from corecycler.engine.detector import CoreMachineCheck, KernelTrouble, UnblamedMachineCheck
+from corecycler.engine.backends.base import LaneSignal, Outcome, OutcomeKind, StressResult, read_text
+from corecycler.engine.detector import CoreMachineCheck, KernelTrouble, ProgramFault, UnblamedMachineCheck
+from corecycler.monitor.cpu_usage import CPUUsageReader
 from corecycler.smu.writer_lock import start_time
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
     from pathlib import Path
 
     from corecycler.engine.backends.base import StressBackend, StressConfig
@@ -50,6 +51,9 @@ POLICY_NAMES = {
 }
 CONTAINMENT_GRACE_SECONDS = 5.0
 LOAD_FLOOR_FRACTION = 0.5
+LEAST_LOAD_FRACTION = 0.05
+SET_UP_S = 1.0
+OTHERS_NOTED_FRACTION = 0.05
 WALL_TIME_RUN_FLOOR = 0.05
 WALL_TIME_UNREAD_LIMIT = 0.5
 STALL_BUSY_FRACTION = 0.05
@@ -61,7 +65,14 @@ OUTPUT_KEPT_CHARS = 64 * 1024
 STDOUT_LOG = "stdout.log"
 STDERR_LOG = "stderr.log"
 CPU_SIGNALS: frozenset[signal.Signals] = frozenset({signal.SIGILL, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV})
-_SHOWS_LAST_OUTPUT: frozenset[Outcome] = frozenset({Outcome.NOT_STARTED, Outcome.UNEXPLAINED, Outcome.NO_WORK_DONE})
+OWN_DEATHS: dict[signal.Signals, Outcome] = {
+    **dict.fromkeys(CPU_SIGNALS, Outcome.CPU_SIGNAL),
+    signal.SIGABRT: Outcome.ABORTED,
+    signal.SIGTRAP: Outcome.ABORTED,
+}
+_SHOWS_LAST_OUTPUT: frozenset[Outcome] = frozenset(
+    {Outcome.NOT_STARTED, Outcome.UNEXPLAINED, Outcome.NO_WORK_DONE, Outcome.ABORTED}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +80,7 @@ class Lane:
     core_id: int
     cpus: tuple[int, ...]
     work_dir: Path
+    shares_core: tuple[int, ...] = ()
 
     @property
     def cpu_list(self) -> str:
@@ -113,10 +125,14 @@ class _LaneRun:
     cpu_seconds: float | None = None
     cpu_sampled_at: float = 0.0
     cpu_last_read_failed: bool = False
+    cpu_busy: bool = False
+    tids: set[int] = field(default_factory=set)
+    faults: list[ProgramFault] = field(default_factory=list)
     contained: containment.Containment | None = None
     cgroup: str | None = None
     output: str = ""
     read_problem: str | None = None
+    settle_cut: bool = False
     oom_kills: int = 0
     frozen: bool = False
     frozen_since: float | None = None
@@ -127,8 +143,15 @@ class _LaneRun:
     holds: _Held = field(default_factory=_Held)
     scheduled_as: tuple[int, int] | None = None
     progress_window: float | None = None
+    last_check_s: float = 0.0
     last_progress: float = 0.0
     progress_clock_at_freeze: float = 0.0
+    thread_seconds: dict[int, float] = field(default_factory=dict)
+    spread_s: float = 0.0
+    thread_reads_failed: int = 0
+    least_busy_s: float = 0.0
+    usage: CPUUsageReader | None = None
+    busy: dict[int, float] | None = None
 
     def progress_clock(self, now: float) -> float:
         """The clock the hang window reads: wall time, planned rests included, heat and unread holds left out."""
@@ -264,11 +287,17 @@ def make_preexec():
     return _preexec
 
 
+def launch(cmd: list[str], **streams) -> subprocess.Popen:
+    """Start one stress process that reads nothing, leads its own session, holds no realtime priority and dies with
+    the thread that started it."""
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, preexec_fn=make_preexec(), **streams)
+
+
 def exit_signal(returncode: int, sent: signal.Signals | None) -> LaneSignal | None:
     if returncode == 0:
         return None
-    if -returncode in CPU_SIGNALS:
-        return LaneSignal(Outcome.CPU_SIGNAL, f"stress process died of {signal.Signals(-returncode).name}")
+    if -returncode in OWN_DEATHS:  # equivalent-mutant(swap arms): 0 is no signal, so no code meets both tests
+        return LaneSignal(OWN_DEATHS[-returncode], f"stress process died of {signal.Signals(-returncode).name}")
     died_of = -returncode if returncode < 0 else returncode - SIGNAL_EXIT_BASE
     if (died_of == signal.SIGTERM and sent is not None) or (died_of == signal.SIGKILL and sent == signal.SIGKILL):
         return None
@@ -279,16 +308,22 @@ def exit_signal(returncode: int, sent: signal.Signals | None) -> LaneSignal | No
     return LaneSignal(Outcome.UNEXPLAINED, f"stress exited with code {returncode}")
 
 
-def kernel_signal(event: KernelEvent, own_cpus: tuple[int, ...], phase: str) -> LaneSignal | None:
+def kernel_signal(
+    event: KernelEvent, own_cpus: tuple[int, ...], phase: str, shares_core: tuple[int, ...] = ()
+) -> LaneSignal | None:
+    if isinstance(event, KernelTrouble) and event.stuck_cpu in own_cpus:
+        return LaneSignal(
+            Outcome.SOFT_LOCKUP, f"Kernel soft lockup on CPU {event.stuck_cpu} during {phase}: {event.message}"
+        )
     if isinstance(event, KernelTrouble):
         return LaneSignal(Outcome.KERNEL_TROUBLE, f"Kernel trouble during {phase}: {event.message}")
     if isinstance(event, UnblamedMachineCheck):
         return LaneSignal(
             Outcome.UNATTRIBUTED_MCE, f"Machine check without core attribution during {phase}: {event.message}"
         )
-    if isinstance(event, CoreMachineCheck) and event.cpu in own_cpus:
-        return LaneSignal(Outcome.OWN_CORE_MCE, f"MCE during {phase}: {event.message}")
-    return None
+    if not isinstance(event, CoreMachineCheck) or event.cpu not in (*own_cpus, *shares_core):
+        return None
+    return LaneSignal(Outcome.OWN_CORE_MCE, f"MCE during {phase}: {event.message}")
 
 
 def _policy(number: int) -> str:
@@ -315,8 +350,18 @@ def _frozen_in_all(run: _LaneRun) -> float:
     return run.frozen_in_all + still
 
 
-def _no_work_done(run: _LaneRun) -> str | None:
-    floor = LOAD_FLOOR_FRACTION * len(run.lane.cpus) * (run.deadline - run.started_at - run.frozen_total)
+def _load_floors_s(run: _LaneRun, set_ups: int) -> tuple[float, float]:
+    """How long the CPUs of the lane together, and the least busy of them, must have worked: half of what they could
+    while the payload was let run, with one CPU at work for up to a second of each test it set up. The least busy one
+    must have worked a twentieth of all that time at least."""
+    let_run = run.deadline - run.started_at - run.frozen_total
+    setting_up = min(let_run, SET_UP_S * set_ups)
+    at_width = let_run - setting_up
+    together = LOAD_FLOOR_FRACTION * (len(run.lane.cpus) * at_width + setting_up)
+    return together, max(LOAD_FLOOR_FRACTION * at_width, LEAST_LOAD_FRACTION * let_run)
+
+
+def _no_work_done(run: _LaneRun, floor: float) -> str | None:
     if run.cpu_seconds is not None and 0 < floor <= run.cpu_seconds:
         return None
     if run.cpu_seconds is not None and not run.cpu_last_read_failed:
@@ -334,6 +379,81 @@ def _no_work_done(run: _LaneRun) -> str | None:
         f"payload CPU time on CPUs {run.lane.cpu_list} unreadable at {unread}: the load floor of {floor:.2f}s is "
         "unproven, verdict unavailable"
     )
+
+
+def _sample_threads(run: _LaneRun) -> None:
+    """Add up how long the least busy CPU of the lane worked. What threads that ended ran unseen only the scope's total
+    still holds: it is spread over them, or over the new ones that took over if those are as many."""
+    in_all, seconds = containment.scope_cpu_seconds(run.cgroup), containment.scope_thread_seconds(run.cgroup)
+    if seconds is None:
+        run.thread_reads_failed += 1
+        return
+    run.tids |= seconds.keys()
+    before = run.thread_seconds
+    ran = {tid: so_far - before.get(tid, 0.0) for tid, so_far in seconds.items()}
+    unseen = max(0.0, (in_all or 0.0) - run.spread_s - sum(ran.values()))
+    heirs = max(seconds.keys() - before.keys(), before.keys() - seconds.keys(), key=len)
+    for tid in heirs:
+        ran[tid] = ran.get(tid, 0.0) + unseen / len(heirs)
+    run.thread_seconds = seconds
+    run.spread_s += sum(ran.values())
+    run.least_busy_s += _least_busy_cpu(ran.values(), len(run.lane.cpus))
+
+
+def _killed(run: _LaneRun, after_s: float) -> LaneSignal:
+    """What a program that had to be killed shows: nothing when it was not given the time its last check takes."""
+    if after_s < run.last_check_s + STOP_GRACE_SECONDS:  # equivalent-mutant(swap comparison): a wait never ends on it
+        return LaneSignal(
+            Outcome.CUT_SHORT,
+            f"stopped before its last check was done, and killed {after_s:.1f} s after SIGTERM: no verdict of its own",
+        )
+    return LaneSignal(
+        Outcome.DID_NOT_STOP, f"stress process did not stop within {after_s:.1f} s after SIGTERM and was killed"
+    )
+
+
+def _least_busy_cpu(ran: Iterable[float], cpus: int) -> float:
+    """How long the least busy of the CPUs works when the threads are spread over them as evenly as they can be."""
+    busy = [0.0] * cpus
+    for seconds in sorted(ran, reverse=True):
+        busy[busy.index(min(busy))] += seconds
+    return min(busy)
+
+
+def _too_few_threads(run: _LaneRun, floor: float) -> str | None:
+    if run.cgroup is None or run.least_busy_s >= floor:
+        return None
+    failed = f" ({run.thread_reads_failed} thread reads failed)" if run.thread_reads_failed else ""
+    return (
+        f"the least busy of CPUs {run.lane.cpu_list} worked {run.least_busy_s:.2f}s, under the load floor of "
+        f"{floor:.2f}s{failed}: too few threads ran, verdict unavailable"
+    )
+
+
+def _shared_note(run: _LaneRun) -> str:
+    if run.busy is None or any(cpu not in run.busy for cpu in (*run.lane.cpus, *run.lane.shares_core)):
+        return ""
+    wall = run.stopped_at - run.started_at
+    used = sum(run.busy[cpu] for cpu in run.lane.cpus) / 100 * wall
+    share = (used - run.cpu_seconds) / (len(run.lane.cpus) * wall)
+    took = f"other programs and interrupts took {share:.0%} of CPUs {run.lane.cpu_list}"
+    notes = [took] if share >= OTHERS_NOTED_FRACTION else []  # equivalent-mutant(swap comparison): never exactly 5 %
+    notes += [
+        f"CPU {cpu}, which shares the core, was {run.busy[cpu]:.0f} % busy"
+        for cpu in run.lane.shares_core
+        if run.busy[cpu] >= OTHERS_NOTED_FRACTION * 100
+    ]
+    return "; ".join(notes)
+
+
+def _payload_faults(run: _LaneRun) -> list[LaneSignal]:
+    return [
+        LaneSignal(
+            Outcome.CPU_SIGNAL, f"the kernel logged a fault of the stress payload on CPU {fault.cpu}: {fault.message}"
+        )
+        for fault in run.faults
+        if fault.pid in run.tids and fault.cpu in run.lane.cpus
+    ]
 
 
 def _tail(text: str) -> str:
@@ -367,6 +487,9 @@ class Heartbeat:
 
     def between(self, now: float) -> None:
         self._renew({"state": "between"}, now)
+
+    def still(self, now: float) -> None:
+        self._renew(self.said, now)
 
     def ended(self, now: float) -> None:
         """A test's last beat, once it has cleaned up after itself: between while its driver drives, idle otherwise."""
@@ -480,7 +603,9 @@ class Supervisor:
             for run in runs:
                 if run.proc is not None:
                     self._scan_output(run)
-            self.stop_event.wait(self.settle_s)
+            cut = self.settle_s > 0 and self.stop_event.wait(self.settle_s)
+            for run in runs:
+                run.settle_cut = cut
             self._take_kernel_events(runs, final=True)
             return {run.lane.core_id: self._grade(run) for run in runs}
         finally:
@@ -507,22 +632,19 @@ class Supervisor:
         run.scheduled_as = containment.own_scheduling()
         try:
             with (run_dir / STDOUT_LOG).open("wb") as stdout, (run_dir / STDERR_LOG).open("wb") as stderr:
-                run.proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout,
-                    stderr=stderr,
-                    cwd=run_dir,
-                    preexec_fn=make_preexec(),
-                )
+                run.proc = launch(cmd, stdout=stdout, stderr=stderr, cwd=run_dir)
         except (OSError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
             log.error("core %d: stress process failed to start: %s", lane.core_id, exc)
             run.signals.append(LaneSignal(Outcome.NOT_STARTED, f"Failed to start stress test: {exc}"))
             return False
         run.started_at = time.monotonic()
+        run.tids.add(run.proc.pid)
+        run.usage = CPUUsageReader()
+        run.usage.read()
         run.last_active = run.cpu_sampled_at = run.started_at
         run.last_progress = run.started_at
         run.progress_window = self.backend.progress_window(cfg)
+        run.last_check_s = self.backend.last_check_s(cmd)
         return True
 
     def _watch(self, runs: list[_LaneRun], start: float, deadline: float, beats: Heartbeat) -> None:
@@ -554,13 +676,7 @@ class Supervisor:
             for run in runs:
                 if run.alive:
                     self._check(run, now, start)
-            if not self.thermal.safe(reading.hottest):
-                temp = self.thermal.last_temperature
-                if self.hooks.on_thermal and temp is not None:
-                    self.hooks.on_thermal(temp)
-                tripped = self.thermal.stop_signal(self.phase)
-                for run in runs:
-                    run.signals.append(tripped)
+            self._judge_heat(runs, reading)  # equivalent-mutant(revert hunk): the old lines are the body of this method
             self._take_kernel_events(runs)
             if now - last_scan >= OUTPUT_SCAN_INTERVAL:
                 last_scan = now
@@ -576,6 +692,16 @@ class Supervisor:
                     self.hooks.on_status(run.lane.core_id, now - start)
             self.stop_event.wait(self.poll_interval)
 
+    def _judge_heat(self, runs: list[_LaneRun], reading: SensorRead) -> None:
+        if self.thermal.safe(reading.hottest):
+            return
+        temp = self.thermal.last_temperature
+        if self.hooks.on_thermal and temp is not None:
+            self.hooks.on_thermal(temp)
+        tripped = self.thermal.stop_signal(self.phase)
+        for run in runs:
+            run.signals.append(tripped)
+
     def _check_progress(self, run: _LaneRun, now: float, finished_before: int) -> None:
         if run.progress_window is None:
             return
@@ -583,12 +709,14 @@ class Supervisor:
         if self.backend.finished(run.output) > finished_before:
             run.last_progress = run.progress_clock_at_freeze if run.frozen else clock
         waited = clock - run.last_progress
-        if waited > run.progress_window:  # equivalent-mutant: two float clock reads are never equal
+        if waited > run.progress_window:  # equivalent-mutant(swap comparison): two float clock reads are never equal
+            outcome, using = (Outcome.HUNG, "still used") if run.cpu_busy else (Outcome.STALL, "used no")
             run.signals.append(
                 LaneSignal(
-                    Outcome.STALL,
+                    outcome,
                     f"Stress test hung on core {run.lane.core_id}: no test finished for {waited:.0f}s, "
-                    f"heat and unread holds not counted, past its {run.progress_window:.0f}s window",
+                    f"heat and unread holds not counted, past its {run.progress_window:.0f}s window; "
+                    f"its payload {using} CPU when it last ran",
                 )
             )
 
@@ -606,6 +734,7 @@ class Supervisor:
                 fault = fault or self._containment_fault(run, now)
                 if run.cgroup is not None:
                     self._read_oom_kills(run)
+                    _sample_threads(run)
             if fault:
                 run.signals.append(LaneSignal(Outcome.CONTAINMENT_BROKE, fault))
                 return
@@ -668,8 +797,9 @@ class Supervisor:
         for run in runs:
             if run.read_problem is None:
                 run.read_problem = read.problem
+            run.faults.extend(event for event in read.events if isinstance(event, ProgramFault))
             for event in read.events:
-                found = kernel_signal(event, run.lane.cpus, self.phase)
+                found = kernel_signal(event, run.lane.cpus, self.phase, run.lane.shares_core)
                 if found is not None:
                     run.signals.append(found)
 
@@ -746,9 +876,13 @@ class Supervisor:
             seconds = containment.process_group_cpu_seconds(run.proc.pid)
         run.cpu_last_read_failed = seconds is None
         if seconds is None:
+            run.cpu_busy = run.cpu_busy and run.frozen
             return
         busy_floor = STALL_BUSY_FRACTION * len(run.lane.cpus) * (now - run.cpu_sampled_at)
-        if run.cpu_seconds is not None and seconds - run.cpu_seconds >= busy_floor:
+        busy = run.cpu_seconds is not None and seconds - run.cpu_seconds >= busy_floor
+        if not run.frozen:
+            run.cpu_busy = busy
+        if busy:
             run.last_active = now
         run.cpu_seconds = seconds
         run.cpu_sampled_at = now
@@ -779,6 +913,23 @@ class Supervisor:
         with contextlib.suppress(subprocess.TimeoutExpired):
             run.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
 
+    def _await_last_check(self, live: list[_LaneRun], stop: float) -> None:
+        """Payloads whose run came to its end check their work once more, under load: the beat and the thermal watch go
+        on, and a stop or too much heat ends the wait."""
+        ended = [run for run in live if stop >= run.deadline]  # equivalent-mutant(swap comparison): clocks never match
+        allowed = stop + max((run.last_check_s for run in ended), default=0.0)
+        while any(run.proc.poll() is None for run in live):
+            now = time.monotonic()
+            if (
+                now >= allowed  # equivalent-mutant(swap comparison): two float clock reads are never equal
+                or self.stop_event.is_set()
+                or any(run.faulted for run in live)
+            ):
+                return
+            self.heartbeat.still(now)
+            self._judge_heat(live, self.sensors())
+            self.stop_event.wait(self.poll_interval)
+
     def _stop_all(self, runs: list[_LaneRun]) -> None:
         launched = [run for run in runs if run.proc is not None]
         stop = time.monotonic()
@@ -794,6 +945,9 @@ class Supervisor:
             if run.proc.returncode is not None:
                 continue
             self._sample_cpu(run, stop)
+            if run.cgroup is not None:
+                _sample_threads(run)
+            run.busy = run.usage.read()
             run.stopped_at = stop
             stopping.append(run)
             if run.proc.poll() is None:
@@ -802,19 +956,15 @@ class Supervisor:
         for run in live:
             run.sent = signal.SIGTERM
             self._signal_group(run, signal.SIGTERM)
+        self._await_last_check(live, stop)
+        grace_deadline = time.monotonic() + STOP_GRACE_SECONDS
         for run in live:
-            self._reap(run, stop + STOP_GRACE_SECONDS)
+            self._reap(run, grace_deadline)
         for run in launched:
             alive = run.proc.poll() is None
             if alive:
                 run.sent = signal.SIGKILL
-                run.signals.append(
-                    LaneSignal(
-                        Outcome.DID_NOT_STOP,
-                        f"stress process did not stop after SIGTERM within the {STOP_GRACE_SECONDS:.1f}s grace "
-                        "and was killed",
-                    )
-                )
+                run.signals.append(_killed(run, time.monotonic() - stop))
             if alive or run.contained is None:
                 self._signal_group(run, signal.SIGKILL)
             if run.contained is not None:
@@ -830,13 +980,16 @@ class Supervisor:
         killed = f"the kernel's OOM killer killed {run.oom_kills} process(es) in this lane's scope"
         oom = [LaneSignal(Outcome.OUTSIDE_KILL, killed)] if run.oom_kills else []
         signals = sorted([*run.signals, *run.findings, *oom], key=lambda found: found.outcome.rank)
+        together_s, least_s = _load_floors_s(run, self.backend.set_ups(run.output))
+        if signals and signals[0].outcome.kind is OutcomeKind.SUSPECT:
+            signals = [*_payload_faults(run), *signals]
         if signals:
             outcome, detail = signals[0].outcome, "; also: ".join(found.text for found in signals)
         elif run.proc is None or (run.sent is not None and run.stopped_at < run.deadline):
             outcome, detail = Outcome.CUT_SHORT, f"stopped before the end of its {self.phase}: no verdict of its own"
         elif (short := self._held_too_long_in_wall_time(run)) is not None:
             outcome, detail = Outcome.HELD_TOO_LONG, short
-        elif (no_work := _no_work_done(run)) is not None:
+        elif (no_work := _no_work_done(run, together_s)) is not None:
             outcome, detail = Outcome.NO_WORK_DONE, no_work
         elif self.must_finish_a_test and self.backend.finished(run.output) == 0:
             outcome, detail = (
@@ -845,8 +998,21 @@ class Supervisor:
             )
         elif run.read_problem is not None:
             outcome, detail = Outcome.UNVERIFIED, f"{run.read_problem} during {self.phase}: verdict unavailable"
+        elif run.stopped_at < run.deadline:
+            early = run.deadline - run.stopped_at
+            outcome, detail = (
+                Outcome.UNEXPLAINED,
+                f"stress ended by itself {early:.1f}s before the end of its {self.phase}",
+            )
+        elif (narrow := _too_few_threads(run, least_s)) is not None:
+            outcome, detail = Outcome.NO_WORK_DONE, narrow
+        elif run.settle_cut:
+            outcome, detail = (
+                Outcome.CUT_SHORT,
+                f"stopped before the log check after its {self.phase} ended: no verdict of its own",
+            )
         else:
-            outcome, detail = Outcome.PASS, ""
+            outcome, detail = Outcome.PASS, _shared_note(run)
         tail = _tail(run.output)
         if outcome in _SHOWS_LAST_OUTPUT and tail:
             detail = f"{detail}; last output: {tail}"
@@ -892,11 +1058,12 @@ def watch_idle(
     *,
     cpus: tuple[int, ...],
     duration: float,
-    thermal: ThermalWatch,
+    thermal: ThermalWatch | None,
     sensors: Callable[[], SensorRead],
     detector: ErrorDetector,
     stop_event: threading.Event,
     observed: list[KernelEvent],
+    on_read: Callable[[], None],
     phase: str,
     poll_interval: float = 0.5,
 ) -> LaneSignal | None:
@@ -904,11 +1071,12 @@ def watch_idle(
     found: list[LaneSignal] = []
     while True:
         final = bool(found) or time.monotonic() - start >= duration or stop_event.is_set()
-        if not final and not thermal.safe(sensors().hottest):
+        if not final and thermal is not None and not thermal.safe(sensors().hottest):
             final = True
             found.append(thermal.stop_signal(phase))
         read = detector.read_new(final=final)
         observed.extend(read.events)
+        on_read()
         found.extend(hit for hit in (kernel_signal(event, cpus, phase) for event in read.events) if hit is not None)
         if read.problem is not None:
             found.append(LaneSignal(Outcome.UNVERIFIED, f"{read.problem} during {phase}: verdict unavailable"))

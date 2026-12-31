@@ -757,7 +757,8 @@ def test_the_command_takes_its_limit_and_period_in_seconds(wired):
 def test_a_limit_or_period_that_is_not_a_positive_number_of_seconds_is_refused(wired, capsys, flag, value):
     assert cli.cli_main(["hang-watch", flag, value]) == cli.EXIT_REFUSED
     assert wired == []
-    assert value in capsys.readouterr().err
+    told = f"argument {flag}: invalid seconds value: '{value}'"
+    assert capsys.readouterr().err == f"usage: corecycler --help\ncorecycler hang-watch: error: {told}\n"
 
 
 def test_help_is_no_refusal_and_watches_nothing(wired, capsys):

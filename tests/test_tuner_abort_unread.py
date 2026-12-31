@@ -54,8 +54,9 @@ def unreadable(db: HistoryDB, machine_json: str) -> str:
 
 def recorded(hardware: FakeHardware) -> list:
     writes = []
-    real = hardware.write_co
-    hardware.write_co = lambda core, value: writes.append((core, value)) or real(core, value)
+    write, put_back = hardware.write_co, hardware.put_back_co
+    hardware.write_co = lambda core, value: writes.append((core, value)) or write(core, value)
+    hardware.put_back_co = lambda core, value: writes.append((core, value)) or put_back(core, value)
     return writes
 
 
@@ -132,8 +133,8 @@ def test_an_unread_abort_whose_revert_write_is_refused_names_the_core_left_unkno
     hardware = FakeHardware()
     core = killed(rig(tmp_path, hardware, db=db))
     unreadable(db, NO_BASE_CO)
-    real = hardware.write_co
-    hardware.write_co = lambda c, value: "refused for the test" if c == core.core else real(c, value)
+    real = hardware.put_back_co
+    hardware.put_back_co = lambda c, value: "refused for the test" if c == core.core else real(c, value)
     code, r, said = aborted(tmp_path, db, hardware)
     assert hardware.co == {0: 0, 1: 0, 8: 0} | {core.core: core.value}
     refused = f"core {core.core} could not be written back to 0 (refused for the test); its value is unknown"
@@ -314,7 +315,7 @@ def test_an_unread_abort_whose_stock_marker_cannot_be_read_ends_aborted_and_says
     code, r, said = aborted(tmp_path, db, hardware)
     failed = (
         f"the stock marker could not be settled once the session was stored: the stock marker {marker} holds b'{{',"
-        " in no shape a build of this tool writes"
+        " in no shape a build of this tool writes; move the file aside to go on without it"
     )
     assert said[-1] == f"database_failed: {failed}"
     assert rows(r, "SELECT message FROM tuner_events WHERE session_id = 1 AND severity = 'database_failed'") == [

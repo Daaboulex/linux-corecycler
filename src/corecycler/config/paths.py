@@ -46,6 +46,18 @@ def heavy_test_lock_path(uid: int) -> Path:
     return Path("/run/user") / str(uid) / "heavy-test.lock"
 
 
+def read_stored(path: Path) -> str | None:
+    """What is stored at path, or None when nothing ever was. A link on the way to it that leads nowhere raises as an
+    unreadable file does."""
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        nearest = next(entry for entry in (path, *path.parents) if os.path.lexists(entry))
+        if nearest.exists():
+            return None
+        raise
+
+
 def atomic_write(path: Path, content: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.unlink(missing_ok=True)

@@ -9,28 +9,9 @@ AMD-specific.
 
 ## Curve Optimizer (SMU) support
 
-| Generation | Example CPUs | CO Range | SMU Mailbox | PBO Limits | Boost Limit | Notes |
-|---|---|---|---|---|---|---|
-| Zen 1 / Zen+ | 1800X, 2700X | -- | RSMU | PPT/TDC/EDC | Read only | No CO -- PBO limits and scalar only (Matisse SMU fallback) |
-| Zen 2 (Matisse) | 3600X, 3700X, 3900X, 3950X | -- | RSMU | PPT/TDC/EDC | Read only | No CO -- PBO limits and scalar only |
-| Zen 2 (Castle Peak) | 3960X, 3970X, 3990X | -- | RSMU | PPT/TDC/EDC | Read only | Threadripper, no CO |
-| Zen 3 (Vermeer) | 5600X, 5800X, 5900X, 5950X | -30 to +30 | MP1 | PPT/TDC/EDC | Read only | Full CO support |
-| Zen 3 (Chagall) | TR PRO 5965WX, 5995WX | -30 to +30 | MP1 | PPT/TDC/EDC | Read only | Threadripper PRO 5000, Vermeer SMU commands (model 0x08) |
-| Zen 3 (Cezanne) | 5600G, 5700G | -30 to +30 | MP1 set, RSMU get | PPT/TDC/EDC | Read only | APU command set (set 0x54/0x55, get 0xC3 taking the bare slot) |
-| Zen 3 (Rembrandt) | 6800U, 6900HX | -30 to +30 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | APU, Phoenix-class CO commands (set 0x4B/0x4C, get 0x2F) |
-| Zen 3D (Warhol) | 5800X3D | -30 to +30 | MP1 | PPT/TDC/EDC | Read only | V-Cache; be conservative (>-25 risky) |
-| Zen 4 (Raphael) | 7600X, 7700X, 7900X, 7950X | -50 to +30 | RSMU | PPT/TDC/EDC | Read/Write | Extended negative range |
-| Zen 4 X3D (Raphael) | 7800X3D, 7900X3D, 7950X3D | -50 to +30 | RSMU | PPT/TDC/EDC | Read/Write | V-Cache; same commands as Raphael |
-| Zen 4 (Phoenix) | 7840U, 7840HS, 8845HS | -50 to +30 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | APU (0x74/0x75, classic 8-core CCX; set 0x4B/0x4C, get 0xE1) |
-| Zen 4 (Phoenix2/HP2) | 7540U, 8500G, Ryzen 5 220 | -50 to +30 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Heterogeneous 2+4c CCX (0x78/0x7C); Phoenix commands, no per-core slot map |
-| Zen 4 (Dragon Range) | 7945HX, 7845HX | -50 to +30 | RSMU | PPT/TDC/EDC | Read/Write | Mobile, same silicon as Raphael |
-| Zen 4 (Storm Peak) | 7980X, 7970X TR | -50 to +30 | RSMU | PPT/TDC/EDC | Read/Write | Threadripper PRO |
-| Zen 5 (Granite Ridge) | 9600X, 9700X, 9900X, 9950X | -50 to +10 | RSMU | PPT/TDC/EDC | Read/Write | Widest negative CO range |
-| Zen 5 X3D (Granite Ridge) | 9800X3D, 9900X3D, 9950X3D | -50 to +10 | RSMU | PPT/TDC/EDC | Read/Write | V-Cache; same commands as Granite Ridge |
-| Zen 5 (Strix Point) | Ryzen AI 9 HX 370 | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Heterogeneous 4+8c, two CCX (set 0x4B/0x4C, get 0xAF); per-core index space publicly unresolved, all-core validated; the CO read of the lowest core at startup must answer in range or every CO write is refused (an HX 370 on BIOS FA608WV.309 answers 600, PR #21) |
-| Zen 5 (Krackan Point) | Ryzen AI 7 350, AI 5 330 | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Heterogeneous 4+4c / 1+3c (models 0x60/0x68); Strix commands and the same startup CO read check |
-| Zen 5 (Strix Halo) | Ryzen AI Max | -50 to +10 | MP1 set, RSMU get | PPT/TDC/EDC | Read/Write | Classic 8-core CCDs, Strix commands; CO tuning unverified on this die |
-| Zen 5 (Shimada Peak) | TR 9980X, PRO 9995WX | -50 to +10 | RSMU | PPT/TDC/EDC | Read/Write | Model 0x08 (dump B00F81); different SMU addresses (`get_co=0xA3`) |
+[cpus.md](cpus.md) lists every CPU generation with its CO range, SMU mailbox, PBO limits, boost
+limit and Curve Shaper support, how each of those facts is known, and each model's Tjmax. That page
+is generated from the code, so it cannot drift from what the tool does.
 
 On harvested or multi-CCD parts (5900X 6+6, 5600X 6-of-8, 9900X, ...) the SMU
 addresses physical core slots, with gaps where cores are fused off. The kernel's
@@ -60,6 +41,10 @@ CO command; on that 5600X the core fuse at `0x32081D98` (mask `0x0C`) leaves slo
 0, 1, 4, 5, 6 and 7. So every Vermeer, full CCDs included, needs the SMN access
 below for per-core CO; the other generations read no CCD fuse.
 
+Up to Zen 2 one die holds two L3 caches
+([AMD on family 17h, models 30h to 3Fh](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/56338-socket-sp3-platform-numa-topology-family-17h-models-30h-3fh.pdf)),
+so several L3 ids do not say which cores share one, and no CCD is shown there.
+
 Reading an SMN register is a *write* of the address, so this needs write access to
 `/sys/kernel/ryzen_smu_drv/smn`, which `ryzen_smu` ships root-only -- the NixOS
 module grants it to the `corecycler` group alongside the mailbox files, and
@@ -69,11 +54,16 @@ for other distros. If a fuse cannot be read, has no verified address for the die
 disabled with an explicit reason (GUI banner, CLI stderr, tuner refuses to start)
 instead of ever writing to the wrong core. Discovery is gated per generation on the
 verified classic 8-slot-per-CCD layout; heterogeneous Zen 4c/5c dies (Phoenix2,
-Strix Point, Strix Halo) keep the legacy core-id addressing; Strix Point first reads
-the CO of its lowest core, and a read the driver reports as failed (a transport error
-or a timeout) or an answer outside the CO range refuses every CO write (PR #21 by
-chevydan6: an HX 370 on BIOS FA608WV.309 answers 600). On the pinned `ryzen_smu` a
-read the firmware rejects comes back as 0 and passes.
+Strix Point, Strix Halo) keep the legacy core-id addressing.
+
+On every generation with a CO the driver then reads the CO of its lowest core, addressed
+as every later read addresses it. A read the driver reports as failed (a transport error
+or a timeout) or an answer outside the range the firmware accepts refuses every per-core
+CO read and write, with the reason shown, and the core map stays for the sensors (PR #21
+by chevydan6: an HX 370 on BIOS FA608WV.309 answers 600; issue #25: a Ryzen AI Max+ 395
+answers 525). After that no CO is written to a core that was not read just before, and an
+answer outside the range is never a reading. On the pinned `ryzen_smu` a read the firmware
+rejects comes back as 0 and passes.
 
 All CO-capable generations support PBO scalar read/write (1.0x to 10.0x) and OC
 mode enable/disable through their own command dialect; on APUs the PPT/TDC/EDC

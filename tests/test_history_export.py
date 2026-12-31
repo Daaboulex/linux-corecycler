@@ -8,6 +8,7 @@ import json
 
 import pytest
 
+from corecycler.config import paths
 from corecycler.history.db import (
     CoreResultRecord,
     EventRecord,
@@ -18,8 +19,11 @@ from corecycler.history.db import (
 )
 from corecycler.history.export import (
     export_run_csv,
+    export_run_csv_file,
     export_run_json,
+    export_run_json_file,
     export_runs_bulk_csv,
+    export_runs_bulk_csv_file,
 )
 
 
@@ -172,6 +176,29 @@ class TestBulkCsvExport:
         reader = csv.DictReader(io.StringIO(text))
         rows = list(reader)
         assert len(rows) == 1
+
+
+class TestExportFiles:
+    @pytest.mark.req("HIST.export")
+    @pytest.mark.parametrize("write", [export_run_json_file, export_run_csv_file, export_runs_bulk_csv_file])
+    def test_an_export_that_fails_half_way_leaves_the_file_that_was_there(
+        self, populated_db, tmp_path, monkeypatch, write
+    ):
+        db, run_id = populated_db
+        out = tmp_path / "new folder" / "run"
+        runs = [run_id] if write is export_runs_bulk_csv_file else run_id
+        write(db, runs, out)
+        whole = out.read_text()
+        assert "AMD Ryzen 9 9950X3D" in whole
+
+        def full(_handle):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(paths.os, "fsync", full)
+        with pytest.raises(OSError, match="No space left on device"):
+            write(db, runs, out)
+        assert out.read_text() == whole
+        assert [entry.name for entry in out.parent.iterdir()] == ["run"]
 
 
 class TestJsonExportWithContext:

@@ -9,8 +9,11 @@ import pytest
 if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
+from corecycler.config.settings import TestProfile
 from corecycler.engine.backends import available_backends, get_backend, load_all
+from corecycler.engine.backends.base import StressMode
 from corecycler.engine.topology import CPUTopology, PhysicalCore
+from tests.test_backends import _YCRUNCHER_BINARIES, _ZEN4_FLAGS, _install, _on_cpu
 
 
 def _qapp():
@@ -32,6 +35,79 @@ def _tab():
     from corecycler.gui.config_tab import ConfigTab
 
     return ConfigTab(_topo())
+
+
+def _tab_of(model_name):
+    _qapp()
+    load_all()
+    from corecycler.gui.config_tab import ConfigTab
+
+    topo = _topo()
+    topo.model_name = model_name
+    return ConfigTab(topo)
+
+
+def _offered(tab):
+    return [tab._tests_combo.itemText(index) for index in range(tab._tests_combo.count())]
+
+
+def _notes(tab):
+    from PySide6.QtWidgets import QLabel
+
+    return [label.text() for label in tab.findChildren(QLabel)]
+
+
+class TestTemperatureLimit:
+    @pytest.mark.req("UI5.tjmax")
+    @pytest.mark.parametrize(
+        ("model", "own"),
+        [
+            ("AMD Ryzen 7 7800X3D 8-Core Processor", 89.0),
+            ("AMD Ryzen 9 5900X 12-Core Processor", 90.0),
+            ("AMD Ryzen 9 9950X3D 16-Core Processor", 95.0),
+        ],
+    )
+    def test_a_named_model_is_offered_no_limit_above_its_own_maximum_and_told_it(self, model, own):
+        tab = _tab_of(model)
+        assert tab._max_temp_spin.maximum() == own
+        assert tab._max_temp_spin.minimum() == 50.0
+        assert tab.get_profile().max_temperature == min(95.0, own)
+        assert f"A test stops when the CPU gets this hot. This CPU's own maximum is {own:.0f} °C." in _notes(tab)
+
+    @pytest.mark.req("UI5.tjmax")
+    def test_a_model_the_table_does_not_name_keeps_the_whole_range_and_is_told_no_maximum(self):
+        tab = _tab()
+        assert (tab._max_temp_spin.minimum(), tab._max_temp_spin.maximum()) == (50.0, 115.0)
+        assert tab.get_profile().max_temperature == 95.0
+        assert "A test stops when the CPU gets this hot." in _notes(tab)
+        assert not [text for text in _notes(tab) if "own maximum" in text]
+
+    @pytest.mark.req("UI5.tjmax")
+    def test_a_profile_s_limit_above_the_cpu_s_own_maximum_is_shown_as_that_maximum(self):
+        tab = _tab_of("AMD Ryzen 7 7800X3D 8-Core Processor")
+        assert tab.set_profile(TestProfile(max_temperature=95.0)) == ()
+        assert tab.get_profile().max_temperature == 89.0
+        assert tab.set_profile(TestProfile(max_temperature=80.0)) == ()
+        assert tab.get_profile().max_temperature == 80.0
+        refused = tab.set_profile(TestProfile(max_temperature=40.0))
+        assert refused == ("Temperature limit: the profile has 40.0, the form would show 50.0",)
+        assert tab.get_profile().max_temperature == 80.0
+
+
+def _tab_with_ycruncher(tmp_path, monkeypatch, installed):
+    from corecycler.engine.backends.ycruncher import YCruncherBackend
+
+    launcher = _install(tmp_path / "yc", installed)
+    _on_cpu(monkeypatch, tmp_path, "AuthenticAMD", _ZEN4_FLAGS)
+
+    def found(self):
+        self._binary = str(launcher)
+        return True
+
+    monkeypatch.setattr(YCruncherBackend, "is_available", found)
+    tab = _tab()
+    tab._backend_combo.setCurrentText("y-cruncher")
+    return tab
 
 
 class TestPresets:
@@ -108,10 +184,185 @@ class TestProgram:
         tab = _tab()
         tab._backend_combo.setCurrentText("y-cruncher")
         tab._stress_mode_combo.setCurrentIndex(tab._stress_mode_combo.findData("AVX2"))
-        tab._backend_combo.setCurrentText("stress-ng")
+        tab._backend_combo.setCurrentText("mprime")
         assert tab.get_profile().stress_mode == "AVX2"
         tab._backend_combo.setCurrentText("stressapptest")
         assert tab.get_profile().stress_mode == "SSE"
+
+    @pytest.mark.req("NG.checked")
+    def test_the_instruction_set_shows_only_for_a_program_that_lets_it_be_chosen(self):
+        tab = _tab()
+        shown = {}
+        for name in available_backends():
+            tab._backend_combo.setCurrentText(name)
+            shown[name] = not tab._mode_box.isHidden()
+        assert shown == {"mprime": True, "stress-ng": False, "stressapptest": False, "y-cruncher": True}
+
+    @pytest.mark.req("NG.checked")
+    def test_two_instruction_sets_are_a_choice(self, monkeypatch):
+        two = [StressMode.SSE, StressMode.AVX512]
+        monkeypatch.setattr(type(get_backend("stress-ng")), "get_supported_modes", lambda self: two)
+        tab = _tab()
+        tab._backend_combo.setCurrentText("stress-ng")
+        assert not tab._mode_box.isHidden()
+
+    @pytest.mark.req("NG.checked")
+    def test_a_saved_stress_ng_profile_that_names_an_instruction_set_it_never_had_is_refused(self):
+        refused = _tab().set_profile(TestProfile(backend="stress-ng", stress_mode="AVX2"))
+        assert refused == ("Instruction set: the profile has 'AVX2', the form would show 'SSE'",)
+        assert _tab().set_profile(TestProfile(backend="stress-ng")) == ()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_tests_choice_shows_only_for_a_program_that_has_its_own_tests(self):
+        from corecycler.engine.backends.ycruncher import ALL_TESTS, TEST_CHOICES
+
+        tab = _tab()
+        tab._backend_combo.setCurrentText("mprime")
+        assert tab._tests_box.isHidden()
+        assert tab.get_profile().tests is None
+        tab._backend_combo.setCurrentText("y-cruncher")
+        assert not tab._tests_box.isHidden()
+        assert [tab._tests_combo.itemText(i) for i in range(tab._tests_combo.count())] == [n for n, _ in TEST_CHOICES]
+        assert tab.get_profile().tests == list(ALL_TESTS)
+        tab._tests_combo.setCurrentIndex(2)
+        assert tab.get_profile().tests == ["BKT"]
+        tab._backend_combo.setCurrentText("mprime")
+        assert tab._tests_box.isHidden()
+        assert tab.get_profile().tests is None
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_form_names_the_binary_the_instruction_set_leads_to(self, tmp_path, monkeypatch):
+        tab = _tab_with_ycruncher(tmp_path, monkeypatch, _YCRUNCHER_BINARIES)
+        for mode, name in (("SSE", "08-NHM ~ Ushio"), ("AVX2", "19-ZN2 ~ Kagari"), ("AVX512", "22-ZN4 ~ Kizuna")):
+            tab._stress_mode_combo.setCurrentIndex(tab._stress_mode_combo.findData(mode))
+            assert tab._runs_note.text() == f"y-cruncher will run {name}"
+            assert not tab._runs_note.isHidden()
+        tab._backend_combo.setCurrentText("stress-ng")
+        assert tab._runs_note.text() == ""
+        assert tab._runs_note.isHidden()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_form_says_why_no_binary_can_start(self, tmp_path, monkeypatch):
+        tab = _tab_with_ycruncher(tmp_path, monkeypatch, ("22-ZN4 ~ Kizuna",))
+        tab._stress_mode_combo.setCurrentIndex(tab._stress_mode_combo.findData("SSE"))
+        assert tab._runs_note.text().startswith(
+            "Cannot start: no y-cruncher binary for this CPU (AuthenticAMD) within SSE in "
+        )
+        assert not tab._runs_note.isHidden()
+        tab._stress_mode_combo.setCurrentIndex(tab._stress_mode_combo.findData("AVX512"))
+        assert tab._runs_note.text() == "y-cruncher will run 22-ZN4 ~ Kizuna"
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_program_that_is_not_installed_names_no_binary(self, monkeypatch):
+        from corecycler.engine.backends.ycruncher import YCruncherBackend
+
+        monkeypatch.setattr(YCruncherBackend, "is_available", lambda self: False)
+        tab = _tab()
+        tab._backend_combo.setCurrentText("y-cruncher")
+        assert tab._runs_note.text() == ""
+        assert tab._runs_note.isHidden()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_profile_s_tests_are_shown_and_read_back_and_none_means_every_test(self):
+        from corecycler.engine.backends.ycruncher import ALL_TESTS, TEST_CHOICES
+
+        tab = _tab()
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=["BKT"])) == ()
+        assert tab.get_profile().tests == ["BKT"]
+        assert tab._tests_combo.currentText() == "BKT only"
+        assert _offered(tab) == [name for name, _ in TEST_CHOICES]
+        assert tab.set_profile(TestProfile(backend="y-cruncher")) == ()
+        assert tab.get_profile().tests == list(ALL_TESTS)
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_profile_s_own_list_of_tests_is_kept_and_only_the_last_one_stays_offered(self):
+        from corecycler.engine.backends.ycruncher import TEST_CHOICES
+
+        tab = _tab()
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=["BKT", "N63"])) == ()
+        assert tab.get_profile().tests == ["BKT", "N63"]
+        assert tab._tests_combo.currentText() == "BKT, N63"
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=["VT3"])) == ()
+        assert _offered(tab) == [*(name for name, _ in TEST_CHOICES), "VT3"]
+        assert tab.get_profile().tests == ["VT3"]
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_profile_naming_every_test_in_its_own_order_keeps_that_order(self):
+        from corecycler.engine.backends.ycruncher import ALL_TESTS
+
+        own = list(reversed(ALL_TESTS))
+        tab = _tab()
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=own)) == ()
+        assert tab.get_profile().tests == own
+
+    @pytest.mark.req("YC.ceiling")
+    def test_a_program_with_one_choice_of_tests_still_shows_it(self, monkeypatch):
+        from corecycler.engine.backends.ycruncher import YCruncherBackend
+
+        monkeypatch.setattr(YCruncherBackend, "test_choices", lambda self: (("Only BKT", ("BKT",)),))
+        tab = _tab()
+        tab._backend_combo.setCurrentText("y-cruncher")
+        assert not tab._tests_box.isHidden()
+        assert tab.get_profile().tests == ["BKT"]
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_form_names_no_binary_while_no_instruction_set_is_chosen(self, tmp_path, monkeypatch):
+        tab = _tab_with_ycruncher(tmp_path, monkeypatch, _YCRUNCHER_BINARIES)
+        tab._stress_mode_combo.blockSignals(True)
+        tab._stress_mode_combo.clear()
+        tab._stress_mode_combo.blockSignals(False)
+        tab._show_what_runs()
+        assert tab._runs_note.text() == ""
+        assert tab._runs_note.isHidden()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_an_installed_program_whose_settings_name_what_runs_shows_no_note(self, monkeypatch):
+        from corecycler.engine.backends.stress_ng import StressNgBackend
+
+        monkeypatch.setattr(StressNgBackend, "is_available", lambda self: True)
+        tab = _tab()
+        tab._backend_combo.setCurrentText("stress-ng")
+        assert tab._runs_note.text() == ""
+        assert tab._runs_note.isHidden()
+
+    @pytest.mark.req("YC.ceiling")
+    def test_the_tests_row_and_the_note_sit_in_their_own_rows_of_the_program_group_flush_with_the_rows_above(self):
+        from PySide6.QtCore import QMargins
+
+        tab = _tab()
+        program = tab._tests_box.parentWidget().layout()
+        assert program.getItemPosition(program.indexOf(tab._mode_box)) == (1, 0, 1, 2)
+        assert tab._mode_box.layout().contentsMargins() == QMargins(0, 0, 0, 0)
+        assert program.getItemPosition(program.indexOf(tab._tests_box)) == (4, 0, 1, 2)
+        assert program.getItemPosition(program.indexOf(tab._runs_note)) == (5, 1, 1, 1)
+        assert tab._tests_box.layout().contentsMargins() == QMargins(0, 0, 0, 0)
+
+    @pytest.mark.req("UI5.tjmax", "YC.ceiling")
+    def test_no_two_settings_of_a_group_share_a_cell_of_its_grid(self):
+        from PySide6.QtWidgets import QGridLayout
+
+        tab = _tab()
+        for grid in tab.findChildren(QGridLayout):
+            held = [grid.getItemPosition(index) for index in range(grid.count())]
+            cells = [
+                (row + down, column + across)
+                for row, column, rows, columns in held
+                for down in range(rows)
+                for across in range(columns)
+            ]
+            assert len(cells) == len(set(cells)), f"{grid.parentWidget().objectName() or grid}: {sorted(cells)}"
+
+    @pytest.mark.req("YC.ceiling")
+    @pytest.mark.parametrize(
+        ("backend", "tests"), [("y-cruncher", ["XYZ"]), ("y-cruncher", ["BKT", "XYZ"]), ("mprime", ["BKT"])]
+    )
+    def test_a_profile_naming_a_test_its_program_lacks_is_refused_and_the_form_stays(self, backend, tests):
+        tab = _tab()
+        before = tab.get_profile()
+        changed = tab.set_profile(TestProfile(backend=backend, tests=tests))
+        assert [line.split(":")[0] for line in changed] == ["Tests"]
+        assert changed[0].startswith(f"Tests: the profile has {tests!r}, the form would show ")
+        assert tab.get_profile() == before
 
     def test_the_fft_size_shows_only_for_a_program_that_has_one(self):
         tab = _tab()
@@ -214,6 +465,20 @@ class TestRoundTrip:
 
 class TestRefusedProfile:
     @pytest.mark.req("T23.config.load")
+    def test_no_ticked_core_stays_none_through_a_refused_profile_and_through_a_saved_one(self):
+        from corecycler.config.settings import TestProfile
+
+        tab = _tab()
+        for box in tab._core_boxes.values():
+            box.setChecked(False)
+        none_ticked = tab.get_profile()
+        assert tab.set_profile(TestProfile(cycle_count=0)) != ()
+        assert tab.get_profile() == none_ticked
+        assert tab.set_profile(TestProfile()) == ()
+        assert tab.set_profile(none_ticked) == ()
+        assert tab.get_profile().cores_to_test == []
+
+    @pytest.mark.req("T23.config.load")
     def test_a_profile_the_form_cannot_show_exactly_is_refused_and_the_form_keeps_its_values(self):
         from corecycler.config.settings import TestProfile
 
@@ -226,6 +491,74 @@ class TestRefusedProfile:
             "Temperature limit: the profile has 40.0, the form would show 50.0",
         )
         assert tab.get_profile() == before
+
+    @pytest.mark.req("T23.config.load")
+    @pytest.mark.parametrize(
+        ("name", "label", "value"),
+        [
+            ("backend", "Program", "gone"),
+            ("fft_min", "Smallest FFT", "4"),
+            ("threads", "Threads per core", None),
+            ("seconds_per_core", "Time per core", 10**12),
+            ("stop_on_error", "Stop at the first error", "yes"),
+            ("cores_to_test", "Cores to test", 5),
+            ("max_temperature", "Temperature limit", "95"),
+            ("idle_between_cores", "Pause between cores", float("nan")),
+            ("idle_stability_test", "Idle watch after each core", float("inf")),
+        ],
+    )
+    def test_a_value_no_field_takes_is_named_and_the_form_keeps_its_values(self, name, label, value):
+        from corecycler.config.settings import TestProfile
+        from corecycler.gui.config_tab import CUSTOM_NAME
+
+        tab = _tab()
+        assert tab.set_profile(TestProfile(max_temperature=80.0)) == ()
+        before = tab.get_profile()
+        given = {"seconds_per_core": 90, "cycle_count": 3, "max_temperature": 70.0, name: value}
+        assert tab.set_profile(TestProfile(**given)) == (f"{label}: the form cannot take {value!r}",)
+        assert tab.get_profile() == before
+        assert tab._preset.currentText() != CUSTOM_NAME
+        tab._time_spin.setValue(61)
+        assert tab._preset.currentText() == CUSTOM_NAME
+
+    @pytest.mark.req("T23.config.load")
+    def test_a_broken_value_is_named_and_not_the_other_program_the_profile_is_for(self):
+        from corecycler.config.settings import TestProfile
+
+        tab = _tab()
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=["BKT"])) == ()
+        given = TestProfile(backend="mprime", idle_between_cores=float("nan"))
+        assert tab.set_profile(given) == ("Pause between cores: the form cannot take nan",)
+        assert (tab.get_profile().backend, tab.get_profile().tests) == ("y-cruncher", ["BKT"])
+
+    @pytest.mark.req("T23.config.load")
+    def test_a_value_that_fits_only_without_an_earlier_one_is_the_one_named(self, monkeypatch):
+        from corecycler.config.settings import TestProfile
+
+        tab = _tab()
+        assert tab.set_profile(TestProfile(backend="y-cruncher", tests=["BKT"])) == ()
+        compare = tab._show_and_compare
+
+        def never_both(profile):
+            if (profile.cycle_count, profile.max_temperature) == (3, 80.0):
+                raise ValueError
+            return compare(profile)
+
+        monkeypatch.setattr(tab, "_show_and_compare", never_both)
+        given = TestProfile(cycle_count=3, max_temperature=80.0)
+        assert tab.set_profile(given) == ("Temperature limit: the form cannot take 80.0",)
+
+    @pytest.mark.req("T23.config.load")
+    def test_cores_named_in_any_order_and_every_core_named_one_by_one_are_what_the_form_shows(self):
+        from corecycler.config.settings import TestProfile
+
+        tab = _tab()
+        every = sorted(tab._core_boxes)
+        assert len(every) > 2
+        assert tab.set_profile(TestProfile(cores_to_test=[every[1], every[0]])) == ()
+        assert tab.get_profile().cores_to_test == every[:2]
+        assert tab.set_profile(TestProfile(cores_to_test=every[::-1])) == ()
+        assert tab.get_profile().cores_to_test is None
 
     @pytest.mark.req("T23.config.load")
     def test_a_profile_the_form_shows_exactly_is_applied_with_nothing_refused(self):
@@ -305,29 +638,30 @@ class TestUnreadCores:
 
 
 class TestRetestFailed:
-    def test_failed_cores_enable_button_and_tick_only_them(self):
+    def test_cores_that_did_not_pass_enable_the_button_and_it_ticks_only_them(self):
         tab = _tab()
-        tab.set_failed_cores([3, 1])
-        assert tab._retest_failed_btn.isEnabled()
-        assert tab._retest_failed_btn.text() == "Retest only the 2 failed cores"
-        tab._on_retest_failed()
+        tab.set_cores_to_retest([3, 1])
+        assert tab._retest_btn.isEnabled()
+        assert tab._retest_btn.text() == "Retest only the 2 cores that did not pass"
+        tab._retest_btn.click()
         assert tab.get_profile().cores_to_test == [1, 3]
-        tab.set_failed_cores([4])
-        assert tab._retest_failed_btn.text() == "Retest only the 1 failed core"
+        tab.set_cores_to_retest([4])
+        assert tab._retest_btn.text() == "Retest only the 1 core that did not pass"
 
-    def test_no_failed_cores_disables_button(self):
+    def test_a_run_whose_every_core_passed_disables_the_button(self):
         tab = _tab()
-        tab.set_failed_cores([])
-        assert not tab._retest_failed_btn.isEnabled()
-        assert tab._retest_failed_btn.text() == "Retest only the failed cores"
-        tab._on_retest_failed()
-        assert tab.get_profile().cores_to_test is None
+        tab.set_cores_to_retest([2])
+        tab.set_cores_to_retest([])
+        assert not tab._retest_btn.isEnabled()
+        assert tab._retest_btn.text() == "Retest only the cores that did not pass"
 
 
 CONFIG_CONTROLS = {
     "_preset": "sets Time per core, Rounds, Changing load, Idle watch and Pause between cores to the preset's values",
     "_backend_combo": "offers only the program's instruction sets and shows FFT size only where the program has one",
-    "_stress_mode_combo": "read by Start as the instruction set",
+    "_stress_mode_combo": "read by Start as the instruction set; names the binary a program picks by it;"
+    " shown only for a program that lets it be chosen",
+    "_tests_combo": "read by Start as the program's own tests to run; shown only where the program has its own",
     "_threads_spin": "read by Start as the threads per core",
     "_fft_combo": "shows Smallest and Largest FFT only for Your own range",
     "_fft_min_spin": "raises Largest FFT to match when it goes above it",
@@ -339,7 +673,7 @@ CONFIG_CONTROLS = {
     "_max_temp_spin": "read by Start as the temperature limit",
     "_variable_load": "the preset follows the values",
     "_stop_on_error": "read by Start as stop at the first error",
-    "_retest_failed_btn": "ticks only the cores the last run failed",
+    "_retest_btn": "ticks only the cores that did not pass in the last run",
 }
 CORE_BOX = "read by Start as a core to test"
 
@@ -391,9 +725,9 @@ CONNECTED = {
         lambda t: t._variable_load.setChecked(True),
         lambda t: t._preset.currentData() == "CUSTOM",
     ),
-    "_retest_failed_btn": (
+    "_retest_btn": (
         "clicked",
-        lambda t: (t.set_failed_cores([2]), t._retest_failed_btn.click()),
+        lambda t: (t.set_cores_to_retest([2]), t._retest_btn.click()),
         lambda t: [core for core, box in t._core_boxes.items() if box.isChecked()] == [2],
     ),
 }
@@ -409,6 +743,10 @@ def _fft_box_through_two_programs(tab):
 
 READ_AT_START = {
     "_stress_mode_combo": (lambda t: t._stress_mode_combo.setCurrentIndex(1), lambda p: p.stress_mode != "SSE"),
+    "_tests_combo": (
+        lambda t: (t._backend_combo.setCurrentText("y-cruncher"), t._tests_combo.setCurrentIndex(2)),
+        lambda p: p.tests == ["BKT"],
+    ),
     "_threads_spin": (_value_to("_threads_spin", 2), lambda p: p.threads == 2),
     "_max_temp_spin": (_value_to("_max_temp_spin", 80.0), lambda p: p.max_temperature == 80.0),
     "_stop_on_error": (lambda t: t._stop_on_error.setChecked(True), lambda p: p.stop_on_error is True),

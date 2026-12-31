@@ -34,7 +34,6 @@ HELD_STATUSES = frozenset({"running", "paused"})
 
 class PauseReason(StrEnum):
     USER = "user"
-    RESUMING = "resuming"
     APPARATUS = "apparatus"
     SMU_WRITE = "smu_write"
     SMU_READ = "smu_read"
@@ -46,6 +45,7 @@ class PauseReason(StrEnum):
     START_FAILURES = "start_failures"
     INTERNAL = "internal"
     OUTSIDE_WRITE = "outside_write"
+    RESUMING = "resuming"
     HELD_KNOB = "held_knob"
     SETUP_CHANGED = "setup_changed"
     KERNEL_LOG_UNREAD = "kernel_log_unread"
@@ -77,6 +77,7 @@ class Group(StrEnum):
     THERMAL = "thermal"
     ENVIRONMENT = "environment"
     APPARATUS = "apparatus"
+    SUSPECT = "suspect"
     SLEPT = "slept"
 
 
@@ -93,6 +94,7 @@ class Stage(StrEnum):
     FINALIZE = "finalize"
 
 
+ONE_CORE_STAGES = frozenset({Stage.SEARCH, Stage.LIVE1})
 ALLCORE = frozenset({Stage.STEADY, Stage.TRANSIENT, Stage.TIGHTEN, Stage.ENDURANCE, Stage.SOAK})
 
 
@@ -112,6 +114,27 @@ TRANSIENT_CYCLE = (Load.BURST, Load.WARM, Load.BURST, Load.IDLE)
 ENDURANCE_CYCLE = (Load.HOT, Load.BURST, Load.WARM, Load.BURST, Load.IDLE)
 ROUND_CYCLE = (Load.HOT, *TRANSIENT_CYCLE)
 STAGE_LOADS = frozenset(load.value for load in (*TRANSIENT_CYCLE, *ENDURANCE_CYCLE) if load is not Load.HOT)
+
+Bands = tuple[tuple[str, tuple[int, int, int]], ...]
+Strikes = tuple[tuple[str, tuple[tuple[int, int], ...]], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Bound:
+    value: int
+    test: int
+    stage: str
+
+
+@dataclass(frozen=True, slots=True)
+class Split:
+    co: tuple[tuple[int, int], ...]
+    limits: tuple[tuple[int, int], ...]
+    bounds: tuple[tuple[int, Bound], ...]
+    past: tuple[int, ...]
+    shaper: Bands
+    binding: tuple[int, ...]
+    gap: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +329,7 @@ class Flow:
     one_off: tuple[Stage, tuple[tuple[int, int], ...]] | None = None
     carried: bool = False
     unreplayed: tuple[Stage, ...] = ()
+    split_of: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +353,10 @@ class SessionState:
     failed_vectors: tuple[tuple[tuple[int, int], ...], ...] = ()
     cleared_vectors: tuple[tuple[tuple[int, int], ...], ...] = ()
     clearable_vector: tuple[tuple[int, int], ...] | None = None
+    clearable_passes: int = 0
+    shaper: Bands = ()
+    strikes: Strikes = ()
+    software: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         problems = list(_state_problems(self))
@@ -387,6 +415,7 @@ class Report:
     speeds: tuple[tuple[str, float, bool], ...] = ()
     output: str = ""
     program_faults: ProgramFaults | None = None
+    suspect: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +424,13 @@ class Start:
     session_id: int
     seed: int
     acknowledged: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StartBoth:
+    parent_id: int
+    session_id: int
+    seed: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,16 +454,19 @@ class Resume:
     reengage: bool = False
     child_id: int | None = None
     abort: bool = False
+    take_back: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ValidateProfile:
     session_id: int
+    acknowledged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ContinueOnSetup:
     child_id: int
+    acknowledged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,21 +488,28 @@ class WorkerReported:
 
 @dataclass(frozen=True, slots=True)
 class CrashEvidenceRead:
+    asked: Resume
     dirty_end: bool
     same_boot: bool
     was_running: bool
     stale_db: bool = False
     other_session_wrote: bool = False
+    no_failure: bool = False
     shared_uncorrected: bool = False
-    suspects: tuple[int, ...] = ()
+    suspects: tuple[tuple[int, int], ...] = ()
+    died_at: tuple[tuple[int, int], ...] = ()
     evidence: tuple[Evidence, ...] = ()
     kernel_problem: str | None = None
+    log_due: bool = False
     end_unread: str | None = None
     co_now: tuple[tuple[int, int | None], ...] = ()
-    last_written: tuple[tuple[int, int], ...] = ()
+    expected: tuple[tuple[int, int | None], ...] = ()
     marked_now: bool = False
-    child_id: int | None = None
     program_faults: tuple[str, ...] = ()
+    in_flight: tuple[TestSpec, Report | None] | None = None
+    unowned_at_death: tuple[int, ...] = ()
+    theirs: tuple[Evidence, ...] = ()
+    booted: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +518,7 @@ class KernelLogRead:
     evidence: tuple[Evidence, ...] = ()
     problem: str | None = None
     program_faults: tuple[str, ...] = ()
+    theirs: tuple[Evidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,9 +529,27 @@ class SmuRefused:
 
 
 @dataclass(frozen=True, slots=True)
+class CoNotHeld:
+    token: int
+    reason: PauseReason
+    detail: str
+    cores: tuple[int, ...]
+    evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ShaperRefused:
+    cause: str
+
+
+@dataclass(frozen=True, slots=True)
 class DatabaseFailed:
+    """`asked` names the resume whose read of what the last boot left it was that failed."""
+
     error: str
     first: bool = False
+    unstored: bool = False
+    asked: Resume | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +559,7 @@ class InternalError:
 
 Event = (
     Start
+    | StartBoth
     | PauseRequest
     | Abort
     | Close
@@ -506,6 +572,8 @@ Event = (
     | CrashEvidenceRead
     | KernelLogRead
     | SmuRefused
+    | CoNotHeld
+    | ShaperRefused
     | DatabaseFailed
     | InternalError
 )
@@ -528,6 +596,10 @@ class Stored:
     failed_vectors: tuple[tuple[tuple[int, int], ...], ...] = ()
     cleared_vectors: tuple[tuple[tuple[int, int], ...], ...] = ()
     clearable_vector: tuple[tuple[int, int], ...] | None = None
+    clearable_passes: int = 0
+    shaper: Bands = ()
+    strikes: Strikes = ()
+    software: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +608,7 @@ class World:
     preflight_refusal: str | None = None
     preflight_warnings: tuple[str, ...] = ()
     resident: tuple[tuple[int, int | None], ...] = ()
+    stood: tuple[tuple[int, int | None], ...] = ()
     gap_grew: bool = False
     power: tuple[tuple[str, str], ...] = ()
     setup: tuple[tuple[str, str], ...] = ()
@@ -557,9 +630,16 @@ class World:
     proven: tuple[tuple[int, tuple[int, ...]], ...] = ()
     completed: tuple[Stored, ...] = ()
     completed_unread: str | None = None
+    split: Split | str | None = None
+    outside: tuple[tuple[int, int, int], ...] = ()
 
     def resident_of(self, core: int) -> int | None:
         return dict(self.resident).get(core)
+
+    def expected(self) -> dict[int, int | None]:
+        """What each core reads unless another program wrote it: what this driver last wrote, also what a sleep has
+        made it write again, else what stood there when it took the session up."""
+        return {**dict(self.stood), **dict(self.resident)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,9 +649,16 @@ class WriteCO:
 
 
 @dataclass(frozen=True, slots=True)
+class WriteShaper:
+    bands: Bands
+
+
+@dataclass(frozen=True, slots=True)
 class RevertAll:
     values: tuple[tuple[int, int], ...]
     journal: bool = True
+    asked: bool = False
+    shaper: Bands = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,8 +674,13 @@ class AwaitWorker:
 
 @dataclass(frozen=True, slots=True)
 class Commit:
+    """`opens` is the test the stored state holds in flight, its token and spec: its row is stored with that state or
+    neither is, so the last row of a session is always the row of the test its state holds."""
+
     stored: Stored
     first: bool = False
+    parent: int | None = None
+    opens: tuple[int, TestSpec] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -627,8 +719,7 @@ class MarkSurvived:
 
 @dataclass(frozen=True, slots=True)
 class ReadCrashEvidence:
-    session_id: int
-    child_id: int | None = None
+    asked: Resume
 
 
 @dataclass(frozen=True, slots=True)
@@ -650,6 +741,7 @@ class CloseDb:
 Effect = (
     MarkSurvived
     | WriteCO
+    | WriteShaper
     | RevertAll
     | StopWorker
     | AwaitWorker

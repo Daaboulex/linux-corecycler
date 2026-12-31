@@ -42,6 +42,15 @@ def _settle_walk(rec: CoreRecord) -> CoreRecord:
     return _prove_at(rec, rec.best if rec.best is not None else 0)
 
 
+def ruled_out(rec: CoreRecord, value: int) -> CoreRecord:
+    """The record once `value` failed on its core: the fail bound is the mildest value that failed, and neither the best
+    pass nor the reclaim floor stays at or past it to go back to."""
+    fb = value if rec.fb is None else max(rec.fb, value)
+    best = rec.best if rec.best is not None and rec.best > fb else None
+    floor = rec.reclaim_floor if rec.reclaim_floor is not None and rec.reclaim_floor > fb else None
+    return replace(rec, fb=fb, best=best, reclaim_floor=floor)
+
+
 def _reclaimed(rec: CoreRecord) -> CoreRecord:
     return replace(rec, phase=Phase.PROVEN, value=rec.reclaim_floor, count=0, skipped=None, reclaim_floor=None)
 
@@ -80,7 +89,7 @@ def on_fail(rec: CoreRecord, cfg: MachineConfig, klass: Klass, seconds: float) -
         return CoreStep(rec, stock_unstable=True)
     first_value = rec.phase in (Phase.COARSE, Phase.FINE) and rec.walk_tests == 0
     if rec.phase in (Phase.COARSE, Phase.FINE):
-        rec = replace(rec, fb=v, walk_seconds=rec.walk_seconds + seconds, walk_tests=rec.walk_tests + 1)
+        rec = replace(ruled_out(rec, v), walk_seconds=rec.walk_seconds + seconds, walk_tests=rec.walk_tests + 1)
         if rec.best is not None:
             if rec.phase is Phase.COARSE and not _over_budget(rec, cfg):
                 nxt = rec.best - cfg.fine_step
@@ -90,40 +99,55 @@ def on_fail(rec: CoreRecord, cfg: MachineConfig, klass: Klass, seconds: float) -
         if rec.start != 0 and not _over_budget(rec, cfg):
             restarted = resolve_start(replace(rec, phase=Phase.NOT_STARTED, start=0), cfg)
             return CoreStep(restarted, first_value=first_value)
-        if rec.phase is Phase.COARSE and not _over_budget(rec, cfg) and rec.inside(-cfg.fine_step, cfg.max_offset):
+        if not _over_budget(rec, cfg) and rec.inside(-cfg.fine_step, cfg.max_offset):
             return CoreStep(replace(rec, phase=Phase.FINE, value=-cfg.fine_step), first_value=first_value)
         return CoreStep(_prove_at(rec, 0), first_value=first_value)
-    if rec.reclaim_floor is not None:
-        return CoreStep(_reclaimed(replace(rec, fb=v)))
-    return CoreStep(_prove_at(replace(rec, fb=v), min(0, v + cfg.fine_step)))
+    failed = ruled_out(rec, v)
+    if failed.reclaim_floor is not None:
+        return CoreStep(_reclaimed(failed))
+    return CoreStep(_prove_at(failed, min(0, v + cfg.fine_step)))
 
 
 def on_crash(rec: CoreRecord, cfg: MachineConfig) -> CoreStep:
     v = rec.value
     if v == 0:
         return CoreStep(rec, stock_unstable=True)
-    backed = replace(rec, fb=v, crash_count=rec.crash_count + 1, skipped=v)
-    if rec.reclaim_floor is not None:
+    backed = replace(ruled_out(rec, v), crash_count=rec.crash_count + 1, skipped=v)
+    if backed.reclaim_floor is not None:
         return CoreStep(_reclaimed(backed))
-    landing = min(0, v + CRASH_STEPS * cfg.fine_step)
-    if landing == 0 and backed.inside(-cfg.fine_step, cfg.max_offset):
-        return CoreStep(replace(_prove_at(backed, -cfg.fine_step), reclaim_floor=0))
-    return CoreStep(_prove_at(backed, landing))
+    return CoreStep(landing(backed, v, cfg))
 
 
-def back_off_in_place(rec: CoreRecord, cfg: MachineConfig, steps: int) -> CoreRecord:
-    if rec.value == 0:
+def crashed_at(rec: CoreRecord, value: int, cfg: MachineConfig) -> CoreRecord:
+    """The record once the machine died with `value` on the core, which may have moved on since: it lands above that
+    value, or stays where it stands when that is milder."""
+    landed = on_crash(replace(rec, value=value), cfg).record
+    if rec.phase is Phase.NOT_STARTED or landed.value >= rec.value:
+        return landed
+    return replace(ruled_out(rec, value), crash_count=rec.crash_count + 1)
+
+
+def landing(rec: CoreRecord, value: int, cfg: MachineConfig) -> CoreRecord:
+    landed = min(0, value + CRASH_STEPS * cfg.fine_step)
+    if landed == 0 and rec.inside(-cfg.fine_step, cfg.max_offset):
+        return replace(_prove_at(rec, -cfg.fine_step), reclaim_floor=0)
+    return _prove_at(rec, landed)
+
+
+def back_off_in_place(rec: CoreRecord, value: int, cfg: MachineConfig, steps: int) -> CoreRecord:
+    """The record once `value` failed outside the core's walk: `steps` above that value, or where the core stands when
+    that is milder."""
+    if value == 0:
         return rec
-    fb = rec.value if rec.fb is None or rec.value > rec.fb else rec.fb
-    return replace(rec, fb=fb, value=min(0, rec.value + steps * cfg.fine_step), count=0)
+    return replace(ruled_out(rec, value), value=max(rec.value, min(0, value + steps * cfg.fine_step)), count=0)
 
 
 def loosen(rec: CoreRecord, cfg: MachineConfig, steps: int = 1) -> CoreRecord:
     return replace(rec, value=min(0, rec.value + steps * cfg.fine_step), count=0)
 
 
-def begin_2t(rec: CoreRecord) -> CoreRecord:
-    return _prove_at(rec, rec.value)
+def prove_again(rec: CoreRecord) -> CoreRecord:
+    return _prove_at(rec, rec.value) if rec.phase in (Phase.PROVE, Phase.PROVEN) else rec
 
 
 def class_done(cores: tuple[CoreRecord, ...]) -> bool:

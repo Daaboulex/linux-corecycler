@@ -36,7 +36,7 @@ Read this before using the Curve Optimizer features. Full scope in [SECURITY.md]
 - **CO writes are volatile.** They live only in the CPU's runtime SMU state and reset on reboot. Your BIOS settings are never written.
 - **Two things write offsets.** The Curve-Tuner tab, which also writes the Curve Shaper as `corecycler shaper --set` does, and the tuner driver, `python -m corecycler.tuner.live_hw`, which writes only with `--write`; the Auto-Tuner tab and `corecycler tune`, `resume`, `validate`, `continue` and `restart` start it with that flag. Stress testing alone writes nothing. A tuner driver holds the CO writer lock for its whole run and the Curve-Tuner tab takes it for each write, so one driver runs at a time and the tab writes nothing while one runs. The driver is its own process: closing or crashing the GUI leaves a running session running.
 - **The Auto-Tuner is crash-safe.** See [Crash safety](docs/usage.md#crash-safety).
-- **Thermal protection.** A configurable temperature limit (default 95 C) stops the test. A manual run then ends. The Auto-Tuner cools down and retries the same offset, and fails closed when no temperature sensor is readable.
+- **Thermal protection.** A configurable temperature limit (default 95 C, never above the Tjmax of a model the tool knows) stops the test. A manual run then ends. The Auto-Tuner cools down and retries the same offset, and fails closed when no temperature sensor is readable.
 
 ## Installation
 
@@ -92,7 +92,8 @@ full guide -- manual tuning workflow, the Auto-Tuner, and reading results -- is 
 ## Documentation
 
 - [Installation](docs/installation.md) -- all distros, NixOS module options, backends, kernel modules.
-- [Hardware support](docs/hardware.md) -- per-generation Curve Optimizer / SMU support.
+- [Hardware support](docs/hardware.md) -- how cores are addressed, Curve Shaper, sensors.
+- [CPUs](docs/cpus.md) -- per-generation support, how each fact is known, Tjmax per model.
 - [Usage guide](docs/usage.md) -- presets, manual tuning, the Auto-Tuner, crash safety, reading results.
 - [Architecture](docs/architecture.md) -- source layout, driver sources.
 

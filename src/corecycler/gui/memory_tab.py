@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import signal
 import subprocess
+import threading
+from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO
 
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -26,14 +31,17 @@ from PySide6.QtWidgets import (
 )
 
 from corecycler.config import tools
+from corecycler.engine import detector as kernel
 from corecycler.engine import execution
 from corecycler.engine.backends.base import OutcomeKind
 from corecycler.engine.backends.stress_ng import StressNgBackend
 from corecycler.engine.backends.stressapptest import StressapptestBackend
-from corecycler.engine.heavy_test_lock import HeavyTestRefused, take_heavy_test_lock
+from corecycler.engine.heavy_test_lock import GUI_TOOL, HeavyTestRefused, take_heavy_test_lock
 from corecycler.engine.memory_budget import memory_budget
-from corecycler.gui.style import theme
-from corecycler.monitor.memory import DIMMInfo, SPD5118Reader, read_dimm_info
+from corecycler.engine.memory_faults import FaultWatch, Reported
+from corecycler.gui.style import wear
+from corecycler.gui.widgets import copyable, data_table, labelled, let_the_wheel_pass
+from corecycler.monitor.memory import DIMMInfo, SPD5118Reader, SPDTimingData, read_dimm_info
 from corecycler.smu.pmtable import compute_fclk_uclk_ratio
 
 if TYPE_CHECKING:
@@ -48,6 +56,7 @@ PASS = "PASS"
 FAIL = "FAIL"
 STOPPED = "Stopped"
 NO_VERDICT = "No verdict"
+SHOWN_OUTPUT_CHARS = 500
 
 
 def memory_verdict(tool: str, output: str, returncode: int) -> tuple[str, str]:
@@ -58,11 +67,29 @@ def memory_verdict(tool: str, output: str, returncode: int) -> tuple[str, str]:
         return FAIL, "\n".join(silicon)
     if findings:
         return NO_VERDICT, "\n".join(signal.text for signal in findings)
-    clean = "Status: PASS" in output if tool == "stressapptest" else returncode == 0
-    if clean:
-        return PASS, output
+    said_pass, shown = "Status: PASS" in output, output[-SHOWN_OUTPUT_CHARS:]
+    if returncode == 0 and (said_pass or tool != "stressapptest"):
+        return PASS, shown
     ended = f"killed by signal {-returncode}" if returncode < 0 else f"exit {returncode}"
-    return NO_VERDICT, f"{output}\n{tool} ended with {ended} and reported no result"
+    if said_pass:
+        return NO_VERDICT, f"{shown}\n{tool} reported PASS and then ended with {ended}"
+    return NO_VERDICT, f"{shown}\n{tool} ended with {ended} and reported no result"
+
+
+def with_kernel_report(verdict: str, said: str, reported: Reported, earlier: Reported) -> tuple[str, str]:
+    """The run's verdict after what the kernel reported while it ran: a hardware error it reported fails the run,
+    other trouble takes a pass away, and the error sources that were read are named last. What it reported earlier
+    is told and judges nothing. A run the user stopped tells only what the kernel reported."""
+    if reported.errors:
+        verdict = FAIL
+    elif reported.trouble and verdict == PASS:
+        verdict = NO_VERDICT
+    before = (f"before the run: {told}" for told in (*earlier.errors, *earlier.trouble))
+    told = (*reported.errors, *reported.trouble, *before)
+    if verdict == STOPPED:
+        return verdict, "\n".join(told)
+    watched = [f"Error sources: {'; '.join(reported.sources)}"] if reported.sources else []
+    return verdict, "\n".join((said, *told, *watched))
 
 
 def _dimm_temperature(address: str, temp: float | None) -> str:
@@ -79,16 +106,65 @@ def _dimm_summary(dimms: list[DIMMInfo]) -> str:
     return " ".join(part for part in (f"{len(dimms)} DIMMs | {total_gb} GB", types, speeds, ecc, ranks) if part)
 
 
-def _spd_unread(reader: SPD5118Reader) -> str:
-    if not reader.is_available():
-        return "no spd5118 sensor is loaded"
-    if not reader.eeprom_count:
-        return "the spd5118 sensors expose no EEPROM"
-    return "no SPD EEPROM could be read as DDR5"
+SPD_COLUMNS = ("DIMM", "Speed", "tCL", "tRCD", "tRP", "tRAS", "tRC", "tRFC1", "tRFCsb", "tWR", "Checksum")
 
 
-def _clock(name: str, mhz: float) -> tuple[str, str]:
-    return (f"{name}: {mhz:.0f} MHz", "") if mhz > 0 else (f"{name}: --", f"color: {theme.COLOR_MUTED};")
+def _spd_row(address: str, found: SPDTimingData | str) -> list[str]:
+    if isinstance(found, str):
+        return [address, f"unread: {found}"]
+    return [
+        address,
+        f"{found.freq_mt} MT/s",
+        *(str(clocks) for clocks in (found.tCL, found.tRCD, found.tRP, found.tRAS, found.tRC)),
+        f"{found.tRFC1_ns} ns",
+        f"{found.tRFCsb_ns} ns",
+        f"{found.tWR_ns:.0f} ns",
+        found.checksum,
+    ]
+
+
+def _show_read(label: QLabel, name: str, value: str | None, look: str = "") -> None:
+    """A reading after its name, or "--" in the muted color where there is none."""
+    label.setText(f"{name} {value or '--'}")
+    wear(label, look if value else "color: $COLOR_MUTED;")
+
+
+STOPPED_BY_USER = "was stopped by the user"
+
+
+def stress_command(tool: str, seconds: int) -> list[str] | str:
+    """The command of one memory stress run, sized by the live memory budget, or why nothing is launched."""
+    if tool == "stressapptest":
+        launch_minimum_mb = StressapptestBackend.minimum_memory_mb(os.cpu_count() or 1)
+    elif tool == "stress-ng --vm":
+        launch_minimum_mb = 0
+    else:
+        return f"Unknown tool: {tool}"
+    budget = memory_budget(1, launch_minimum_mb)
+    if not budget.fits:
+        return f"Not enough free memory for {tool}: {budget.describe()}"
+    megabytes = budget.per_instance_mb
+    if tool == "stressapptest":
+        return [tools.command_name("stressapptest"), "-W", "-M", str(megabytes), "-s", str(seconds)]
+    return [
+        tools.command_name("stress-ng"),
+        "--vm",
+        "1",
+        "--vm-bytes",
+        f"{megabytes}m",
+        "--verify",
+        "--timeout",
+        f"{seconds}s",
+    ]
+
+
+def _killed_what_was_left(group: int) -> bool:
+    """Whether the ended tool's own process group still held a process, which is killed."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class _StressWorker(QThread):
@@ -102,89 +178,89 @@ class _StressWorker(QThread):
         self._duration = duration_minutes
         self._lock = lock
         self._process: subprocess.Popen | None = None
-        self._stopped = False
+        self._stop = threading.Event()
 
     def run(self) -> None:
-        import contextlib
-        import os
-        import signal as sig
-
+        watch = FaultWatch()
+        reported = earlier = Reported()
         try:
-            seconds = self._duration * 60
-            window = seconds + 60  # equivalent-mutant: the grace past the tool's own timeout is a choice
-            if self._tool == "stressapptest":
-                budget = memory_budget(1, StressapptestBackend.minimum_memory_mb(os.cpu_count() or 1))
-                if not budget.fits:
-                    self.done.emit(NO_VERDICT, f"Not enough free memory for stressapptest: {budget.describe()}")
-                    return
-                cmd = [
-                    tools.command_name("stressapptest"),
-                    "-W",
-                    "-M",
-                    str(budget.per_instance_mb),
-                    "-s",
-                    str(seconds),
-                ]
-            elif self._tool == "stress-ng --vm":
-                cmd = [
-                    tools.command_name("stress-ng"),
-                    "--vm",
-                    "1",
-                    "--vm-bytes",
-                    "75%",
-                    "--verify",
-                    "--timeout",
-                    f"{seconds}s",
-                ]
-            else:
-                self.done.emit(NO_VERDICT, f"Unknown tool: {self._tool}")
-                return
-
-            if self._stopped:
-                self.done.emit(STOPPED, "")
-                return
-            self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                preexec_fn=execution.make_preexec(),
-            )
-            if self._stopped:
-                with contextlib.suppress(OSError, ProcessLookupError):
-                    os.killpg(os.getpgid(self._process.pid), sig.SIGKILL)
-            overran = False
-            try:
-                stdout, stderr = self._process.communicate(timeout=window)
-            except subprocess.TimeoutExpired:
-                overran = True
-                with contextlib.suppress(OSError, ProcessLookupError):
-                    os.killpg(os.getpgid(self._process.pid), sig.SIGKILL)
-                stdout, stderr = self._process.communicate()
-
-            output = stdout + stderr
-            if self._stopped:
-                self.done.emit(STOPPED, output)
-            elif overran:
-                self.done.emit(NO_VERDICT, f"{self._tool} did not stop within {window} s and was killed")
-            else:
-                self.done.emit(*memory_verdict(self._tool, output, self._process.returncode))
+            watch.start()
+            with kernel.hand_run_mce_poll(log.info, self._stop.wait) as gaps:
+                earlier = watch.so_far()
+                seconds = self._duration * 60
+                cmd = stress_command(self._tool, seconds)
+                if isinstance(cmd, str):
+                    verdict, said = NO_VERDICT, cmd
+                elif self._stop.is_set():
+                    verdict, said = STOPPED, ""
+                else:
+                    verdict, said = self._run_tool(cmd, seconds)
+                    if verdict != FAIL and self._stop.wait(kernel.mce_settle_s()) and verdict == PASS:
+                        verdict = STOPPED
+                    reported = watch.ended()
+                    reported = replace(reported, sources=(*reported.sources, *gaps))
+            self.done.emit(*with_kernel_report(verdict, said, reported, earlier))
         except Exception as e:
-            self.done.emit(NO_VERDICT, str(e))
+            self.done.emit(*with_kernel_report(NO_VERDICT, str(e), reported, earlier))
         finally:
+            watch.close()
             self._lock.close()
 
+    def _run_tool(self, cmd: list[str], seconds: int) -> tuple[str, str]:
+        """The verdict of one run of the tool, from its own output and how it ended, and the text that says why."""
+        import contextlib
+
+        window = seconds + 60
+        self._process = execution.launch(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if self._stop.is_set():
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
+        overran = False
+        started = monotonic()
+        try:
+            stdout, stderr = self._process.communicate(timeout=window)
+        except subprocess.TimeoutExpired:
+            overran = True
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
+            stdout, stderr = self._process.communicate()
+
+        ran = monotonic() - started
+        left = _killed_what_was_left(self._process.pid)
+        output = stdout + stderr
+        verdict, said = memory_verdict(self._tool, output, self._process.returncode)
+        output = output[-SHOWN_OUTPUT_CHARS:]
+        if self._stop.is_set():
+            cut_short = STOPPED_BY_USER
+        elif overran:
+            cut_short = f"did not stop within {window} s and was killed"
+        else:
+            cut_short = ""
+        if cut_short and verdict == FAIL:
+            return FAIL, f"{said}\n{self._tool} {cut_short}"
+        if cut_short == STOPPED_BY_USER:
+            return STOPPED, output
+        if overran:
+            return NO_VERDICT, f"{output}\n{self._tool} {cut_short}"
+        if verdict == PASS and ran < seconds:
+            return NO_VERDICT, f"{output}\n{self._tool} ended after {int(ran)} s of the {seconds} s asked"
+        if verdict == PASS and left:
+            return NO_VERDICT, f"{output}\n{self._tool} ended and left processes running, which were killed"
+        return verdict, said
+
     def stop(self) -> None:
-        self._stopped = True
+        self._stop.set()
         proc = self._process
         if proc is None or proc.poll() is not None:
             return
         import contextlib
-        import os
-        import signal as sig
 
         with contextlib.suppress(OSError, ProcessLookupError):
-            os.killpg(os.getpgid(proc.pid), sig.SIGKILL)
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+
+
+SPD_TITLE = "SPD timings: JEDEC base profile (DDR5)"
+SPD_TELLS = "Base timings decoded from SPD. Active timings unknown."
 
 
 class MemoryTab(QWidget):
@@ -208,7 +284,7 @@ class MemoryTab(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
-        self._mc_group = QGroupBox("Memory Controller (PM Table)")
+        self._mc_group = QGroupBox("Memory controller (PM table)")
         mc_layout = QVBoxLayout(self._mc_group)
 
         clk_row = QHBoxLayout()
@@ -238,11 +314,11 @@ class MemoryTab(QWidget):
         mc_layout.addLayout(volt_row)
 
         self._cal_label = QLabel("")
-        self._cal_label.setStyleSheet(f"color: {theme.COLOR_MUTED}; font: 9px monospace;")
+        wear(self._cal_label, "color: $COLOR_MUTED; font: 9px monospace;")
         mc_layout.addWidget(self._cal_label)
 
-        self._mc_missing_label = QLabel("Requires ryzen_smu driver")
-        self._mc_missing_label.setStyleSheet(f"color: {theme.COLOR_MUTED}; font: 10px monospace; padding: 8px;")
+        self._mc_missing_label = QLabel("Needs the ryzen_smu driver")
+        wear(self._mc_missing_label, "color: $COLOR_MUTED; font: 10px monospace; padding: 8px;")
         self._mc_missing_label.setVisible(False)
         mc_layout.addWidget(self._mc_missing_label)
 
@@ -258,42 +334,42 @@ class MemoryTab(QWidget):
 
         layout.addWidget(self._mc_group)
 
-        self._spd_group = QGroupBox("SPD Timings — JEDEC Base Profile (DDR5)")
-        self._spd_group.setToolTip(
-            "JEDEC base profile timings from SPD EEPROM. XMP/EXPO overclocking profiles are not stored in SPD."
-        )
+        self._spd_group = QGroupBox(SPD_TITLE)
+        self._spd_group.setToolTip(SPD_TELLS)
+        self._spd_group.setAccessibleDescription(SPD_TELLS)
         spd_layout = QVBoxLayout(self._spd_group)
-        self._primary_label = QLabel("Primary: --")
-        self._primary_label.setFont(QFont("monospace", 10))
-        self._secondary_label = QLabel("Secondary: --")
-        self._secondary_label.setFont(QFont("monospace", 10))
-        self._spd_unavailable_label = QLabel("")
-        self._spd_unavailable_label.setStyleSheet(f"color: {theme.COLOR_MUTED}; font: 10px monospace; padding: 4px;")
-        self._spd_unavailable_label.setVisible(False)
-        spd_layout.addWidget(self._primary_label)
-        spd_layout.addWidget(self._secondary_label)
+        self._spd_table = data_table(SPD_TITLE, SPD_COLUMNS)
+        self._spd_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._spd_table.verticalHeader().hide()
+        self._spd_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._spd_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self._spd_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._spd_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._spd_table.setFont(QFont("monospace", 10))
+        self._spd_unavailable_label = QLabel("No SPD timings: no spd5118 sensor is loaded")
+        wear(self._spd_unavailable_label, "color: $COLOR_MUTED; font: 10px monospace; padding: 4px;")
+        spd_layout.addWidget(self._spd_table)
         spd_layout.addWidget(self._spd_unavailable_label)
         layout.addWidget(self._spd_group)
 
-        self._summary_label = QLabel("Loading DIMM information...")
+        self._summary_label = copyable("Loading DIMM information...")
         self._summary_label.setFont(QFont("monospace", 11, QFont.Weight.Bold))
         self._summary_label.setWordWrap(True)
         layout.addWidget(self._summary_label)
 
-        self._deps_label = QLabel("")
-        self._deps_label.setStyleSheet(f"color: {theme.COLOR_MUTED}; font: 9px monospace;")
+        self._deps_label = copyable("")
+        wear(self._deps_label, "color: $COLOR_MUTED; font: 9px monospace;")
         self._deps_label.setWordWrap(True)
         layout.addWidget(self._deps_label)
 
-        self._temp_group = QGroupBox("DIMM Temperatures (SPD5118)")
+        self._temp_group = QGroupBox("DIMM temperatures (SPD5118)")
         QHBoxLayout(self._temp_group)
         self._temp_labels: list[QLabel] = []
         self._temp_group.setVisible(False)
         layout.addWidget(self._temp_group)
 
-        self._dimm_table = QTableWidget()
-        self._dimm_table.setColumnCount(12)
-        self._dimm_table.setHorizontalHeaderLabels(
+        self._dimm_table = data_table(
+            "Memory modules",
             [
                 "Slot",
                 "Size",
@@ -307,7 +383,7 @@ class MemoryTab(QWidget):
                 "Form",
                 "SPD Rated V",
                 "Width",
-            ]
+            ],
         )
         header = self._dimm_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -317,20 +393,22 @@ class MemoryTab(QWidget):
 
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self._load_dimm_info)
-        layout.addWidget(refresh_btn)
+        layout.addWidget(refresh_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        stress_group = QGroupBox("Memory Stress Test")
+        stress_group = QGroupBox("Memory stress test")
         stress_layout = QHBoxLayout(stress_group)
 
-        stress_layout.addWidget(QLabel("Duration:"))
         self._stress_duration = QSpinBox()
+        let_the_wheel_pass(self._stress_duration)
+        stress_layout.addWidget(labelled("Duration:", self._stress_duration))
         self._stress_duration.setRange(1, 60)
         self._stress_duration.setValue(5)
         self._stress_duration.setSuffix(" min")
         stress_layout.addWidget(self._stress_duration)
 
-        stress_layout.addWidget(QLabel("Tool:"))
         self._stress_tool = QComboBox()
+        let_the_wheel_pass(self._stress_tool)
+        stress_layout.addWidget(labelled("Tool:", self._stress_tool))
         self._refill_tools()
         stress_layout.addWidget(self._stress_tool)
 
@@ -340,15 +418,15 @@ class MemoryTab(QWidget):
 
         self._stop_btn = QPushButton("Stop")
         self._stop_btn.setEnabled(False)
-        self._stop_btn.setStyleSheet(
-            f"QPushButton {{ background: {theme.BTN_RED}; color: white; padding: 4px 10px; "
-            f"border-radius: 3px; }} QPushButton:disabled {{ background: {theme.COLOR_MUTED_DARKER}; "
-            f"color: {theme.COLOR_MUTED}; }}"
+        wear(
+            self._stop_btn,
+            "QPushButton { background: $BTN_RED; color: white; padding: 4px 10px; border-radius: 3px; } "
+            "QPushButton:disabled { background: $COLOR_MUTED_DARKER; color: $COLOR_MUTED; }",
         )
         self._stop_btn.clicked.connect(self._stop_memory_stress)
         stress_layout.addWidget(self._stop_btn)
 
-        self._stress_status = QLabel("")
+        self._stress_status = copyable("")
         stress_layout.addWidget(self._stress_status)
         stress_layout.addStretch()
 
@@ -380,16 +458,18 @@ class MemoryTab(QWidget):
             for address, temp in zip(self._spd_reader.addresses, temps, strict=True):
                 lbl = QLabel(_dimm_temperature(address, temp))
                 lbl.setFont(QFont("monospace", 10))
-                lbl.setStyleSheet("padding: 4px;")
+                wear(lbl, "padding: 4px;")
                 temp_layout.addWidget(lbl)
                 self._temp_labels.append(lbl)
 
-        deps = []
-        for key in ("dmidecode", "stressapptest", "stress-ng"):
-            deps.append(f"{key}: " + ("found" if tools.resolve(key).path else "missing"))
-        deps.append("spd5118: " + ("available" if self._spd_reader.is_available() else "not loaded"))
-        deps.append("ryzen_smu: " + ("available" if self._pm_available else "no PM table when the app started"))
-        self._deps_label.setText("  |  ".join(deps))
+        absent = [key for key in ("dmidecode", "stressapptest", "stress-ng") if not tools.resolve(key).path]
+        gaps = ["Not installed: " + ", ".join(absent)] if absent else []
+        if not self._spd_reader.is_available():
+            gaps.append("spd5118 sensor not loaded")
+        if not self._pm_available:
+            gaps.append("ryzen_smu gave no PM table when the app started")
+        self._deps_label.setText(". ".join(gaps))
+        self._deps_label.setVisible(bool(gaps))
         self._refill_tools()
 
     def _refill_tools(self) -> None:
@@ -399,29 +479,22 @@ class MemoryTab(QWidget):
         self._stress_tool.setCurrentIndex(max(self._stress_tool.findText(chosen), 0))
 
     def _update_spd_labels(self) -> None:
-        """Populate SPD timing labels from cached EEPROM data."""
-        spd = self._spd_reader.spd_timings
-        if spd is None:
-            self._primary_label.setVisible(False)
-            self._secondary_label.setVisible(False)
-            self._spd_unavailable_label.setText(f"SPD Timings unavailable \u2014 {_spd_unread(self._spd_reader)}")
-            self._spd_unavailable_label.setVisible(True)
-            self._spd_group.setTitle("SPD Timings — JEDEC Base Profile (DDR5)")
-            return
-
-        self._primary_label.setVisible(True)
-        self._secondary_label.setVisible(True)
-        self._spd_unavailable_label.setVisible(False)
-
-        self._spd_group.setTitle(f"SPD Timings — JEDEC Base Profile (DDR5) (DIMM at {spd.source})")
-
-        self._primary_label.setText(f"Primary: {spd.tCL}-{spd.tRCD}-{spd.tRP}-{spd.tRAS}-{spd.tRC}")
-
-        parts = []
-        parts.append(f"tRFC1: {spd.tRFC1_ns}ns")
-        parts.append(f"tRFCsb: {spd.tRFCsb_ns}ns")
-        parts.append(f"tWR: {spd.tWR_ns:.0f}ns")
-        self._secondary_label.setText("Secondary: " + "  ".join(parts))
+        modules = self._spd_reader.spd_modules
+        self._spd_table.setVisible(bool(modules))
+        self._spd_unavailable_label.setVisible(not modules)
+        self._spd_table.clearSpans()
+        self._spd_table.setRowCount(len(modules))
+        for row, (address, found) in enumerate(modules):
+            cells = _spd_row(address, found)
+            for column, cell in enumerate(cells):
+                self._spd_table.setItem(row, column, QTableWidgetItem(cell))
+            if len(cells) < len(SPD_COLUMNS):
+                self._spd_table.setSpan(row, len(cells) - 1, 1, len(SPD_COLUMNS) - len(cells) + 1)
+        self._spd_table.setFixedHeight(
+            self._spd_table.horizontalHeader().sizeHint().height()
+            + 2 * self._spd_table.frameWidth()
+            + sum(self._spd_table.rowHeight(row) for row in range(len(modules)))
+        )
 
     def _populate_table(self) -> None:
         self._dimm_table.setRowCount(len(self._dimms))
@@ -470,58 +543,32 @@ class MemoryTab(QWidget):
 
     def _update_clock_labels(self, pm_data) -> None:
         for label, name, mhz in (
-            (self._fclk_label, "FCLK", pm_data.fclk_mhz),
-            (self._uclk_label, "UCLK", pm_data.uclk_mhz),
-            (self._mclk_label, "MCLK", pm_data.mclk_mhz),
+            (self._fclk_label, "FCLK:", pm_data.fclk_mhz),
+            (self._uclk_label, "UCLK:", pm_data.uclk_mhz),
+            (self._mclk_label, "MCLK:", pm_data.mclk_mhz),
         ):
-            text, style = _clock(name, mhz)
-            label.setText(text)
-            label.setStyleSheet(style)
+            _show_read(label, name, f"{mhz:.0f} MHz" if mhz > 0 else None)
         ratio = compute_fclk_uclk_ratio(pm_data.fclk_mhz, pm_data.uclk_mhz)
-        if ratio is not None:
-            self._ratio_label.setText(f"FCLK:UCLK {ratio[0]}:{ratio[1]}")
-            if ratio == (1, 1):
-                self._ratio_label.setStyleSheet(f"color: {theme.COLOR_PASS};")
-            else:
-                self._ratio_label.setStyleSheet(f"color: {theme.COLOR_WARN_SOFT};")
-        else:
-            self._ratio_label.setText("FCLK:UCLK --")
-            self._ratio_label.setStyleSheet("")
+        look = "color: $COLOR_PASS;" if ratio == (1, 1) else "color: $COLOR_WARN_SOFT;"
+        _show_read(self._ratio_label, "FCLK:UCLK", f"{ratio[0]}:{ratio[1]}" if ratio else None, look)
 
     def _update_voltage_labels(self, pm_data) -> None:
-        if pm_data.vdd_mem_v > 0:
-            self._vdd_label.setText(f"VDD: {pm_data.vdd_mem_v:.3f}V")
-            self._vdd_label.setStyleSheet("")
-        else:
-            self._vdd_label.setText("VDD: --")
-            self._vdd_label.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        if pm_data.vddq_v > 0:
-            self._vddq_label.setText(f"VDDQ: {pm_data.vddq_v:.3f}V")
-            self._vddq_label.setStyleSheet("")
-        else:
-            self._vddq_label.setText("VDDQ: --")
-            self._vddq_label.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        for label, name, volts in (
+            (self._vdd_label, "VDD:", pm_data.vdd_mem_v),
+            (self._vddq_label, "VDDQ:", pm_data.vddq_v),
+        ):
+            _show_read(label, name, f"{volts:.3f}V" if volts > 0 else None)
 
     def _show_uncalibrated(self, pm_data) -> None:
-        self._fclk_label.setText("FCLK: --")
-        self._uclk_label.setText("UCLK: --")
-        self._mclk_label.setText("MCLK: --")
-        self._ratio_label.setText("FCLK:UCLK --")
-        self._ratio_label.setStyleSheet("")
-        self._vdd_label.setText("VDD: --")
-        self._vddq_label.setText("VDDQ: --")
-        for lbl in (self._fclk_label, self._uclk_label, self._mclk_label, self._vdd_label, self._vddq_label):
-            lbl.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        self._set_clocks_unavailable()
         self._cal_label.setText(
             f"PM Table v{pm_data.pm_table_version:#010x} \u2014 Uncalibrated ({len(pm_data.raw_floats)} floats)"
         )
 
     def _set_clocks_unavailable(self) -> None:
-        for lbl in (self._fclk_label, self._uclk_label, self._mclk_label, self._vdd_label, self._vddq_label):
-            lbl.setText(lbl.text().split(":")[0] + ": --")
-            lbl.setStyleSheet(f"color: {theme.COLOR_MUTED};")
-        self._ratio_label.setText("FCLK:UCLK --")
-        self._ratio_label.setStyleSheet(f"color: {theme.COLOR_MUTED};")
+        clocks = (self._fclk_label, self._uclk_label, self._mclk_label, self._ratio_label)
+        for label in (*clocks, self._vdd_label, self._vddq_label):
+            _show_read(label, label.text().split()[0], None)
         self._cal_label.setText("")
 
     def set_test_running(self, running: bool) -> None:
@@ -541,7 +588,7 @@ class MemoryTab(QWidget):
             )
             return
         try:
-            lock = take_heavy_test_lock("corecycler-gui")
+            lock = take_heavy_test_lock(GUI_TOOL)  # equivalent-mutant(revert hunk): spelt out, it is the same name
         except HeavyTestRefused as refused:
             QMessageBox.warning(self, "Cannot Start", f"Cannot start: {refused}")
             return
@@ -579,7 +626,7 @@ class MemoryTab(QWidget):
         self._stress_tool.setEnabled(True)
         self._stress_status.setText(f"Result: {verdict}")
         self.memory_stress_done.emit()
-        if verdict == STOPPED:
+        if verdict == STOPPED and not output:
             return
-        clean_output = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output[-500:])
+        clean_output = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
         QMessageBox.information(self, f"Memory Stress: {verdict}", clean_output)

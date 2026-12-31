@@ -17,7 +17,7 @@ import pytest
 
 from corecycler.engine import containment, execution
 
-pytestmark = pytest.mark.contract
+pytestmark = pytest.mark.contract("session")
 
 ALLOWED = (0, 1)
 

@@ -102,6 +102,10 @@ FINDINGS: FindingTable = tuple(
 )
 
 
+def _cpu_flags(config: StressConfig) -> dict[str, int]:
+    return MODE_TO_CPU_FLAGS.get(config.mode, MODE_TO_CPU_FLAGS[StressMode.SSE])
+
+
 @register_backend("mprime")
 class MprimeBackend(StressBackend):
     name = "mprime"
@@ -115,23 +119,24 @@ class MprimeBackend(StressBackend):
     def get_supported_fft_presets(self) -> list[FFTPreset]:
         return list(FFTPreset)
 
+    def will_run(self, config: StressConfig) -> None:
+        forced = [CPU_FLAG_FOR_KEY[key] for key, value in _cpu_flags(config).items() if value == 1]
+        _vendor, reported = topology.common_cpu_flags()
+        missing = sorted(flag for flag in forced if flag not in reported)
+        if missing:
+            raise OSError(
+                f"mprime {config.mode} mode forces {', '.join(missing)}, which this CPU does not report; "
+                "refusing to run it"
+            )
+
     def prepare(self, work_dir: Path, config: StressConfig) -> None:
         if config.fft_preset == FFTPreset.CUSTOM and config.fft_min and config.fft_max:
             fft_min, fft_max = config.fft_min, config.fft_max
         else:
             fft_min, fft_max = FFT_RANGES.get(config.fft_preset, (4, 8192))
 
-        cpu_flags = MODE_TO_CPU_FLAGS.get(config.mode, MODE_TO_CPU_FLAGS[StressMode.SSE])
-        forced = [CPU_FLAG_FOR_KEY[key] for key, value in cpu_flags.items() if value == 1]
-        if forced:
-            _vendor, reported = topology.common_cpu_flags()
-            missing = sorted(flag for flag in forced if flag not in reported)
-            if missing:
-                raise OSError(
-                    f"mprime {config.mode} mode forces {', '.join(missing)}, which this CPU does not report; "
-                    "refusing to run it"
-                )
-        flags_block = "".join(f"{key}={value}\n" for key, value in cpu_flags.items())
+        self.will_run(config)
+        flags_block = "".join(f"{key}={value}\n" for key, value in _cpu_flags(config).items())
 
         local_txt = work_dir / "local.txt"
         local_txt.write_text(

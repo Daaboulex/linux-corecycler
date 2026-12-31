@@ -49,8 +49,20 @@ The suite runs only inside a cell (`scripts/cell.py`): a bubblewrap sandbox with
 namespace, a read-only root, a fresh home, no `/sys`, a minimal `/dev`, no network and nothing
 the user reaches through a group, such as the SMU mailbox, the sysrq trigger or i2c. `fit.py`
 starts every step in one; `pytest` started any other way refuses to run and names what it can
-still reach. Contract tests (`-m contract`) are deselected in every cell, so a test that needs
-real hardware or the session's bus never runs among the others.
+still reach. A contract test (`-m contract`) names the grants it needs, and a cell runs it only
+when given every one, so a test that needs real hardware never runs among the others, and a cell
+given grants runs nothing but those contract tests:
+
+```bash
+# Probes of this machine: /sys read-only, the SMU mailbox the driver opens read-only
+python scripts/fit.py --grant sys --grant smu -- -m contract tests/test_hardware_contracts.py
+
+# The packaged stress tools, on one worker under the shared heavy-test lock it takes itself
+python scripts/fit.py --grant tools -- -m contract
+```
+
+The containment, MSR and dmidecode probes need the session's systemd, raw MSR access or root,
+which no cell gives, so they do not run.
 
 **Line coverage may never drop below 100%** -- the package build enforces it, so a new
 branch without a test fails the build, not review.
@@ -62,6 +74,31 @@ branch without a test fails the build, not review.
 - **Test the behavior, not the implementation.** Assert outcomes, not internal state.
 - **Use existing fixtures.** See `tests/conftest.py` for topology
   builders, mock SMU sysfs, and backend mocks.
+
+### Proving a change
+
+A change to what the tool does is proven in four steps:
+
+- **The rule is written down.** `tests/requirements.toml` holds every rule of the tool as
+  one sentence with an id. A test names the rule it proves with `@pytest.mark.req("ID")`.
+  A commit message may name rules on a `Req:` line, and the `commit-req` hook refuses an id
+  the list does not hold.
+- **The new test fails first.** It is run against the code before the change and has to
+  fail there. A test that passes on the old code proves nothing about the new.
+- **A wrong version is caught.** `python scripts/mutate.py --staged` changes each added
+  line a little and reports every change no test notices. The `mutation-stamp` hook
+  refuses a commit that changes Python under `src/` or `scripts/` without a passing run
+  for exactly the staged tree. A line that survives gets a test, or goes when nothing
+  needs it. A change that no test could ever tell from the line is marked there with the
+  reason, in the form `python scripts/mutate.py --help` shows. Named with `--tests`, every
+  test file but `tests/test_tuner_futures.py` saves the hour its walks take before the
+  first line is judged. The result is only stricter: what the walks alone would notice
+  survives and gets a test of its own.
+- **Nothing else moved.** The whole suite runs before and after the change and the two
+  results are compared test by test. The only differences allowed are the new tests.
+
+A decision that shapes the tool gets a short file `docs/decision-*.md` that says what was
+decided and why.
 
 ### PySide6 in the suite
 

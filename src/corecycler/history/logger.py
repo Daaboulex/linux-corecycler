@@ -10,17 +10,22 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import Counter
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
-from corecycler.history.context import capture_system_context, find_or_create_context
+from corecycler.engine.backends.base import VERDICT_WORDS
+from corecycler.history.context import SHAPER, find_or_create_context, read_setup, setup_change, tuning_context
 from corecycler.history.db import (
+    ENDED_EARLY,
     SAMPLE_BLOCK_S,
+    SETUP_CHANGED,
     CoreResultRecord,
     EventRecord,
     HistoryDB,
     RunRecord,
     TelemetrySample,
+    core_verdicts,
 )
 
 if TYPE_CHECKING:
@@ -49,6 +54,7 @@ class TestRunLogger:
         topology: CPUTopology,
         profile: TestProfile,
         smu: RyzenSMU | None = None,
+        program: str | None = None,
     ) -> None:
         self._db = db
         self._start_time = time.monotonic()
@@ -56,7 +62,13 @@ class TestRunLogger:
         self._unwritten_since = self._start_time
         self._result_id_by_core: dict[int, int] = {}
 
-        ctx = capture_system_context(smu=smu, num_cores=topology.physical_cores)
+        self._smu, self._cores = smu, topology.physical_cores
+        self._ccds = {core_id: core.ccd for core_id, core in topology.cores.items()}
+        self._run_cores = set(topology.cores if profile.cores_to_test is None else profile.cores_to_test)
+        self._cycle, self._rounds, self._rounds_done = 0, profile.cycle_count, 0
+        self._setup = read_setup(smu, topology.physical_cores)
+        self.setup_moved = False
+        ctx = tuning_context(self._setup)
         context_id = find_or_create_context(db, ctx)
         log.info(
             "Tuning context %s: BIOS=%s, CO hash=%s",
@@ -84,20 +96,26 @@ class TestRunLogger:
             idle_stability_test=profile.idle_stability_test,
             max_temperature=profile.max_temperature,
             settings_json=settings_json,
-            total_cores=topology.physical_cores,
+            total_cores=len(self._run_cores),
             context_id=context_id,
             bios_version=ctx.bios_version,
         )
         self._run_id = db.create_run(run)
+        if program is not None:
+            db.insert_event(EventRecord(run_id=self._run_id, event_type="program", message=program))
+        shaper = "" if self._setup.shaper is None else f"{SHAPER} {self._setup.shaper}"
+        self._say_of_the_setup(("When it started", shaper), ("Not read when it started", ", ".join(self._setup.unread)))
 
     @property
     def run_id(self) -> int:
         return self._run_id
 
     def on_core_started(self, core_id: int, cycle: int) -> None:
+        self._cycle = cycle
         rec = CoreResultRecord(
             run_id=self._run_id,
             core_id=core_id,
+            ccd=self._ccds.get(core_id),
             cycle=cycle,
         )
         result_id = self._db.insert_core_result(rec)
@@ -120,7 +138,7 @@ class TestRunLogger:
         self._db.update_core_result(
             result_id,
             finished_at=HistoryDB._now_iso(),
-            passed=result.passed,
+            passed=result.verdict,
             error_message=None if result.passed else result.detail,
             error_type=None if result.passed else result.outcome.value,
             elapsed_seconds=result.duration_seconds,
@@ -128,10 +146,29 @@ class TestRunLogger:
             output=result.output,
         )
 
+        self._say_of_a_core(core_id, result)
+
+    def on_core_found(self, core_id: int, found: StressResult) -> None:
+        """Record what showed about a core beside its rounds as a finished row of its own."""
+        self._run_cores.add(core_id)
+        self._db.insert_core_result(
+            CoreResultRecord(
+                run_id=self._run_id,
+                core_id=core_id,
+                ccd=self._ccds.get(core_id),
+                cycle=self._cycle,
+                finished_at=HistoryDB._now_iso(),
+                passed=found.verdict,
+                error_message=found.detail,
+                error_type=found.outcome.value,
+            )
+        )
+        self._say_of_a_core(core_id, found)
+
+    def _say_of_a_core(self, core_id: int, result: StressResult) -> None:
         event_type = "core_finish" if result.passed else "error"
-        state = "PASS" if result.passed else "FAIL"
-        msg = f"Core {core_id} {state}"
-        if not result.passed:
+        msg = f"Core {core_id} {VERDICT_WORDS[result.verdict]}"
+        if result.detail:
             msg += f": {result.detail}"
 
         self._db.insert_event(
@@ -143,6 +180,9 @@ class TestRunLogger:
             )
         )
 
+    def on_noted(self, text: str) -> None:
+        self._db.insert_event(EventRecord(run_id=self._run_id, event_type="info", message=text))
+
     def on_status_updated(self, core_id: int, status: CoreTestStatus) -> None:
         result_id = self._result_id_by_core.get(core_id)
         if result_id is None:
@@ -153,6 +193,7 @@ class TestRunLogger:
         )
 
     def on_cycle_completed(self, cycle: int) -> None:
+        self._rounds_done = cycle + 1
         self._db.insert_event(
             EventRecord(
                 run_id=self._run_id,
@@ -161,47 +202,44 @@ class TestRunLogger:
             )
         )
 
-    def on_test_completed(self, results_json: str) -> None:
-        self.write_telemetry()
-        try:
-            results = json.loads(results_json)
-        except json.JSONDecodeError, TypeError:
-            return
-        if not isinstance(results, dict):
-            return
-        tested = {k: v for k, v in results.items() if v}
-        total = len(tested)
-        passed = sum(
-            1
-            for r_list in tested.values()
-            if isinstance(r_list, list) and r_list and all(isinstance(r, dict) and r.get("passed") for r in r_list)
-        )
-        failed = total - passed
-        elapsed = time.monotonic() - self._start_time
+    def on_test_completed(self, crash: str | None = None) -> None:
+        early = self._rounds_done < self._rounds
+        self._ended(ENDED_EARLY if early else "completed", crash)
+        if early:
+            self.on_noted(f"Ended early: {self._rounds_done} of {self._rounds} rounds completed")
 
+    def on_test_stopped(self, crash: str | None = None) -> None:
+        self._ended("stopped", crash)
+        self.on_noted(f"Stopped: {self._rounds_done} of {self._rounds} rounds completed")
+
+    def _ended(self, status: str, crash: str | None) -> None:
+        self.write_telemetry()
+        self._judge_setup()
+        self._end(SETUP_CHANGED if self.setup_moved else status)
+        if crash is not None:
+            self.on_noted(f"Test worker crashed: {crash}")
+
+    def _judge_setup(self) -> None:
+        """Whether the setup the run started under is another now. A change is recorded with the run, and so is a
+        fact that cannot be read any more, which is no change."""
+        moved, unread = setup_change(self._setup, read_setup(self._smu, self._cores))
+        self._say_of_the_setup(("Changed while it ran", moved), ("Not read when it ended", unread))
+        self.setup_moved = bool(moved)
+
+    def _say_of_the_setup(self, *said: tuple[str, str]) -> None:
+        for when, facts in said:
+            if facts:
+                self._db.insert_event(EventRecord(run_id=self._run_id, event_type="setup", message=f"{when}: {facts}"))
+
+    def _end(self, status: str) -> None:
+        cores = Counter(core_verdicts(self._db.get_core_results(self._run_id)).values())
         self._db.finish_run(
             self._run_id,
-            status="completed",
-            total_cores=total,
-            cores_passed=passed,
-            cores_failed=failed,
-            total_seconds=elapsed,
-        )
-
-    def on_test_stopped(self) -> None:
-        self.write_telemetry()
-        elapsed = time.monotonic() - self._start_time
-        self._db.finish_run(
-            self._run_id,
-            status="stopped",
-            total_seconds=elapsed,
-        )
-        self._db.insert_event(
-            EventRecord(
-                run_id=self._run_id,
-                event_type="info",
-                message="Test stopped by user",
-            )
+            status=status,
+            total_cores=len(self._run_cores),
+            cores_passed=cores[True],
+            cores_failed=cores[False],
+            total_seconds=time.monotonic() - self._start_time,
         )
 
     def record_telemetry_sample(

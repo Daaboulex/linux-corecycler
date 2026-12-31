@@ -10,6 +10,7 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
     pytest.skip("GUI tests require real PySide6", allow_module_level=True)
 
 from corecycler.engine.topology import CPUTopology, PhysicalCore
+from corecycler.gui.style import SHEET
 from corecycler.monitor.tick import Tick
 from corecycler.smu.commands import CPUGeneration, get_commands
 from tests._sensors import FakeSensors
@@ -52,6 +53,35 @@ def _tick(*, actual=5000.0, ceiling=5200.0, watts=None, sensors=None, pm=None) -
     )
 
 
+class LabelsNoTctl(FakeSensors):
+    def available(self):
+        return True
+
+    def has_tctl(self):
+        return False
+
+
+@pytest.mark.req("T22.F18")
+def test_a_cpu_whose_driver_labels_no_input_tctl_shows_its_hottest_input_under_that_name():
+    sensors = LabelsNoTctl(tctl=None, tccd=((0, 70.0), (1, 64.0)))
+    tab = _tab(sensors)
+    assert tab._tctl_label.text() == "Hottest: --\u00b0C"
+    tab.on_tick(_tick(sensors=sensors))
+    assert (tab._tctl_label.text(), tab._temp_chart._current) == ("Hottest: 70.0\u00b0C", 70.0)
+    sensors.give()
+    tab.on_tick(_tick(sensors=sensors))
+    assert (tab._tctl_label.text(), tab._temp_chart._current) == ("Hottest: 70.0\u00b0C (stale)", None)
+
+
+@pytest.mark.req("T22.F18")
+def test_a_cpu_with_tctl_shows_tctl_also_when_another_input_is_hotter():
+    sensors = FakeSensors(tctl=60.0, tccd=((0, 75.0),))
+    tab = _tab(sensors)
+    assert tab._tctl_label.text() == "Tctl: --\u00b0C"
+    tab.on_tick(_tick(sensors=sensors))
+    assert (tab._tctl_label.text(), tab._temp_chart._current) == ("Tctl: 60.0\u00b0C", 60.0)
+
+
 class TestMonitorUpdateMatrix:
     def test_package_power_and_per_ccd_labels(self):
         tab = _tab()
@@ -86,7 +116,7 @@ class TestMonitorUpdateMatrix:
         tab = _tab()
         tab.on_tick(_tick(watts=95.0))
         tab.on_tick(_tick(watts=None))
-        assert tab._power_label.styleSheet() == tab._stale_style()
+        assert tab._power_label.property(SHEET) == tab._STALE_STYLE
         assert tab._power_label.text() == "Package: 95.0W (stale)"
 
     @pytest.mark.req("T22.monitor.charts")
@@ -95,7 +125,8 @@ class TestMonitorUpdateMatrix:
         tab._max_core_freq = 5000
         before = tab._max_freq_label.text()
         tab.on_tick(_tick(actual=6200.0, ceiling=6300.0, watts=50.0))
-        assert tab._freq_chart.max_val == pytest.approx(6200.0 * 1.1)
+        assert tab._freq_chart.scale() == (0, 6200.0)
+        assert tab._per_core_bars[0]._max_freq == pytest.approx(6200.0 * 1.05)
         assert tab._max_freq_label.text() == before
 
     @pytest.mark.req("T22.monitor.stale")

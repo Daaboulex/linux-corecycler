@@ -97,6 +97,28 @@ def scope_cpu_seconds(cgroup_path: str, *, cgroup_base: Path | None = None) -> f
     return None
 
 
+def scope_thread_seconds(
+    cgroup_path: str, *, cgroup_base: Path | None = None, proc_base: Path | None = None
+) -> dict[int, float] | None:
+    """Each thread's time on a CPU. /proc/<tid>/stat gives its whole process's; only the task directory's is its own."""
+    base = cgroup_base or Path("/sys/fs/cgroup")
+    proc = proc_base or Path("/proc")
+    try:
+        tids = [int(tid) for tid in (base / cgroup_path.lstrip("/") / "cgroup.threads").read_text().split()]
+    except OSError, ValueError:
+        return None
+    seconds = {}
+    for tid in tids:
+        try:
+            fields = read_text(proc / str(tid) / "task" / str(tid) / "stat").rpartition(")")[2].split()
+            seconds[tid] = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        except FileNotFoundError, ProcessLookupError:
+            continue
+        except OSError, ValueError, IndexError:
+            return None
+    return seconds
+
+
 def scope_oom_kills(cgroup_path: str, *, cgroup_base: Path | None = None) -> int | None:
     base = cgroup_base or Path("/sys/fs/cgroup")
     try:
@@ -156,7 +178,8 @@ def _probe_mechanism() -> Probe:
     if systemd_run is None:
         return Probe(None, None)
     user_mode = os.geteuid() != 0
-    cmd = [systemd_run, "--scope", "--quiet", "--collect", "-p", "AllowedCPUs=0"]
+    cpu = min(os.sched_getaffinity(0))
+    cmd = [systemd_run, "--scope", "--quiet", "--collect", "-p", f"AllowedCPUs={cpu}"]
     if user_mode:
         cmd.insert(1, "--user")
     cmd += ["--", "cat", "/proc/self/cgroup", "/proc/self/status"]
@@ -174,8 +197,8 @@ def _probe_mechanism() -> Probe:
         return Probe(None, None)
     parent = _parent_of(unified_cgroup_path(result.stdout))
     allowed = _allowed_cpus(result.stdout)
-    if allowed != {0}:
-        return Probe(None, parent, _not_enforced(allowed, parent, user_mode))
+    if allowed != {cpu}:
+        return Probe(None, parent, _not_enforced(cpu, allowed, parent, user_mode))
     return Probe(MECHANISM_USER if user_mode else MECHANISM_SYSTEM, parent)
 
 
@@ -187,13 +210,13 @@ def _allowed_cpus(text: str) -> set[int] | None:
 
 
 def _not_enforced(
-    allowed: set[int] | None, parent: str | None, user_mode: bool, cgroup_base: Path | None = None
+    cpu: int, allowed: set[int] | None, parent: str | None, user_mode: bool, cgroup_base: Path | None = None
 ) -> str:
     ran = "an unreadable set of CPUs" if allowed is None else f"CPUs {cpu_list(allowed)}"
     controllers = _controllers(parent, cgroup_base)
     manager = "this user's systemd (user@.service)" if user_mode else "systemd"
     return (
-        f"a test scope limited to CPU 0 ran on {ran}: AllowedCPUs is not enforced because {manager} does not "
+        f"a test scope limited to CPU {cpu} ran on {ran}: AllowedCPUs is not enforced because {manager} does not "
         f"delegate the cpuset controller (the lane cgroup offers: {controllers}); add cpuset to its "
         "DelegateControllers, or run as root, so a stress test cannot run on cores outside its lane"
     )
@@ -235,7 +258,8 @@ def containment_problem(*, refresh: bool = False) -> str | None:
 
 
 def lane_problem() -> str | None:
-    return containment_problem() or memory_accounting_problem()
+    """Asked at each start, so the probe runs anew: a systemd that was busy at the last one may answer now."""
+    return containment_problem(refresh=True) or memory_accounting_problem()
 
 
 def lane_cgroup_parent() -> str | None:

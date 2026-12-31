@@ -120,7 +120,7 @@ class TestEveryMachine:
         assert "cgroup limit none" in text
         assert f"8 x {budget.per_instance_mb} MB" in text
         assert f"coverage floor {budget.minimum_per_instance_mb} MB" in text
-        assert f"stressapptest minimum {budget.launch_minimum_mb} MB" in text
+        assert f"launch minimum {budget.launch_minimum_mb} MB" in text
 
 
 class TestCgroupLimit:
@@ -190,6 +190,60 @@ class TestCgroupLimit:
         assert budget.cgroup_limit_mb == 4096
         assert budget.cgroup_used_mb == 1024
 
+    @pytest.mark.req("BUDGET.room")
+    @pytest.mark.parametrize("fuller", ["user.slice", "user.slice/user-1000.slice/user@1000.service/app.slice"])
+    def test_the_limit_with_the_least_room_left_under_it_binds_not_the_smallest(self, machine, fuller):
+        roomy = "user.slice/user-1000.slice"
+        cgroup = self._tree(
+            **{
+                roomy: {"memory.max": f"{8 * 1024**3}\n", "memory.current": f"{1024**3}\n"},
+                fuller: {"memory.max": f"{16 * 1024**3}\n", "memory.current": f"{14 * 1024**3}\n"},
+            }
+        )
+        budget = _budget(machine, 64, 56, 1, cgroup=cgroup)
+        assert (budget.cgroup_limit_mb, budget.cgroup_used_mb) == (16384, 14336)
+        assert budget.usable_mb + budget.headroom_mb == 2048
+        assert f"16384 MB (memory.max at /{fuller}, 14336 MB in use)" in budget.describe()
+
+    @pytest.mark.req("BUDGET.room")
+    def test_file_cache_is_room_since_the_kernel_drops_it_and_shared_memory_is_not(self, machine):
+        gib = 1024**3
+        cgroup = self._tree(
+            **{
+                "user.slice": {
+                    "memory.high": f"{56 * gib}\n",
+                    "memory.current": f"{52 * gib}\n",
+                    "memory.stat": f"anon {4 * gib}\nfile {48 * gib}\nshmem {8 * gib}\n"
+                    f"inactive_file {30 * gib}\nactive_file {10 * gib}\n",
+                }
+            }
+        )
+        budget = _budget(machine, 128, 100, 1, cgroup=cgroup)
+        assert (budget.cgroup_limit_mb, budget.cgroup_used_mb) == (56 * 1024, 12 * 1024)
+        assert budget.ceiling_mb == 44 * 1024
+
+    @pytest.mark.req("BUDGET.room")
+    @pytest.mark.parametrize(
+        ("held", "cache", "used"), [(3 * 1024**3, 5 * 1024**3, 0), (3 * 1024**3, 1024**3, 2048), (1024**2, 0, 1)]
+    )
+    def test_a_cache_read_a_moment_after_what_it_is_part_of_never_makes_the_use_less_than_nothing(
+        self, machine, held, cache, used
+    ):
+        files = {
+            "memory.high": f"{8 * 1024**3}\n",
+            "memory.current": f"{held}\n",
+            "memory.stat": f"inactive_file {cache}\n",
+        }
+        budget = _budget(machine, 128, 100, 1, cgroup=self._tree(**{"user.slice": files}))
+        assert budget.cgroup_used_mb == used
+
+    @pytest.mark.req("T22.F14")
+    @pytest.mark.parametrize("line", ["inactive_file", "inactive_file many", "inactive_file 1 2"])
+    def test_a_malformed_cache_figure_refuses_the_budget(self, machine, line):
+        files = {"memory.max": f"{2 * 1024**3}\n", "memory.current": f"{1024**3}\n", "memory.stat": f"{line}\n"}
+        with pytest.raises(MemoryBudgetUnavailable, match=r"memory\.stat"):
+            _budget(machine, 16, 12, 4, cgroup=self._tree(**{"user.slice": files}))
+
     @pytest.mark.req("T22.F14")
     def test_a_limit_with_no_usage_file_refuses_the_budget(self, machine):
         cgroup = self._tree(**{"user.slice": {"memory.max": f"{2 * 1024**3}\n"}})
@@ -197,7 +251,7 @@ class TestCgroupLimit:
             _budget(machine, 16, 12, 4, cgroup=cgroup)
 
     @pytest.mark.req("T22.F14")
-    @pytest.mark.parametrize("unreadable", ["memory.max", "memory.high", "memory.current"])
+    @pytest.mark.parametrize("unreadable", ["memory.max", "memory.high", "memory.current", "memory.stat"])
     def test_an_unreadable_cgroup_file_refuses_the_budget_naming_it(self, machine, unreadable):
         files = {"memory.max": f"{2 * 1024**3}\n", "memory.current": f"{1024**3}\n", unreadable: {}}
         cgroup = self._tree(**{"user.slice": files})

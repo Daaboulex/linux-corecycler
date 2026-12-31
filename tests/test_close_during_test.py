@@ -71,13 +71,6 @@ class TestCloseDuringTest:
         window._on_worker_finished()
         assert window._closing is True
 
-    def test_close_disconnects_the_finished_handler(self, window, no_modal):
-        worker = _running_worker()
-        window._worker = worker
-        _answer(no_modal, "Yes")
-        _close(window)
-        worker.finished.disconnect.assert_any_call(window._on_worker_finished)
-
     def test_close_stops_the_worker_before_closing_the_database(self, window, no_modal):
         order: list[str] = []
         worker = _running_worker()
@@ -102,6 +95,27 @@ class TestCloseDuringTest:
         assert db.list_runs() == []
         window._worker = None
         window._on_worker_finished()
+
+    @pytest.mark.req("RUN.close")
+    @pytest.mark.parametrize(
+        ("crash", "said"), [(None, "Test complete"), ("boom", "Test worker crashed: boom")], ids=["ended", "crashed"]
+    )
+    def test_a_run_that_ends_while_the_question_is_open_ends_as_any_other(self, window, no_modal, crash, said):
+        window._worker, logger = _running_worker(), MagicMock(setup_moved=False)
+        window._logger = logger
+        window._start_btn.setEnabled(False)
+
+        def the_run_ends_then_no(*_asked):
+            if crash is not None:
+                window._on_worker_crashed(crash)
+            window._on_worker_finished()
+            return no_modal.StandardButton.No
+
+        no_modal.question.side_effect = the_run_ends_then_no
+        assert _close(window).ignore.called
+        logger.on_test_completed.assert_called_once_with(crash=crash)
+        assert window._start_btn.isEnabled()
+        assert window._status_msg.text() == said
 
     def test_an_idle_close_saves_settings_and_closes_the_database(self, window, db):
         event = _close(window)
@@ -172,15 +186,16 @@ class TestHonestSummary:
     def _summary(self, window, monkeypatch, payload: dict, rounds: tuple[int, int] = (1, 1)) -> dict:
         update = MagicMock()
         monkeypatch.setattr(window._results_tab, "update_summary", update)
-        window._test_start_time = time.monotonic()
-        window._run_rounds, window._rounds_done = rounds
+        window._test_start_time = time.monotonic() - 65
+        window._run_cores, (window._run_rounds, window._rounds_done) = set(payload), rounds
         window._on_test_completed(json.dumps(payload))
+        assert 65 <= update.call_args.kwargs["elapsed"] < 125
         return update.call_args.kwargs
 
     @pytest.mark.req("T23.results.summary")
     def test_a_run_stopped_in_its_first_round_says_no_round_completed_of_the_run_s_rounds(self, window, monkeypatch):
         window._config_tab._cycles_spin.setValue(7)
-        kwargs = self._summary(window, monkeypatch, {"0": [{"passed": True}], "1": []}, rounds=(3, 0))
+        kwargs = self._summary(window, monkeypatch, {"0": "passed", "1": "pending"}, rounds=(3, 0))
         assert (kwargs["cycle"], kwargs["total_cycles"]) == (0, 3)
 
     @pytest.mark.req("T23.results.summary")
@@ -189,34 +204,28 @@ class TestHonestSummary:
         monkeypatch.setattr(window._results_tab, "update_summary", update)
         window._worker = MagicMock(isRunning=MagicMock(return_value=True))
         window._test_start_time = time.monotonic()
-        window._run_cores, window._run_rounds = 8, 3
+        window._run_cores, window._run_rounds = set(range(8)), 3
         window._config_tab._cycles_spin.setValue(5)
         window._on_core_started(0, 1)
-        window._on_status_cached(0, CoreTestStatus(core_id=0, state="passed"))
+        window._on_status_cached(0, CoreTestStatus(core_id=0, state="testing", so_far="passed"))
+        window._on_status_cached(1, CoreTestStatus(core_id=1, state="failed", so_far="failed"))
+        window._on_status_cached(2, CoreTestStatus(core_id=2, state="unjudged", so_far="unjudged"))
         window._update_elapsed()
         kwargs = update.call_args.kwargs
         assert (kwargs["total"], kwargs["passed"], kwargs["cycle"], kwargs["total_cycles"]) == (8, 1, 2, 3)
+        assert (kwargs["failed"], kwargs["unjudged"]) == (1, 1)
         window._worker = None
 
-    def test_a_stopped_core_is_not_counted_as_failed(self, window, monkeypatch):
-        kwargs = self._summary(window, monkeypatch, {"0": [{"passed": True}], "1": []})
-        assert kwargs["total"] == 1
-        assert kwargs["passed"] == 1
-        assert kwargs["failed"] == 0
-
-    def test_a_failed_core_still_counts_and_is_retestable(self, window, monkeypatch):
-        retest = MagicMock()
-        monkeypatch.setattr(window._config_tab, "set_failed_cores", retest)
-        kwargs = self._summary(
-            window,
-            monkeypatch,
-            {"0": [{"passed": False, "error_message": "mprime error: FATAL"}], "1": []},
-        )
-        assert kwargs["total"] == 1
-        assert kwargs["failed"] == 1
-        retest.assert_called_once_with([0])
-
-    def test_a_fully_stopped_run_reports_nothing_tested(self, window, monkeypatch):
-        kwargs = self._summary(window, monkeypatch, {"0": [], "1": []})
-        assert kwargs["total"] == 0
-        assert kwargs["failed"] == 0
+    @pytest.mark.req("T23.results.summary")
+    @pytest.mark.parametrize(
+        ("states", "counts"),
+        [
+            (("passed", "pending"), (2, 1, 0, 0)),
+            (("failed", "pending"), (2, 0, 1, 0)),
+            (("pending", "pending"), (2, 0, 0, 0)),
+            (("passed", "unjudged"), (2, 1, 0, 1)),
+        ],
+    )
+    def test_the_end_counts_the_run_s_cores_and_only_what_was_judged(self, window, monkeypatch, states, counts):
+        kwargs = self._summary(window, monkeypatch, dict(enumerate(states)))
+        assert tuple(kwargs[name] for name in ("total", "passed", "failed", "unjudged")) == counts

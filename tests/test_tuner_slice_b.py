@@ -5,13 +5,14 @@ from dataclasses import replace
 import pytest
 
 from corecycler.tuner.machine import bisect, search
-from corecycler.tuner.machine.resume import attribute, resident
+from corecycler.tuner.machine.resume import attribute, expected_on, resident
 from corecycler.tuner.machine.session import QUARANTINE_STREAK, transition
 from corecycler.tuner.machine.types import (
     ALLCORE,
     AllCore,
     Announce,
     BisectRun,
+    Commit,
     CoreRecord,
     CrashEvidenceRead,
     Evidence,
@@ -28,7 +29,9 @@ from corecycler.tuner.machine.types import (
     SessionState,
     Stage,
     Start,
+    TestSpec,
     World,
+    WriteCO,
 )
 from corecycler.tuner.orders import Method
 from tests._tuner_world import Group, Report, Resume, fresh, run_to_rest, start
@@ -54,14 +57,16 @@ def held(flow: Flow, cores: tuple[CoreRecord, ...], **changes) -> SessionState:
         baseline=((0, 0), (1, 0), (2, 0)),
         cores=cores,
         flow=flow,
-        pause=Pause(PauseReason.RESUMING, "reading"),
+        pause=Pause(PauseReason.USER, "paused by the user"),
         **changes,
     )
 
 
 def evidence_read(**fields) -> CrashEvidenceRead:
     reads = tuple((core, 0) for core, _ in WORLD.cpus_of)
-    return CrashEvidenceRead(**{"dirty_end": True, "same_boot": False, "was_running": True, "co_now": reads, **fields})
+    return CrashEvidenceRead(
+        Resume(1), **{"dirty_end": True, "same_boot": False, "was_running": True, "co_now": reads, **fields}
+    )
 
 
 @pytest.mark.req("D40.2t", "INV.L06", "K6", "L05.b", "L06.a", "L06.c")
@@ -144,6 +149,44 @@ def test_q5_turns_a_repeating_unblamed_record_on_one_core_into_a_one_step_back_o
     assert fake.state.core(0).fb == tested.value
 
 
+def run_again_twice(fake, report):
+    seen = []
+    for _ in range(3):
+        while fake.worker is None:
+            assert fake.progress()
+        seen.append(fake.worker.spec)
+        if len(seen) < 3:
+            fake.deliver(report)
+    return seen
+
+
+@pytest.mark.req("Q5")
+@pytest.mark.parametrize(
+    "report",
+    [
+        pytest.param(Report(Group.ENVIRONMENT, 1.0), id="without a record"),
+        pytest.param(Report(Group.THERMAL, 1.0, unblamed_corrected=True), id="cut by heat"),
+    ],
+)
+def test_q5_counts_only_a_test_whose_no_verdict_is_an_unblamed_record(report):
+    fake = fresh(1, [-12], max_offset=-20, k_1t=3, wait_between_cores_s=0.0)
+    start(fake)
+    first, second, third = run_again_twice(fake, report)
+    assert first.value == second.value == third.value
+    assert (fake.state.core(0).fb, fake.state.flow.q5) == (None, ())
+
+
+@pytest.mark.req("Q5")
+def test_q5_counts_no_test_of_every_core():
+    fake = fresh(2, [-12, -6], 1, max_offset=-20, k_1t=2, wait_between_cores_s=0.0)
+    start(fake)
+    while fake.worker is None or fake.worker.spec.stage is not Stage.STEADY:
+        assert fake.progress()
+    first, second, third = run_again_twice(fake, Report(Group.ENVIRONMENT, 1.0, unblamed_corrected=True))
+    assert (first.stage, first.vector) == (second.stage, second.vector) == (third.stage, third.vector)
+    assert fake.state.flow.q5 == ()
+
+
 @pytest.mark.req("L27.d")
 def test_q5_never_blames_when_another_core_logged_an_unblamed_record_too():
     fake = fresh(2, [-12, -12], 1, max_offset=-20, k_1t=3, wait_between_cores_s=0.0)
@@ -169,6 +212,8 @@ LIVE = held(Flow(Stage.LIVE1, live1=Live1()), (replace(proven(0, -5), in_test=Tr
     ("state", "event", "expected"),
     [
         (SEARCHING, evidence_read(same_boot=True, dirty_end=False, stale_db=True), {"lost": 0}),
+        (SEARCHING, evidence_read(same_boot=True, dirty_end=False, stale_db=True, no_failure=True), {}),
+        (SEARCHING, evidence_read(same_boot=True, dirty_end=False, no_failure=True), {}),
         (SEARCHING, evidence_read(other_session_wrote=True), {}),
         (SEARCHING, evidence_read(dirty_end=False, evidence=(Evidence(1, True),)), {"evidence": (Evidence(1, True),)}),
         (SEARCHING, evidence_read(evidence=(Evidence(7, False),)), {"held": 7}),
@@ -177,12 +222,21 @@ LIVE = held(Flow(Stage.LIVE1, live1=Live1()), (replace(proven(0, -5), in_test=Tr
         (SEARCHING, evidence_read(), {"convict": (0,)}),
         (
             replace(LIVE, cores=(proven(0, -5), proven(1, -3), proven(2, 0))),
-            evidence_read(suspects=(1,)),
-            {"convict": (1,)},
+            evidence_read(suspects=((1, -4),)),
+            {"convict": (1,), "suspected_at": ((1, -4),)},
         ),
         (LIVE, evidence_read(), {"flow_crash": True}),
         (replace(LIVE, cores=(proven(0, -5), proven(1, -3), proven(2, 0))), evidence_read(), {"incident": True}),
-        (LIVE, evidence_read(stale_db=True), {"lost": 0, "incident": True, "at_stock": True}),
+        (LIVE, evidence_read(stale_db=True), {"lost": 0, "incident": True}),
+        (LIVE, evidence_read(stale_db=True, no_failure=True), {"lost": None, "incident": True}),
+        (LIVE, evidence_read(dirty_end=False, stale_db=True), {"lost": 0}),
+        (SEARCHING, evidence_read(dirty_end=False, stale_db=True), {"lost": 0}),
+        (SEARCHING, evidence_read(other_session_wrote=True, stale_db=True), {}),
+        (
+            replace(LIVE, cores=(proven(0, -5), proven(1, -3), proven(2, 0))),
+            evidence_read(dirty_end=False, stale_db=True),
+            {},
+        ),
     ],
 )
 @pytest.mark.req(
@@ -198,11 +252,14 @@ LIVE = held(Flow(Stage.LIVE1, live1=Live1()), (replace(proven(0, -5), in_test=Tr
     "L18.d.4.3e",
     "L18.d.4.3g",
     "L18.d.4.3h",
+    "L18.d.4.3clean",
     "VERDICT.23",
     "VERDICT.24",
 )
 def test_crash_attribution_follows_the_spec_order(state, event, expected):
-    verdict = attribute(state, event)
+    spec = TestSpec(Klass.T1, 0, -5, (), 60.0, ((0, -5), (1, -3), (2, 0)), state.flow.stage)
+    in_flight = (spec, None) if state.core(0).in_test else None
+    verdict = attribute(state, replace(event, in_flight=in_flight), None, ())
     for field, value in expected.items():
         assert getattr(verdict, field) == value
     if not expected:
@@ -233,10 +290,34 @@ def test_a_readable_kernel_log_adds_no_note():
 def test_a_boot_whose_end_cannot_be_read_is_treated_as_a_crash_and_says_so_first():
     result = transition(SEARCHING, evidence_read(end_unread="journalctl -b exited 1"), WORLD)
     assert result.state.core(0).crash_count == 1
-    assert isinstance(result.effects[0], Announce) and result.effects[0].kind == "boot_end_unread"
-    assert result.effects[0].text == (
-        "the last boot's end could not be read, so it is treated as a crash: journalctl -b exited 1"
-    )
+    unread = next(effect for effect in result.effects if isinstance(effect, Announce))
+    assert isinstance(result.effects[0], Commit) and unread.kind == "boot_end_unread"
+    kinds = [type(effect) for effect in result.effects]
+    assert len(kinds) - 1 - kinds[::-1].index(WriteCO) < kinds.index(Announce)
+    assert unread.text == ("the last boot's end could not be read, so it is treated as a crash: journalctl -b exited 1")
+
+
+@pytest.mark.req("L18.d.4.death")
+def test_a_named_core_is_convicted_by_what_the_journal_shows_on_it_where_the_stored_state_says_otherwise():
+    named = evidence_read(evidence=(Evidence(1, False),))
+    at_stock = replace(LIVE, cores=(proven(0, -5), proven(1, 0), proven(2, 0)))
+    assert attribute(LIVE, named, None, ()).convict == (1,)
+    assert attribute(LIVE, replace(named, died_at=((1, 0),)), None, ()).convict == ()
+    assert attribute(at_stock, named, None, ()).convict == ()
+    assert attribute(at_stock, replace(named, died_at=((1, -4),)), None, ()).convict == (1,)
+    assert attribute(at_stock, replace(named, died_at=((0, -4),)), None, ()).convict == ()
+
+
+@pytest.mark.req("L18.d.4.death", "L18.d.4.charged")
+def test_a_crash_read_fails_and_charges_a_named_core_at_what_the_journal_shows_on_it():
+    convicted = transition(LIVE, evidence_read(evidence=(Evidence(1, False),), died_at=((1, -2),)), WORLD)
+    assert (convicted.state.core(1).value, convicted.state.core(1).fb) == (0, -2)
+    charged = transition(LIVE, evidence_read(evidence=(Evidence(1, True),), died_at=((1, -2),)), WORLD)
+    told = [e.text for e in charged.effects if isinstance(e, Announce) and e.kind == "record_unplaced"]
+    assert told == [
+        "core 1's machine check is charged to -2, its value when the last boot ended: its moment in that boot is not "
+        "known"
+    ]
 
 
 def test_a_readable_boot_end_adds_no_note():
@@ -249,16 +330,20 @@ def test_a_crash_in_a_multi_core_bisect_slot_is_the_group_s_fail_not_a_convictio
     run = BisectRun(Stage.LIVE1, 0, Klass.T1, (0, 1), ((0, -5), (1, -3)), ((0, 1),))
     cores = (replace(proven(0, -5), in_test=True), replace(proven(1, -3), in_test=True), proven(2, 0))
     state = replace(LIVE, cores=cores, flow=Flow(Stage.BISECT, live1=Live1(), bisect=run))
-    verdict = attribute(state, evidence_read(suspects=(0, 1)))
+    suspects = ((0, -5), (1, -3))
+    verdict = attribute(state, evidence_read(suspects=suspects), None, ())
     assert verdict.convict == ()
     assert verdict.flow_crash
+    between = replace(state, cores=(proven(0, -5), proven(1, -3), proven(2, 0)))
+    waiting = attribute(between, evidence_read(suspects=suspects), None, ())
+    assert (waiting.convict, waiting.incident) == ((), True)
 
 
 @pytest.mark.req("L18.d.4.3d")
 def test_a_bisect_single_core_head_in_test_is_convicted():
     run = BisectRun(Stage.LIVE1, 0, Klass.T1, (0, 1), ((0, -5), (1, -3)), ((1,),), (((0, 1), False),))
     state = replace(LIVE, flow=Flow(Stage.BISECT, live1=Live1(), bisect=run))
-    assert attribute(state, evidence_read()).convict == (1,)
+    assert attribute(state, evidence_read(), None, ()).convict == (1,)
 
 
 SLOT_VALUES = {0: -5, 1: -3, 2: -4}
@@ -297,6 +382,15 @@ def test_a_dead_boot_between_slots_of_an_all_core_bisection_charges_its_record_t
     ]
     during = transition(bisecting(Stage.STEADY, in_test=(0, 1, 2)), record, WORLD).state
     assert (during.core(1).fb, during.core(1).crash_count, during.flow.stage) == (SLOT_VALUES[1], 1, Stage.STEADY)
+
+
+@pytest.mark.req("EVENTS.judged")
+@pytest.mark.parametrize("charged", [None, -3])
+def test_a_machine_check_found_with_a_stale_database_is_told_as_one_at_stock_whatever_it_is_charged(charged):
+    result = transition(LIVE, evidence_read(stale_db=True, evidence=(Evidence(1, True, charged),)), WORLD)
+    said = [e.text for e in result.effects if isinstance(e, Announce) and e.kind == "judged"]
+    assert said[-1] == "core 1 at its stock value, corrected machine check, incidents 1 of 2"
+    assert result.state.core(1).value == LIVE.core(1).value
 
 
 @pytest.mark.parametrize("corrected", [False, True])
@@ -367,12 +461,26 @@ def test_a_crash_at_stock_reports_stock_unstable_and_changes_nothing():
     assert step.stock_unstable and step.record == rec
 
 
-@pytest.mark.parametrize("dirty", [True, False])
-def test_a_core_in_test_in_a_stage_that_never_tests_is_a_programming_error(dirty):
+def test_a_crash_with_a_core_in_test_in_a_stage_that_never_tests_is_a_programming_error():
     state = held(Flow(Stage.FINALIZE), (replace(proven(0, -5), in_test=True), proven(1, 0), proven(2, 0)))
-    event = evidence_read(same_boot=not dirty, dirty_end=dirty, stale_db=not dirty)
     with pytest.raises(ValueError):
-        transition(state, event, WORLD)
+        transition(state, evidence_read(), WORLD)
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_core_in_test_whose_test_left_no_row_is_judged_by_no_result_and_tested_again():
+    fake = fresh(2, [-8, -6], 1, max_offset=-12, k_1t=1)
+    start(fake)
+    while fake.worker is None:
+        assert fake.progress()
+    core = fake.worker.spec.core
+    cut = replace(
+        fake.state, lifecycle=Lifecycle.PAUSED, slot=None, pause=Pause(PauseReason.USER, "paused by the user")
+    )
+    read = CrashEvidenceRead(Resume(1), False, True, True, stale_db=True, co_now=((0, 0), (1, 0)))
+    after = transition(cut, read, fake.world()).state
+    assert (after.lifecycle, after.core(core).fb, after.core(core).in_test) == (Lifecycle.RUNNING, None, False)
+    assert after.core(core).value == cut.core(core).value
 
 
 @pytest.mark.req("D40.ccd", "D46", "INV.L09", "K40", "RV4")
@@ -454,3 +562,53 @@ def test_a_search_test_cut_short_is_retried_first_after_the_resume(ender):
     while fake.worker is None:
         fake.fire()
     assert fake.worker.spec.core == interrupted
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_record_of_the_test_s_row_stands_for_one_copy_the_log_holds_of_it_and_no_later_write_takes_it_away():
+    held = (Evidence(1, True, -3),)
+    logged = (Evidence(1, True), Evidence(1, True, -3), Evidence(1, True, -2), Evidence(1, False, -3))
+    read = evidence_read(dirty_end=False, evidence=logged)
+    assert attribute(LIVE, read, (), held).evidence == logged
+    unplaced = replace(read, evidence=logged[:1])
+    assert attribute(LIVE, unplaced, (), held).evidence == held
+    uncopied = replace(read, evidence=logged[3:])
+    assert attribute(LIVE, uncopied, (), held).evidence == (*held, *logged[3:])
+    assert attribute(LIVE, replace(read, other_session_wrote=True), (), held).evidence == held
+    fell_behind = attribute(LIVE, replace(read, stale_db=True), (), held).evidence
+    assert fell_behind == (*held, *(replace(ev, charged=0) for ev in logged[1:]))
+
+
+@pytest.mark.req("L18.d.4.unstored")
+def test_a_record_of_the_test_s_row_is_judged_where_the_log_s_moment_places_its_copy():
+    late = (Evidence(1, True, -3),)
+    read = evidence_read(dirty_end=False, evidence=late)
+    assert attribute(LIVE, read, (), (Evidence(1, True, 0),)).evidence == late
+    theirs = replace(read, evidence=(), theirs=(Evidence(1, True, -9),))
+    twice = (Evidence(1, True, -3), Evidence(1, True, -3))
+    assert attribute(LIVE, theirs, (), twice).evidence == late
+    assert attribute(LIVE, replace(theirs, other_session_wrote=True), (), twice).evidence == late
+
+
+@pytest.mark.req("L18.d.4.unstored")
+@pytest.mark.parametrize(
+    ("blamed", "lost"),
+    [((1,), None), ((0, 1), 0), ((0,), 0), ((), None), (None, None)],
+    ids=["the convicted core", "it and another", "another core", "any core", "no failure"],
+)
+def test_a_crash_decides_a_failure_where_it_convicts_every_core_the_failure_speaks_against(blamed, lost):
+    crashed = evidence_read(evidence=(Evidence(1, False, -3),))
+    verdict = attribute(LIVE, crashed, blamed, ())
+    assert (verdict.convict, verdict.lost) == ((1,), lost)
+
+
+@pytest.mark.req("VERDICT.46", "L18.c.marker")
+@pytest.mark.parametrize(
+    ("same_boot", "expected"),
+    [(True, {0: -8, 1: -7, 2: -6, 3: -4}), (False, {0: -8, 1: -7})],
+    ids=["the boot the session last ran in", "a later boot"],
+)
+def test_a_core_reads_what_the_tool_last_wrote_there_else_what_the_boot_first_showed(same_boot, expected):
+    session = replace(LIVE, base_co=((0, -5), (1, -5), (2, -6), (3, -4)))
+    first_read, written = {0: -7, 1: -7, 3: -9}, {0: -8, 3: -9}
+    assert expected_on(session, first_read, written, same_boot) == expected

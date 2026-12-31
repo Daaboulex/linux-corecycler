@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from corecycler.engine.backends.base import StressConfig
+from corecycler.engine.backends.base import StressConfig, StressMode
 from corecycler.engine.backends.ycruncher import YCruncherBackend
 from tests.test_backends import (
     _BULLDOZER_FLAGS,
@@ -38,7 +38,7 @@ def test_a_named_binary_is_used_instead_of_the_auto_choice(tmp_path, monkeypatch
     backend, work_dir = _prepared(launcher, tmp_path, StressConfig(cpus=(3, 19), binary="19-ZN2 ~ Kagari"))
     assert backend.get_command(StressConfig(cpus=(3, 19)), work_dir)[0].endswith("19-ZN2 ~ Kagari")
     (tmp_path / "auto").mkdir()
-    auto, auto_dir = _prepared(launcher, tmp_path / "auto", StressConfig(cpus=(3,)))
+    auto, auto_dir = _prepared(launcher, tmp_path / "auto", StressConfig(mode=StressMode.CUSTOM, cpus=(3,)))
     assert auto.get_command(StressConfig(cpus=(3,)), auto_dir)[0].endswith("24-ZN5 ~ Komari")
 
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,9 +21,10 @@ from PySide6.QtWidgets import (
 
 from corecycler.config.settings import TestProfile
 from corecycler.engine.backends import available_backends, get_backend
-from corecycler.engine.backends.base import FFTPreset, StressMode
+from corecycler.engine.backends.base import FFTPreset, StressConfig, StressMode
 from corecycler.engine.backends.mprime import FFT_RANGES
-from corecycler.gui.widgets import add_setting, note, setting_grid, spoken
+from corecycler.gui.widgets import add_setting, let_the_wheel_pass, note, setting_grid, spoken
+from corecycler.smu.commands import named_tjmax_c
 
 if TYPE_CHECKING:
     from corecycler.engine.topology import CPUTopology
@@ -100,6 +102,7 @@ def fft_label(preset: FFTPreset) -> str:
 FORM_FIELDS = (
     ("backend", "Program"),
     ("stress_mode", "Instruction set"),
+    ("tests", "Tests"),
     ("fft_preset", "FFT size"),
     ("fft_min", "Smallest FFT"),
     ("fft_max", "Largest FFT"),
@@ -115,12 +118,14 @@ FORM_FIELDS = (
 )
 
 
+NOT_TAKEN = (OverflowError, TypeError, ValueError)
+
+
 class ConfigTab(QWidget):
     def __init__(self, topology: CPUTopology | None = None) -> None:
         super().__init__()
         self._topology = topology
         self._applying = False
-        self._last_failed_cores: list[int] = []
         self._core_boxes: dict[int, QCheckBox] = {}
         self._setup_ui()
         self._preset.setCurrentIndex(self._preset.findData("STANDARD"))
@@ -135,6 +140,7 @@ class ConfigTab(QWidget):
         preset_column = QVBoxLayout(preset_group)
         self._preset = QComboBox()
         self._preset.setAccessibleName("Preset")
+        let_the_wheel_pass(self._preset)
         for key, preset in PRESETS.items():
             self._preset.addItem(preset.name, key)
         self._preset.addItem(CUSTOM_NAME, CUSTOM)
@@ -150,15 +156,21 @@ class ConfigTab(QWidget):
         self._backend_combo.addItems(available_backends())
         self._backend_combo.currentTextChanged.connect(self._on_program)
         add_setting(program, 0, "Program", self._backend_combo, "", "The program that puts the load on each core.")
+        self._mode_box = QWidget()
+        modes = setting_grid()
+        modes.setContentsMargins(0, 0, 0, 0)
         self._stress_mode_combo = QComboBox()
+        self._stress_mode_combo.currentIndexChanged.connect(self._show_what_runs)
         add_setting(
-            program,
-            1,
+            modes,
+            0,  # equivalent-mutant: the box's only row, an empty row above it takes no height
             "Instruction set",
             self._stress_mode_combo,
             "",
             "Which CPU instructions the test uses. Heavier ones draw more power and heat.",
         )
+        self._mode_box.setLayout(modes)
+        program.addWidget(self._mode_box, 1, 0, 1, 2)
         threads = (
             max((len(core.logical_cpus) for core in self._topology.cores.values()), default=1) if self._topology else 1
         )
@@ -198,6 +210,23 @@ class ConfigTab(QWidget):
         fft_column.addLayout(fft)
         fft_column.addWidget(self._fft_range_widget)
         program.addWidget(self._fft_box, 3, 0, 1, 2)
+        self._tests_box = QWidget()
+        tests = setting_grid()
+        tests.setContentsMargins(0, 0, 0, 0)
+        self._tests_combo = QComboBox()
+        self._offered_tests = 0  # equivalent-mutant: the first program shown sets it before anything reads it
+        add_setting(
+            tests,
+            0,  # equivalent-mutant: the box's only row, an empty row above it takes no height
+            "Tests",
+            self._tests_combo,
+            "",
+            "Which of the program's own tests run. In-cache tests load the core; the others also load memory.",
+        )
+        self._tests_box.setLayout(tests)
+        program.addWidget(self._tests_box, 4, 0, 1, 2)
+        self._runs_note = note("")
+        program.addWidget(self._runs_note, 5, 1)
         layout.addWidget(program_group)
 
         length_group = QGroupBox("Length")
@@ -229,14 +258,17 @@ class ConfigTab(QWidget):
 
         safety_group = QGroupBox("Safety and behaviour")
         safety = setting_grid()
+        own_maximum = named_tjmax_c(self._topology.model_name) if self._topology else None
+        self._hottest_limit = 115.0 if own_maximum is None else own_maximum
         self._max_temp_spin = QDoubleSpinBox()
-        self._max_temp_spin.setRange(50.0, 115.0)
+        self._max_temp_spin.setRange(50.0, self._hottest_limit)
         self._max_temp_spin.setDecimals(1)
         self._max_temp_spin.setValue(95.0)
         self._max_temp_spin.setFixedWidth(BOX_WIDTH)
-        add_setting(
-            safety, 0, "Temperature limit", self._max_temp_spin, DEGREES, "A test stops when the CPU gets this hot."
-        )
+        stops = "A test stops when the CPU gets this hot."
+        if own_maximum is not None:
+            stops += f" This CPU's own maximum is {own_maximum:.0f} {DEGREES}."
+        add_setting(safety, 0, "Temperature limit", self._max_temp_spin, DEGREES, stops)
         self._variable_load = QCheckBox()
         add_setting(
             safety,
@@ -272,10 +304,10 @@ class ConfigTab(QWidget):
         else:
             unread = "The CPU's cores could not be read, so no core can be ticked and no test can start."
             cores_column.addWidget(note(unread))
-        self._retest_failed_btn = QPushButton("Retest only the failed cores")
-        self._retest_failed_btn.setEnabled(False)
-        self._retest_failed_btn.clicked.connect(self._on_retest_failed)
-        cores_column.addWidget(self._retest_failed_btn)
+        self._retest_btn = QPushButton()
+        self.set_cores_to_retest([])
+        self._retest_btn.clicked.connect(lambda: self._tick(self._cores_to_retest))
+        cores_column.addWidget(self._retest_btn)
         layout.addWidget(cores_group)
         layout.addStretch()
 
@@ -285,6 +317,7 @@ class ConfigTab(QWidget):
         self._on_program(self._backend_combo.currentText())
 
         scroll = QScrollArea()
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidgetResizable(True)
         scroll.setWidget(content)
         outer = QVBoxLayout(self)
@@ -330,7 +363,39 @@ class ConfigTab(QWidget):
             self._stress_mode_combo.addItem(MODE_LABELS[mode], mode.name)
         index = self._stress_mode_combo.findData(chosen)
         self._stress_mode_combo.setCurrentIndex(max(index, 0))
+        self._mode_box.setVisible(self._stress_mode_combo.count() > 1)
         self._fft_box.setVisible(bool(backend.get_supported_fft_presets()))
+        self._tests_combo.clear()
+        for label, tests in backend.test_choices():
+            self._tests_combo.addItem(label, list(tests))
+        self._offered_tests = self._tests_combo.count()
+        self._tests_box.setVisible(self._offered_tests > 0)
+
+    def _show_what_runs(self) -> None:
+        backend = get_backend(self._backend_combo.currentText())
+        mode = self._stress_mode_combo.currentData()
+        said = ""
+        if mode is not None and backend.is_available():
+            try:
+                runs = backend.will_run(StressConfig(mode=StressMode[mode]))
+                said = "" if runs is None else f"{backend.name} will run {runs}"
+            except (OSError, RuntimeError) as exc:
+                said = f"Cannot start: {exc}"
+        self._runs_note.setText(said)
+        self._runs_note.setVisible(bool(said))
+
+    def _show_tests(self, tests: list[str] | None) -> None:
+        while self._tests_combo.count() > self._offered_tests:
+            self._tests_combo.removeItem(self._tests_combo.count() - 1)
+        held = [self._tests_combo.itemData(index) for index in range(self._tests_combo.count())]
+        if not held:
+            return
+        wanted = list(tests) if tests else held[0]
+        if wanted not in held and set(wanted) <= {test for choice in held for test in choice}:
+            self._tests_combo.addItem(", ".join(wanted), wanted)
+            held.append(wanted)
+        if wanted in held:
+            self._tests_combo.setCurrentIndex(held.index(wanted))
 
     def _on_fft_change(self) -> None:
         self._fft_range_widget.setVisible(self._fft_combo.currentData() == FFTPreset.CUSTOM.name)
@@ -349,6 +414,7 @@ class ConfigTab(QWidget):
             fft_min=self._fft_min_spin.value() if custom_fft else None,
             fft_max=self._fft_max_spin.value() if custom_fft else None,
             threads=self._threads_spin.value(),
+            tests=self._tests_combo.currentData(),
             seconds_per_core=self._time_spin.value(),
             cycle_count=self._cycles_spin.value(),
             stop_on_error=self._stop_on_error.isChecked(),
@@ -362,22 +428,46 @@ class ConfigTab(QWidget):
         )
 
     def set_profile(self, profile: TestProfile) -> tuple[str, ...]:
+        if profile.backend not in available_backends():
+            return (_not_taken(profile, "backend"),)
         before = self.get_profile()
+        try:
+            refused = self._show_and_compare(profile)
+        except NOT_TAKEN:
+            refused = (_not_taken(profile, self._first_raising(before, profile)),)
+        if refused:
+            self._show_profile(before)
+        return refused
+
+    def _show_and_compare(self, profile: TestProfile) -> tuple[str, ...]:
         self._show_profile(profile)
         shown = self.get_profile()
-        changed = tuple(
+        return tuple(
             f"{label}: the profile has {getattr(profile, name)!r}, the form would show {getattr(shown, name)!r}"
             for name, label in FORM_FIELDS
             if self._held(profile, name) != self._held(shown, name)
         )
-        if changed:
-            self._show_profile(before)
-        return changed
+
+    def _first_raising(self, before: TestProfile, profile: TestProfile) -> str:
+        """The field that makes the form raise when those of ``profile`` go into ``before`` one by one."""
+        taken = before
+        for name, _ in FORM_FIELDS:
+            taken = replace(taken, **{name: getattr(profile, name)})
+            try:
+                self._show_and_compare(taken)
+            except NOT_TAKEN:
+                break
+        return name
 
     def _held(self, profile: TestProfile, name: str) -> object:
         value = getattr(profile, name)
-        if name == "cores_to_test":
-            return sorted(self._core_boxes) if value is None else sorted(value)
+        match name:
+            case "cores_to_test":
+                return sorted(self._core_boxes) if value is None else sorted(value)
+            case "max_temperature":
+                return min(value, self._hottest_limit)
+            case "tests":
+                return value or next((list(tests) for _, tests in get_backend(profile.backend).test_choices()), None)
         return value
 
     def _show_profile(self, profile: TestProfile) -> None:
@@ -389,6 +479,7 @@ class ConfigTab(QWidget):
         if profile.fft_max:
             self._fft_max_spin.setValue(profile.fft_max)
         self._threads_spin.setValue(profile.threads)
+        self._show_tests(profile.tests)
         self._applying = True
         self._time_spin.setValue(profile.seconds_per_core)
         self._cycles_spin.setValue(profile.cycle_count)
@@ -399,25 +490,21 @@ class ConfigTab(QWidget):
         self._show_preset()
         self._stop_on_error.setChecked(profile.stop_on_error)
         self._max_temp_spin.setValue(profile.max_temperature)
-        self._tick(profile.cores_to_test or None)
+        self._tick(profile.cores_to_test)
 
     def _tick(self, cores: list[int] | None) -> None:
         for core, box in self._core_boxes.items():
             box.setChecked(cores is None or core in cores)
 
-    def set_failed_cores(self, failed_cores: list[int]) -> None:
-        self._last_failed_cores = failed_cores
-        self._retest_failed_btn.setEnabled(bool(failed_cores))
-        count = len(failed_cores)
-        self._retest_failed_btn.setText(
-            f"Retest only the {count} failed core{'s' if count != 1 else ''}"
-            if failed_cores
-            else "Retest only the failed cores"
-        )
+    def set_cores_to_retest(self, cores: list[int]) -> None:
+        self._cores_to_retest = cores
+        self._retest_btn.setEnabled(bool(cores))
+        which = {0: "cores", 1: "1 core"}.get(len(cores), f"{len(cores)} cores")
+        self._retest_btn.setText(f"Retest only the {which} that did not pass")
 
-    def _on_retest_failed(self) -> None:
-        if self._last_failed_cores:
-            self._tick(self._last_failed_cores)
+
+def _not_taken(profile: TestProfile, name: str) -> str:
+    return f"{dict(FORM_FIELDS)[name]}: the form cannot take {getattr(profile, name)!r}"
 
 
 def _spin(low: int, high: int, value: int) -> QSpinBox:

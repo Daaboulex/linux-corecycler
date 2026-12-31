@@ -189,8 +189,15 @@ def test_a_network_or_a_socket_beyond_the_cell_is_named(tmp_path, monkeypatch):
         (root / "run/user/bus").unlink()
 
 
-BASE = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--setenv", cell.INSIDE, "1"]
-BASE += ["--ro-bind", "/", "/", "--proc", "/proc", "--ro-bind", "/proc/sys", "/proc/sys", "--dev", "/dev"]
+def base(grants=""):
+    return [
+        *("bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--setenv", cell.INSIDE, "1"),
+        *("--setenv", cell.GRANTED, grants),
+        *("--ro-bind", "/", "/", "--proc", "/proc", "--ro-bind", "/proc/sys", "/proc/sys", "--dev", "/dev"),
+    ]
+
+
+BASE = base()
 
 
 def masked(base, skip_processes=False):
@@ -206,7 +213,10 @@ def test_the_cell_hides_the_home_and_shows_back_only_the_program_folders_under_i
     env = {"HOME": str(home), "XDG_RUNTIME_DIR": "/run/user/7", "PATH": f"{home / 'bin'}:{home / 'gone'}:/usr/bin"}
     line = cell.command(["true"], {**env, "PYTHONPATH": f"{work / 'scripts'}:{home}"}, [work])
     hidden = [
-        part for folder in ("/sys", "/run", "/tmp", str(home)) if Path(folder).is_dir() for part in ("--tmpfs", folder)
+        part
+        for folder in ("/sys", "/run", "/nix/var/nix/daemon-socket", "/tmp", str(home))
+        if Path(folder).is_dir()
+        for part in ("--tmpfs", folder)
     ]
     assert line == [
         *BASE,
@@ -223,7 +233,12 @@ def test_a_cell_without_a_home_or_a_runtime_folder_makes_neither(tmp_path, monke
     monkeypatch.setattr(cell, "privileged", masked)
     home = tmp_path / "none"
     line = cell.command(["true"], {"HOME": str(home), "PATH": f"{home / 'bin'}"}, [tmp_path])
-    hidden = [part for folder in ("/sys", "/run", "/tmp") if Path(folder).is_dir() for part in ("--tmpfs", folder)]
+    hidden = [
+        part
+        for folder in ("/sys", "/run", "/nix/var/nix/daemon-socket", "/tmp")
+        if Path(folder).is_dir()
+        for part in ("--tmpfs", folder)
+    ]
     assert line == [
         *BASE,
         *hidden,
@@ -240,7 +255,7 @@ def test_a_cell_without_a_home_or_a_runtime_folder_makes_neither(tmp_path, monke
 
 def test_no_contract_test_is_collected_in_a_cell():
     probes = ["tests/test_containment_live.py", "tests/test_hardware_contracts.py"]
-    _, output = fit.run(["--collect-only", "-q", "-p", "no:cacheprovider", *probes], 120, SCRIPTS.parent)
+    _, output = fit.run(["--collect-only", "-q", *probes], 120, SCRIPTS.parent)
     assert "no tests collected" in output, output
     assert "deselected" in output
 
@@ -374,3 +389,111 @@ def test_a_step_gives_the_lowest_free_memory_it_read_or_else_the_free_memory_at_
     monkeypatch.setattr(fit, "_tree", lambda pid: [pid])
     with tempfile.TemporaryFile("w+") as sink:
         assert fit._step(["true"], tmp_path, dict(os.environ), 60, sink) == ("done", 0, 0, lowest)
+
+
+def test_a_probe_cell_names_its_grants_and_binds_what_each_reaches_in_one_order_whatever_was_asked(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(cell, "privileged", masked)
+    line = cell.command(["true"], {"HOME": str(tmp_path / "none")}, [tmp_path], ("tools", "smu", "sys"))
+    hidden = [
+        part
+        for folder in ("/sys", "/run", "/nix/var/nix/daemon-socket", "/tmp")
+        if Path(folder).is_dir()
+        for part in ("--tmpfs", folder)
+    ]
+    assert line == [
+        *base("sys,smu,tools"),
+        *hidden,
+        *("--ro-bind", "/dev/null", "/proc/sysrq-trigger"),
+        *("--ro-bind", "/sys", "/sys", "--bind-try", cell.SMU, cell.SMU),
+        *("--bind", str(tmp_path), str(tmp_path), "--", "true"),
+    ]
+    with pytest.raises(ValueError, match="--grant names what no cell grants: session"):
+        cell.command(["true"], {}, [], ("session",))
+
+
+@pytest.mark.parametrize(("value", "grants"), [("", ()), ("sys", ("sys",)), ("sys,smu", ("sys", "smu"))])
+def test_the_grants_a_cell_was_given_are_read_from_its_environment(value, grants):
+    assert cell.granted({cell.GRANTED: value}) == grants
+    assert cell.granted({}) == ()
+
+
+def test_a_grant_no_cell_gives_is_refused_where_the_grants_are_read():
+    with pytest.raises(ValueError, match="CORECYCLER_GRANTS names what no cell grants: session, gpu"):
+        cell.granted({cell.GRANTED: "sys,session,gpu"})
+
+
+@pytest.mark.parametrize(("grants", "named"), [((), True), (("sys",), False), (("smu",), False), (("tools",), True)])
+def test_a_granted_reach_is_no_problem_and_an_ungranted_one_is(tmp_path, monkeypatch, grants, named):
+    monkeypatch.setenv("HOME", "/home/someone")
+    monkeypatch.setattr(cell.socket, "if_nameindex", lambda: [(1, "lo")])
+    root = fake_root(tmp_path)
+    (root / cell.SMU.lstrip("/")).mkdir(parents=True)
+    found = cell.problem(granted(root, f"{cell.SMU.lstrip('/')}/smu_args", 0o620), grants=grants)
+    assert (found is not None and found.endswith(f"smu_args {REACHED}")) is named
+
+
+@pytest.mark.parametrize(("grants", "collected"), [("sys", 1), ("sys,smu", 3)])
+def test_a_probe_run_collects_the_contract_tests_whose_grants_it_was_given(grants, collected):
+    env = {**os.environ, cell.GRANTED: grants}
+    _, output = fit.run(["--collect-only", "-q", "tests/test_hardware_contracts.py"], 120, SCRIPTS.parent, env)
+    assert f"{collected}/5 tests collected" in output, output
+
+
+def test_a_probe_run_collects_no_test_that_is_not_a_contract_test():
+    env = {**os.environ, cell.GRANTED: "sys,smu"}
+    _, output = fit.run(["--collect-only", "-q", "tests/test_smu_driver.py"], 120, SCRIPTS.parent, env)
+    assert "deselected" in output and "::" not in output, output
+
+
+@pytest.mark.parametrize(("fixture", "named"), [("contract_unknown.py", "('gpu',)"), ("contract_bare.py", "()")])
+def test_a_contract_test_naming_no_grant_or_one_no_cell_knows_stops_the_collection(fixture, named):
+    _, output = fit.run(["--collect-only", "-q", f"tests/fixtures/{fixture}"], 120, SCRIPTS.parent)
+    assert f"is a contract test naming {named}: it names the grants it needs" in output, output
+
+
+def test_fit_hands_its_grants_to_the_cell(monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        fit, "run", lambda args, timeout, cwd, most, grants: asked.append((args, most, grants)) or (True, "")
+    )
+    monkeypatch.setattr(sys, "argv", ["fit.py", "--grant", "sys", "--grant", "smu", "--", "-m", "contract"])
+    assert fit.main() == 0
+    assert asked == [(["-m", "contract"], None, ("sys", "smu"))]
+
+
+def test_a_tools_probe_runs_on_one_worker_under_the_shared_lock_and_refuses_while_another_holds_it(monkeypatch, capsys):
+    from corecycler.engine.heavy_test_lock import heavy_test_holder, take_heavy_test_lock
+
+    asked = []
+
+    def run(args, timeout, cwd, most, grants):
+        asked.append((most, grants, (heavy_test_holder() or "").partition(" ")[0]))
+        return True, ""
+
+    monkeypatch.setattr(fit, "run", run)
+    monkeypatch.setattr(sys, "argv", ["fit.py", "--grant", "tools", "--", "-m", "contract"])
+    assert fit.main() == 0
+    with take_heavy_test_lock("corecycler-gui"):
+        assert fit.main() == 4
+        held = f"another heavy test holds the shared lock: {heavy_test_holder()}"
+        assert capsys.readouterr().err == f"fit: {held}, and a tools probe runs only alone\n"
+        monkeypatch.setattr(sys, "argv", ["fit.py", "--grant", "sys", "--", "-m", "contract"])
+        assert fit.main() == 0
+    assert asked == [(1, ("tools",), "corecycler-tests"), (None, ("sys",), "corecycler-gui")]
+
+
+def test_a_socket_of_the_nix_daemon_is_named(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/someone")
+    monkeypatch.setattr(cell.socket, "if_nameindex", lambda: [(1, "lo")])
+    root = fake_root(tmp_path)
+    (root / "nix/var/nix/daemon-socket").mkdir(parents=True)
+    monkeypatch.chdir(root / "nix/var/nix/daemon-socket")
+    daemon = socket.socket(socket.AF_UNIX)
+    daemon.bind("socket")
+    try:
+        assert cell.problem(root) == f"a socket is reachable: {root / 'nix/var/nix/daemon-socket/socket'}"
+    finally:
+        daemon.close()
+        (root / "nix/var/nix/daemon-socket/socket").unlink()

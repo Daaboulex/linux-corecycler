@@ -11,10 +11,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 _DATETIME_FMT = "%Y-%m-%d %H:%M:%S"
-_DATE_FMT = "%Y-%m-%d"
 
 
-def format_local(iso: str, *, date_only: bool = False) -> str:
+def format_local(iso: str) -> str:
     """Format a stored ISO-8601 timestamp in the system local timezone.
 
     Accepts the UTC-aware strings written by ``HistoryDB._now_iso`` (e.g.
@@ -29,8 +28,8 @@ def format_local(iso: str, *, date_only: bool = False) -> str:
     try:
         dt = datetime.fromisoformat(iso)
     except ValueError, TypeError:
-        return iso[:10] if date_only else iso[:19].replace("T", " ")
+        return iso[:19].replace("T", " ")
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     local = dt.astimezone()
-    return local.strftime(_DATE_FMT if date_only else _DATETIME_FMT)
+    return local.strftime(_DATETIME_FMT)

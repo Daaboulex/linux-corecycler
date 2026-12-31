@@ -67,7 +67,7 @@ already holds by typing `sudo corecycler`.
 - **Machine-check poll:** `/sys/devices/system/machinecheck/machinecheck0/check_interval` is
   `0664 root:corecycler` when `machineCheckPoll.enable` is on (the default with
   `deviceAccess`). A group member can change how often the kernel polls every CPU's
-  machine-check banks; the tuner sets 5 s for its run and puts the old value back.
+  machine-check banks; every run and test sets 5 s while it lasts and puts the old value back.
 - **Sysrq trigger:** `/proc/sysrq-trigger` is `0220 root:corecycler` from each boot when
   `hangReset.enable` and `deviceAccess` are both on, so the hang watch can reset a hung
   machine without root. A group member can then run every sysrq function, not only the sync

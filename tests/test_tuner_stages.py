@@ -3,8 +3,10 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import math
 import random
 import re
+import signal
 import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -14,15 +16,26 @@ from types import SimpleNamespace
 import pytest
 
 from corecycler.config import tools
+from corecycler.engine import containment, execution
 from corecycler.engine import detector as kernel
 from corecycler.engine.backends import ycruncher
-from corecycler.engine.backends.base import Outcome, StressConfig, StressResult
-from corecycler.engine.backends.ycruncher import ALL_TESTS
+from corecycler.engine.backends.base import Outcome, StressConfig, StressMode, StressResult
+from corecycler.engine.backends.ycruncher import ALL_TESTS, YCruncherBackend
 from corecycler.engine.execution import Frozen, Heartbeat, Lane, Supervisor, _LaneRun
 from corecycler.engine.memory_budget import MemoryBudgetUnavailable
 from corecycler.monitor.hwmon import SensorRead
 from corecycler.tuner import live_hw, stages, telemetry
-from corecycler.tuner.machine.types import Group, Klass, Lifecycle, Load, MachineConfig, Mode, PauseReason, Stage
+from corecycler.tuner.machine.types import (
+    Group,
+    Klass,
+    Lifecycle,
+    Load,
+    MachineConfig,
+    Mode,
+    PauseReason,
+    Report,
+    Stage,
+)
 from corecycler.tuner.machine.types import TestSpec as Spec
 from corecycler.tuner.orders import Method
 from tests._tuner_world import fresh
@@ -59,6 +72,9 @@ def test_warm_is_one_sixty_second_slice_per_test_in_the_record_order_with_the_wa
     assert [s.tests for s in slices] == [(test,) for test in ALL_TESTS]
     assert all(s.duration == 60.0 and s.hold == (65.0, 55.0) and s.cpus == CPUS for s in slices)
     assert len(plan(Load.WARM, 150.0)) == 3 and plan(Load.WARM, 150.0)[-1].duration == 30.0
+    longer = plan(Load.WARM, 630.0)
+    assert [s.tests for s in longer] == [(test,) for test in (*ALL_TESTS, *ALL_TESTS[:3])]
+    assert [s.duration for s in longer] == [60.0] * 10 + [30.0]
 
 
 @pytest.mark.req("K26", "WARM.rest")
@@ -157,7 +173,7 @@ def test_burst_restarts_at_60_seconds_then_every_40_to_80_and_alternates_short_r
     segments = plan(Load.BURST, 480.0, seed)
     assert sum(s.duration for s in segments) == pytest.approx(480.0)
     assert segments[0].duration == 60.0
-    assert all(40.0 <= s.duration <= 80.0 for s in segments[1:-1])
+    assert all(40.0 <= s.duration <= 80.0 for s in segments)
     for index, s in enumerate(segments):
         assert ALL_TESTS[-len(s.tests) :] == s.tests
         assert s.cpus == CPUS or (len(s.cpus) in (2, 4) and set(s.cpus) <= set(FIRSTS))
@@ -168,6 +184,27 @@ def test_burst_restarts_at_60_seconds_then_every_40_to_80_and_alternates_short_r
 
 
 @pytest.mark.req("K28", "L25.d.idle")
+@pytest.mark.req("K27", "L25.g")
+@pytest.mark.parametrize("seconds", [100.0, 120.7, 160.0, 480.0, 487.3, 3600.0])
+def test_no_burst_restart_leaves_too_little_time_for_another_run_of_y_cruncher(seconds):
+    drawn = set()
+    for seed in range(200):
+        lengths = [s.duration for s in plan(Load.BURST, seconds, seed)]
+        drawn |= set(lengths[1:])
+        assert lengths[0] == 60.0
+        assert all(40.0 <= length <= 80.0 for length in lengths), (seed, lengths)
+        assert sum(lengths) == pytest.approx(seconds)
+    assert seconds <= 160.0 or (min(drawn) < 42.0 and max(drawn) > 78.0)
+
+
+@pytest.mark.req("K27")
+@pytest.mark.parametrize(
+    ("seconds", "lengths"), [(1.0, [1.0]), (60.0, [60.0]), (80.0, [80.0]), (80.5, [40.5, 40.0]), (99.0, [59.0, 40.0])]
+)
+def test_a_short_burst_restarts_y_cruncher_only_when_both_runs_last_40_s(seconds, lengths):
+    assert [s.duration for s in plan(Load.BURST, seconds)] == lengths
+
+
 @pytest.mark.parametrize("seed", range(20))
 def test_idle_wakes_a_few_cores_for_a_moment_between_long_freezes(seed):
     (idle,) = plan(Load.IDLE, 360.0, seed)
@@ -227,6 +264,8 @@ class Script:
     frozen_share: float = 0.0
     configs: list = field(default_factory=list)
     must_finish: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+    lanes: list = field(default_factory=list)
 
 
 def runner(script: Script, readings=None, detector=None, clocks=None, usable_mb=60_000):
@@ -249,10 +288,12 @@ def runner(script: Script, readings=None, detector=None, clocks=None, usable_mb=
                 self.freeze(duration / 2, self.sensors())
             self.observed.extend(script.events.pop(0) if script.events else [])
             elapsed = duration if outcome is Outcome.PASS else duration / 2
+            script.lanes.append(lanes[0])
+            note = (script.notes.pop(0) if script.notes else "") if outcome is Outcome.PASS else "d"
             result = StressResult(
                 lanes[0].core_id,
                 outcome,
-                "d",
+                note,
                 elapsed,
                 output=script.output,
                 speeds=((f"seg{len(script.seen)}", 1e9, outcome is Outcome.PASS),),
@@ -496,6 +537,8 @@ class SleepsThroughItsTest(FakeBackend):
 
     def finished(self, output: str) -> int:
         return 1
+
+    set_ups = YCruncherBackend.set_ups
 
 
 def fault_on(cpu: int) -> kernel.ProgramFault:
@@ -753,6 +796,233 @@ def test_a_burst_segment_whose_planned_gaps_pass_the_cap_runs_its_asked_seconds(
     assert report.seconds == pytest.approx(3.5, abs=0.25)
 
 
+class Machine:
+    """A CPU and the stress program on it, on a clock that moves only while the supervisor waits. The program sets
+    each of its tests up on one thread and then keeps one thread on each of its CPUs busy, less the ones it is short
+    of. The one that sets a test up works in it too, unless it is kept apart. Stopped, none of them runs, but the time
+    of its test runs on: a test whose time passed in a rest ends 0.1 s after the program is let run again, and the
+    next one is set up. One that renews its threads starts new ones for each test. The CPU heats while they run and
+    cools while they rest."""
+
+    SCOPE = "/user.slice/cc-test.scope"
+
+    def __init__(
+        self, set_up_s: float, short_of: int, heats_in_s: float, renews: bool = False, apart: bool = False
+    ) -> None:
+        self.now = 1_000.0
+        self.set_up_s, self.short_of, self.heats_in_s = set_up_s, short_of, heats_in_s
+        self.renews, self.apart = renews, apart
+        self.tctl, self.felt_at = 48.0, self.now
+        self.launched((0,), 10.0)
+
+    def launched(self, cpus: tuple[int, ...], test_s: float) -> None:
+        self.cpus, self.test_s, self.awake_s = cpus, test_s, 0.0
+        self.awake_since = self.test_since = self.now
+        self.tests = [(self.set_up_s, math.inf)]
+
+    def signalled(self, sig: signal.Signals) -> None:
+        if sig is signal.SIGSTOP:
+            self.awake_s, self.awake_since = self.awake(), None
+        elif sig is signal.SIGCONT:
+            self.awake_since = self.now
+            start, _ = self.tests[-1]
+            if self.awake_s > start and self.now - self.test_since >= self.test_s:
+                end = self.awake_s + 0.1
+                self.tests[-1:] = [(start, end), (end + self.set_up_s, math.inf)]
+                self.test_since = self.now
+
+    def awake(self) -> float:
+        return self.awake_s + (0.0 if self.awake_since is None else self.now - self.awake_since)
+
+    def worked(self) -> list[float]:
+        """How long each worker ran in each test."""
+        return [max(0.0, min(self.awake(), end) - start) for start, end in self.tests]
+
+    def finished(self) -> int:
+        return sum(end <= self.awake() for _, end in self.tests)
+
+    def threads(self, _scope: str) -> dict[int, float]:
+        generations = {100: sum(self.worked())}
+        if self.renews:
+            alive = enumerate(zip(self.tests, self.worked(), strict=True), start=1)
+            generations = {100 * n: ran for n, ((start, end), ran) in alive if start <= self.awake() < end}
+        ran = {first + n: s for first, s in generations.items() for n in range(1, 1 + self.workers())}
+        return {100: self.setting_up(), **ran}
+
+    def setting_up(self) -> float:
+        """How long the thread that sets the tests up ran."""
+        return self.awake() - (sum(self.worked()) if self.apart else 0.0)
+
+    def workers(self) -> int:
+        return max(0, len(self.cpus) - (not self.apart) - self.short_of)
+
+    def scope(self, _scope: str) -> float:
+        return self.setting_up() + self.workers() * sum(self.worked())
+
+    def sensors(self) -> SensorRead:
+        passed, self.felt_at = self.now - self.felt_at, self.now
+        if self.awake_since is None:
+            self.tctl = 48.0 + (self.tctl - 48.0) * math.exp(-passed / 9.0)
+        else:
+            self.tctl = min(80.0, self.tctl + 10.0 * passed / self.heats_in_s)
+        return at(self.tctl)
+
+    def runner(self, tmp_path, monkeypatch) -> live_hw.StressRunner:
+        machine = self
+
+        class OnThisMachine(Supervisor):
+            def _launch(self, run, cfg):
+                machine.launched(run.lane.cpus, cfg.seconds_per_test)
+                return super()._launch(run, cfg)
+
+            def _signal_group(self, run, sig):
+                machine.signalled(sig)
+                super()._signal_group(run, sig)
+
+        monkeypatch.setattr(kernel, "mce_settle_s", lambda: 0.0)
+        monkeypatch.setattr(execution, "time", SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(containment, "kill_scope", lambda _scope: None)
+        monkeypatch.setattr(containment, "scope_oom_kills", lambda _scope: 0)
+        monkeypatch.setattr(containment, "payload_cgroup", lambda _pid, _unit: self.SCOPE)
+        monkeypatch.setattr(containment, "scope_effective_cpus", lambda _scope: set(self.cpus))
+        monkeypatch.setattr(containment, "scope_thread_seconds", self.threads)
+        monkeypatch.setattr(containment, "scope_cpu_seconds", self.scope)
+        monkeypatch.setattr(SleepsThroughItsTest, "finished", lambda _backend, _output: self.finished())
+        scope = containment.Containment(prefix=[], unit="cc-test", scope=self.SCOPE)
+        return live_hw.StressRunner(
+            lambda: SleepsThroughItsTest(_child("import time; time.sleep(600)")),
+            tmp_path,
+            CORE_OF_CPU,
+            self.sensors,
+            lambda: dict.fromkeys(CPUS, 5000.0),
+            supervisor=partial(OnThisMachine, containment_for=lambda _cpus: scope),
+            detector=soak_detector([]),
+            budget=lambda n, floor: Budget(),
+            say=lambda _line: None,
+        )
+
+    def wait(self, timeout: float) -> bool:
+        self.now += timeout
+        return False
+
+    def test(
+        self, load: Load | None, klass: Klass, seed: int, tmp_path, monkeypatch, seconds: float | None = None
+    ) -> Report:
+        default = MachineConfig(Mode.CO, Method.SEQUENTIAL, (0,))
+        seconds = (
+            seconds
+            or {
+                None: default.test_seconds_1t if klass is Klass.T1 else default.test_seconds_2t,
+                Load.HOT: default.hot_seconds,
+                **{Load(name): asked for name, asked in default.stage_seconds},
+            }[load]
+        )
+        cpus = CPUS if load is not None else (0,) if klass is Klass.T1 else (0, 4)
+        asked = replace(spec(load, seconds), klass=klass, cpus=cpus, plan_seed=f"{seed}")
+        clock = SimpleNamespace(is_set=lambda: False, wait=self.wait)
+        return self.runner(tmp_path, monkeypatch).run(asked, clock)
+
+
+ON_SEVERAL_CPUS = [
+    pytest.param(None, Klass.T2, id="2t"),
+    pytest.param(Load.HOT, Klass.T1, id="hot"),
+    pytest.param(Load.BURST, Klass.T1, id="burst"),
+    pytest.param(Load.WARM, Klass.T1, id="warm"),
+    pytest.param(Load.IDLE, Klass.T1, id="idle"),
+]
+
+
+@pytest.mark.req("VERDICT.41", "HOLD.planned", "D120", "D124.idle")
+@pytest.mark.parametrize("apart", [False, True], ids=["set up by a worker", "set up by a thread apart"])
+@pytest.mark.parametrize(("load", "klass"), [pytest.param(None, Klass.T1, id="1t"), *ON_SEVERAL_CPUS])
+def test_a_program_that_keeps_its_cpus_busy_whenever_it_may_run_passes_every_load_at_its_default_length(
+    load, klass, apart, tmp_path, monkeypatch
+):
+    for seed in range(4):
+        machine = Machine(set_up_s=0.4, short_of=0, heats_in_s=0.6, apart=apart)
+        report = machine.test(load, klass, seed, tmp_path, monkeypatch)
+        assert (report.group, report.skipped) == (Group.PASS, ""), (seed, report.detail)
+
+
+@pytest.mark.req("VERDICT.41", "VERDICT.floor", "D124.idle")
+@pytest.mark.parametrize("renews", [False, True], ids=["one set of threads", "new threads for each test"])
+@pytest.mark.parametrize(
+    ("load", "seconds", "set_up_s", "seeds"),
+    [
+        (Load.IDLE, 120.0, 0.2, (0, 11, 18, 26, 32, 48)),
+        (Load.IDLE, 120.0, 0.4, (2, 20, 101, 108, 116, 179)),
+        (Load.IDLE, 120.0, 0.4, (669, 3919, 4493, 5495)),
+        (Load.IDLE, 120.0, 0.6, (135, 146, 157, 192)),
+        (Load.IDLE, None, 0.4, (0, 1, 2)),
+        (Load.BURST, None, 0.4, (0, 1)),
+    ],
+    ids=[
+        "short idle",
+        "short idle that is mostly set-ups",
+        "short idle that is mostly its first set-up",
+        "short idle on a slower machine",
+        "idle",
+        "burst",
+    ],
+)
+def test_a_program_that_sets_each_of_its_tests_up_on_one_thread_passes_the_loads_that_rest_it(
+    load, seconds, set_up_s, seeds, renews, tmp_path, monkeypatch
+):
+    for seed in seeds:
+        report = Machine(set_up_s, 0, 0.6, renews).test(load, Klass.T1, seed, tmp_path, monkeypatch, seconds)
+        assert report.group is Group.PASS, (seed, report.detail)
+
+
+@pytest.mark.req("VERDICT.41", "K26")
+@pytest.mark.parametrize("seconds", [121.0, 481.0, 484.0])
+def test_a_warm_test_a_moment_longer_than_its_slices_passes(seconds, tmp_path, monkeypatch):
+    report = Machine(0.3, 0, 0.6).test(Load.WARM, Klass.T1, 0, tmp_path, monkeypatch, seconds)
+    assert report.group is Group.PASS, report.detail
+    assert report.seconds >= seconds
+
+
+@pytest.mark.req("VERDICT.41")
+@pytest.mark.parametrize("renews", [False, True])
+@pytest.mark.parametrize(("load", "klass"), ON_SEVERAL_CPUS)
+def test_a_program_one_thread_short_of_its_cpus_passes_no_load(load, klass, renews, tmp_path, monkeypatch):
+    widths = set()
+    for seed in range(4):
+        machine = Machine(0.5, 1, 0.6, renews)
+        report = machine.test(load, klass, seed, tmp_path, monkeypatch)
+        widths.add(len(machine.cpus))
+        assert (report.group is Group.PASS) == (machine.cpus[1:] == ()), (seed, report.detail)
+    assert max(widths) > 1
+
+
+@pytest.mark.req("VERDICT.41", "VERDICT.floor")
+@pytest.mark.parametrize("renews", [False, True])
+@pytest.mark.parametrize(("load", "klass"), ON_SEVERAL_CPUS[:-1])
+def test_the_thread_that_sets_the_tests_up_does_not_stand_in_for_a_missing_one(
+    load, klass, renews, tmp_path, monkeypatch
+):
+    for seed in range(4):
+        report = Machine(0.5, 1, 0.6, renews, apart=True).test(load, klass, seed, tmp_path, monkeypatch)
+        assert "too few threads ran" in report.detail, (seed, report.group, report.detail)
+
+
+@pytest.mark.req("K26")
+@pytest.mark.parametrize(
+    ("seconds", "lengths"),
+    [
+        (2.5, [2.5]),
+        (89.0, [89.0]),
+        (90.0, [60.0, 30.0]),
+        (481.0, [60.0] * 7 + [61.0]),
+        (509.0, [60.0] * 7 + [89.0]),
+        (510.0, [60.0] * 8 + [30.0]),
+    ],
+)
+def test_the_last_warm_slice_takes_a_rest_shorter_than_half_a_slice(seconds, lengths):
+    slices = plan(Load.WARM, seconds)
+    assert [one.duration for one in slices] == lengths
+    assert [one.must_finish_a_test for one in slices] == [length >= 60.0 for length in lengths]
+
+
 @pytest.mark.req("WARM.rest", "WARM.tctl")
 def test_a_warm_test_on_a_cpu_resting_above_55_c_releases_its_hold_and_runs_its_asked_seconds(tmp_path, monkeypatch):
     got = []
@@ -961,6 +1231,14 @@ def test_a_failing_all_core_segment_reports_the_cores_y_cruncher_named(outcome, 
     assert (report.named, report.output) == (named, log)
 
 
+@pytest.mark.req("SUSPECT.group")
+@pytest.mark.parametrize("outcome", [Outcome.HUNG, Outcome.ABORTED, Outcome.SOFT_LOCKUP])
+def test_a_suspect_all_core_segment_ends_the_test_as_a_suspect_naming_its_outcome_and_no_core(outcome):
+    script = Script([outcome], output="Error(s) encountered on logical core 6.")
+    report = runner(script).run(spec(Load.HOT, 510.0), threading.Event())
+    assert (report.group, report.suspect, report.named) == (Group.SUSPECT, outcome.value, ())
+
+
 def test_a_cpu_the_topology_does_not_have_is_refused():
     script = Script([Outcome.COMPUTATION], output="Error(s) encountered on logical core 40.")
     with pytest.raises(ValueError, match="40"):
@@ -1042,7 +1320,7 @@ class Budget:
         return "fake budget"
 
 
-def memory_runner(outcomes, budget=None, available=True, seen=None):
+def memory_runner(outcomes, budget=None, available=True, seen=None, noted=()):
     class LaneSupervisor:
         def __init__(self, **kwargs):
             self.backend = kwargs["backend"]
@@ -1057,7 +1335,7 @@ def memory_runner(outcomes, budget=None, available=True, seen=None):
                 lane.core_id: StressResult(
                     lane.core_id,
                     outcomes.get(lane.core_id, Outcome.PASS),
-                    f"lane {lane.core_id}",
+                    f"lane {lane.core_id}" if lane.core_id in (*outcomes, *noted) else "",
                     duration,
                     output="" if lane.core_id not in outcomes else f"out {lane.core_id}",
                 )
@@ -1114,6 +1392,24 @@ def test_memory_names_each_silicon_lane_and_an_apparatus_lane_alone_is_no_silico
     _, run = memory_runner({3: Outcome.STALL}, seen=[])
     report = run.run(spec(Load.MEMORY, 300.0), threading.Event())
     assert (report.group, report.named) == (Group.APPARATUS, ())
+
+
+@pytest.mark.req("SUSPECT.group", "SUSPECT.rank")
+@pytest.mark.parametrize(
+    ("outcomes", "group", "suspect"),
+    [
+        ({2: Outcome.ABORTED, 3: Outcome.CUT_SHORT}, Group.SUSPECT, "aborted"),
+        ({2: Outcome.HUNG, 3: Outcome.OUTSIDE_KILL}, Group.APPARATUS, ""),
+        ({2: Outcome.SOFT_LOCKUP, 3: Outcome.COMPUTATION}, Group.SILICON, ""),
+    ],
+    ids=["beside a lane it cut short", "beside an outside kill", "beside a silicon lane"],
+)
+def test_a_memory_lane_s_suspect_is_the_test_s_suspect_naming_no_core_unless_another_lane_outranks_it(
+    outcomes, group, suspect
+):
+    _, run = memory_runner(outcomes, seen=[])
+    report = run.run(spec(Load.MEMORY, 300.0), threading.Event())
+    assert (report.group, report.named, report.suspect) == (group, (3,) if group is Group.SILICON else (), suspect)
 
 
 def unavailable(n, floor):
@@ -1236,7 +1532,7 @@ def test_every_burst_segment_waits_at_most_two_tests_and_four_seconds_and_no_idl
                 )
                 windows.append(backend.progress_window(config))
     two_tests = 2 * stages.BURST_PER_TEST_S
-    assert min(burst) == two_tests and two_tests + 3.9 < max(burst) <= two_tests + 4.0
+    assert two_tests + 0.3 <= min(burst) and two_tests + 3.9 < max(burst) <= two_tests + 4.0
     assert set(idle) == {None}
 
 
@@ -1258,6 +1554,20 @@ def test_each_test_hands_its_supervisor_the_longest_rest_of_its_own_plan():
     runner(script).run(one, threading.Event())
     runner(script).run(replace(one, klass=Klass.T2, cpus=(0, 16)), threading.Event())
     assert [cfg.longest_rest_s for cfg in script.configs] == [1.0, 0.0]
+
+
+@pytest.mark.req("YC.ceiling")
+def test_no_test_of_the_tuner_puts_a_ceiling_on_the_binary():
+    assert not ycruncher.BEYOND_THE_MODE[StressMode.CUSTOM]
+    for load in (Load.HOT, Load.WARM, Load.BURST, Load.IDLE):
+        script = Script([Outcome.PASS] * 500)
+        runner(script).run(spec(load), threading.Event())
+        assert {cfg.mode for cfg in script.configs} == {StressMode.CUSTOM}, load
+    one = Spec(Klass.T1, 0, -5, (0,), 20.0, ((0, -5),), Stage.SEARCH, thermal_limit_c=95.0)
+    script = Script([Outcome.PASS, Outcome.PASS], sampled=False)
+    runner(script).run(one, threading.Event())
+    runner(script).run(replace(one, klass=Klass.T2, cpus=(0, 16)), threading.Event())
+    assert [cfg.mode for cfg in script.configs] == [StressMode.CUSTOM, StressMode.CUSTOM]
 
 
 @pytest.mark.req("D124", "D124.idle")
@@ -1435,3 +1745,26 @@ def test_a_two_thread_test_gives_y_cruncher_the_memory_the_owner_s_r4_record_ran
     runner(script).run(two, threading.Event())
     runner(script).run(one, threading.Event())
     assert script.memory == [41, 13]
+
+
+@pytest.mark.req("VERDICT.42")
+def test_an_all_core_pass_keeps_each_segments_note_before_its_load_share():
+    warm = runner(Script([Outcome.PASS] * 8, notes=["n1", "", "n3"])).run(spec(Load.WARM), threading.Event())
+    assert (warm.group, warm.detail) == (Group.PASS, "n1; n3; the load ran 480.0 of 480.0 s (100%)")
+
+
+@pytest.mark.req("VERDICT.42")
+def test_a_memory_pass_keeps_each_lanes_note_and_a_failure_names_only_its_lanes():
+    _, run = memory_runner({}, seen=[], noted=(1, 3))
+    assert run.run(spec(Load.MEMORY, 300.0), threading.Event()).detail == "core 1: lane 1; core 3: lane 3"
+    _, run = memory_runner({}, seen=[])
+    assert run.run(spec(Load.MEMORY, 300.0), threading.Event()).detail == ""
+
+
+@pytest.mark.req("VERDICT.42")
+def test_a_one_thread_test_names_the_cpus_sharing_its_core_and_a_two_thread_test_none():
+    script = Script([Outcome.PASS, Outcome.PASS], sampled=False)
+    one = Spec(Klass.T1, 0, -5, (0,), 20.0, ((0, -5),), Stage.SEARCH, thermal_limit_c=95.0)
+    runner(script).run(one, threading.Event())
+    runner(script).run(replace(one, klass=Klass.T2, cpus=(0, 4)), threading.Event())
+    assert [lane.shares_core for lane in script.lanes] == [(4,), ()]

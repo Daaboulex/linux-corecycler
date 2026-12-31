@@ -3,6 +3,7 @@ them ever load the machine at once. docs/usage.md gives tools outside this repos
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 from datetime import datetime
@@ -10,6 +11,8 @@ from io import FileIO
 from typing import BinaryIO
 
 from corecycler.config.paths import hand_back, heavy_test_lock_path, invoking_uid
+
+GUI_TOOL = "corecycler-gui"
 
 
 class HeavyTestRefused(Exception):
@@ -37,6 +40,23 @@ def take_heavy_test_lock(tool: str) -> BinaryIO:
         return lock
     lock.close()
     raise HeavyTestRefused(refusal)
+
+
+def heavy_test_holder() -> str | None:
+    """The line of the tool that holds the lock now, without taking the lock from anyone; None when no tool is seen to
+    hold it. Taking the lock names an error that this leaves unsaid."""
+    with contextlib.suppress(OSError), FileIO(heavy_test_lock_path(invoking_uid())) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _holder(lock)
+    return None
+
+
+def held_since(tool: str) -> datetime | None:
+    """When ``tool`` took the lock it holds now, by the line it wrote; None when it is not seen to hold it."""
+    name, _, said = (heavy_test_holder() or "").partition(" ")
+    return datetime.fromisoformat(said.split()[-1]) if name == tool else None
 
 
 def _private(path: str, flags: int) -> int:

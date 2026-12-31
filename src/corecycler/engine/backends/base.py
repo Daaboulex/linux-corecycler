@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from corecycler.config import tools
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Collection
 
 
 class OutcomeKind(Enum):
     SILICON = auto()
     ENVIRONMENT = auto()
     APPARATUS = auto()
+    SUSPECT = auto()
     PASS = auto()
 
 
@@ -40,6 +44,9 @@ class Outcome(StrEnum):
     NO_WORK_DONE = "no_work_done", OutcomeKind.APPARATUS
     UNVERIFIED = "unverified", OutcomeKind.APPARATUS
     HELD_TOO_LONG = "held_too_long", OutcomeKind.APPARATUS
+    ABORTED = "aborted", OutcomeKind.SUSPECT
+    HUNG = "hung", OutcomeKind.SUSPECT
+    SOFT_LOCKUP = "soft_lockup", OutcomeKind.SUSPECT
     CUT_SHORT = "cut_short", OutcomeKind.APPARATUS
     PASS = "pass", OutcomeKind.PASS
 
@@ -82,6 +89,12 @@ def read_text(path: Path) -> str:
     return path.read_bytes().decode("utf-8", errors="replace")
 
 
+@functools.cache
+def _digest(path: Path, *_file: int) -> str:
+    with path.open("rb") as program:
+        return hashlib.file_digest(program, "sha256").hexdigest()[:12]
+
+
 class StressMode(Enum):
     SSE = auto()
     AVX = auto()
@@ -117,6 +130,16 @@ class StressConfig:
     longest_rest_s: float = 0.0
 
 
+VERDICT_WORDS: dict[bool | None, str] = {True: "PASS", False: "FAIL", None: "no verdict"}
+
+
+def joint_verdict(rounds: Collection[bool | None]) -> bool | None:
+    """What a core's rounds say together: a failure fails it, else a round without a verdict leaves it without one."""
+    if False in rounds:
+        return False
+    return True if rounds and None not in rounds else None
+
+
 @dataclass(frozen=True, slots=True)
 class StressResult:
     core_id: int
@@ -131,6 +154,11 @@ class StressResult:
     @property
     def passed(self) -> bool:
         return self.outcome is Outcome.PASS
+
+    @property
+    def verdict(self) -> bool | None:
+        """Whether the core passed; None when the test says nothing about the core."""
+        return {OutcomeKind.PASS: True, OutcomeKind.SILICON: False}.get(self.outcome.kind)
 
 
 class StressBackend(ABC):
@@ -159,6 +187,24 @@ class StressBackend(ABC):
             raise RuntimeError(f"{self.name} binary not found")
         return self._binary
 
+    def program(self, config: StressConfig) -> Path:
+        """The file a start with these settings runs; an OSError or a RuntimeError says why it cannot run."""
+        return Path(self.require_binary())
+
+    def program_text(self, config: StressConfig) -> str:
+        """That file by its name and the start of its SHA-256, which tells one build from another, or why it cannot be
+        named."""
+        try:
+            program = self.program(config)
+        except (OSError, RuntimeError) as exc:
+            return str(exc)
+        try:
+            file = program.resolve()
+            stat = file.stat()
+            return f"{program.name} {_digest(file, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)}"
+        except OSError as exc:
+            return f"{program.name} unreadable: {exc.strerror}"
+
     @abstractmethod
     def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
         """Build the command line for the stress test (without the containment prefix)."""
@@ -175,14 +221,32 @@ class StressBackend(ABC):
         """How many tests the output shows finished, passed or failed; by default one per speed figure."""
         return len(self.speeds(output))
 
+    def set_ups(self, output: str) -> int:
+        """How many tests the program has set up on one CPU while the others of its lane waited."""
+        return 0
+
+    def test_choices(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """The program's own tests a run may be limited to, each choice under its name and the first one the default;
+        none where the program has no such choice."""
+        return ()
+
+    def will_run(self, config: StressConfig) -> str | None:
+        """What the program runs for these settings where they do not name it, for a form to show before a start; an
+        OSError or a RuntimeError says why it cannot run."""
+        return None
+
     def progress_window(self, config: StressConfig) -> float | None:
         """Seconds with no newly finished test after which a run is hung, counting the run's planned rests and never
         its heat or unread holds; None when the backend cannot tell."""
         return None
 
+    def last_check_s(self, command: list[str]) -> float:
+        """Seconds the program this command starts may go on after SIGTERM to check its work once more."""
+        return 0.0
+
     @abstractmethod
     def get_supported_modes(self) -> list[StressMode]:
-        """Return list of stress modes this backend supports."""
+        """The instruction sets a run may be limited to; one alone is no choice, and a form offers none."""
 
     def get_supported_fft_presets(self) -> list[FFTPreset]:
         """Return list of FFT presets this backend supports. Override if applicable."""

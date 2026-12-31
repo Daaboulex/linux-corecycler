@@ -5,7 +5,10 @@ from __future__ import annotations
 import contextlib
 import ctypes.util
 import errno
+import itertools
+import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -23,7 +26,14 @@ import pytest
 
 from corecycler.config.tools import Resolution
 from corecycler.engine import containment, execution, topology
-from corecycler.engine.backends.base import LaneSignal, Outcome, StressBackend, StressConfig, StressMode
+from corecycler.engine.backends.base import (
+    LaneSignal,
+    Outcome,
+    OutcomeKind,
+    StressBackend,
+    StressConfig,
+    StressMode,
+)
 from corecycler.engine.backends.mprime import MprimeBackend
 from corecycler.engine.backends.stress_ng import StressNgBackend
 from corecycler.engine.backends.stressapptest import StressapptestBackend
@@ -38,6 +48,7 @@ from corecycler.engine.detector import (
 )
 from corecycler.engine.execution import (
     Frozen,
+    Heartbeat,
     Lane,
     SuperviseHooks,
     Supervisor,
@@ -51,8 +62,6 @@ from tests.test_detector import LONE_DECODER_RECORD, _append, _kmsg
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from corecycler.engine.execution import Heartbeat
 
 
 BUSY = "while True: pass"
@@ -269,6 +278,9 @@ def scripted(backend: type[StressBackend], code: str) -> StressBackend:
         def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
             return _child(code)
 
+        def last_check_s(self, command: list[str]) -> float:
+            return 0.0
+
     return Scripted()
 
 
@@ -479,6 +491,28 @@ def two_lanes(tmp_path: Path) -> list[Lane]:
     return [lane(tmp_path, 0, (0,)), lane(tmp_path, 1, (1,))]
 
 
+@pytest.mark.req("TEST.core")
+def test_a_child_a_test_starts_inherits_a_core_size_of_0_so_its_crash_leaves_no_core_dump():
+    code = "import resource; print(resource.getrlimit(resource.RLIMIT_CORE)[0])"
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert ran.stdout.strip() == "0"
+
+
+@pytest.mark.req("T23.memory.launch")
+def test_a_lane_starts_its_stress_process_only_through_launch(tmp_path):
+    started: list = []
+    start = execution.launch
+
+    def recorded(cmd, **streams):
+        started.append(sorted(streams))
+        return start(cmd, **streams)
+
+    supervisor, _, _ = make_supervisor(FakeBackend())
+    with patch.object(execution, "launch", side_effect=recorded):
+        run_one(supervisor, lane(tmp_path), 0.2)
+    assert started == [["cwd", "stderr", "stdout"]]
+
+
 class TestLaunchRefusals:
     @pytest.mark.req("VERDICT.13")
     def test_prepare_failure_is_not_started(self, tmp_path):
@@ -636,14 +670,18 @@ class TestOutcomeGrading:
             (137, signal.SIGTERM, Outcome.OUTSIDE_KILL),
             (-signal.SIGTERM, None, Outcome.OUTSIDE_KILL),
             (143, None, Outcome.OUTSIDE_KILL),
-            (-signal.SIGABRT, None, Outcome.UNEXPLAINED),
-            (-signal.SIGTRAP, signal.SIGTERM, Outcome.UNEXPLAINED),
+            (-signal.SIGABRT, None, Outcome.ABORTED),
+            (-signal.SIGABRT, signal.SIGKILL, Outcome.ABORTED),
+            (-signal.SIGTRAP, None, Outcome.ABORTED),
+            (-signal.SIGTRAP, signal.SIGTERM, Outcome.ABORTED),
+            (134, None, Outcome.UNEXPLAINED),
+            (133, None, Outcome.UNEXPLAINED),
             (7, None, Outcome.UNEXPLAINED),
             (1, signal.SIGTERM, Outcome.UNEXPLAINED),
             (139, None, Outcome.UNEXPLAINED),
         ],
     )
-    @pytest.mark.req("L25.e")
+    @pytest.mark.req("L25.e", "SUSPECT.abort")
     def test_exit_signal_maps_each_exit(self, returncode, sent, expected):
         found = exit_signal(returncode, sent)
         assert (found.outcome if found is not None else None) is expected
@@ -665,14 +703,11 @@ class TestVerdicts:
         assert "code 3" in verdict.detail
 
     def test_an_instant_exit_that_names_its_environment_fault_keeps_the_name(self, tmp_path):
-        class SatPayload(StressapptestBackend):
-            def get_command(self, config: StressConfig, work_dir: Path) -> list[str]:
-                return _child(
-                    "import sys; sys.stderr.write('Process Error: freepages < neededpages.\\n'); "
-                    "print('Status: FAIL - test encountered procedural errors'); sys.exit(1)"
-                )
-
-        supervisor, _, _ = make_supervisor(SatPayload())
+        refused = (
+            "import sys; sys.stderr.write('Process Error: freepages < neededpages.\\n'); "
+            "print('Status: FAIL - test encountered procedural errors'); sys.exit(1)"
+        )
+        supervisor, _, _ = make_supervisor(scripted(StressapptestBackend, refused))
         verdict = run_one(supervisor, lane(tmp_path), 10.0)
         assert verdict.outcome is Outcome.NOT_STARTED
         assert "freepages < neededpages" in verdict.detail
@@ -687,15 +722,17 @@ class TestVerdicts:
         assert verdict.outcome is Outcome.COMPUTATION
         assert "FATAL" in verdict.detail
 
-    @pytest.mark.req("VERDICT.1")
+    @pytest.mark.req("VERDICT.43")
     @pytest.mark.real_cpu_time
-    def test_a_clean_exit_that_did_its_work_passes(self, tmp_path):
+    def test_a_clean_exit_before_the_deadline_has_no_verdict_though_it_did_its_work(self, tmp_path):
         backend = FakeBackend(_child("import time; time.sleep(1.5)"))
         supervisor, _, _ = make_supervisor(backend)
         with one_busy_cpu():
             verdict = run_one(supervisor, lane(tmp_path), 2.0)
-        assert verdict.outcome is Outcome.PASS
+        assert verdict.outcome is Outcome.UNEXPLAINED
         assert verdict.duration_seconds < 2.0
+        early = re.match(r"stress ended by itself (\d+\.\d)s before the end of its stress", verdict.detail)
+        assert 0.2 <= float(early.group(1)) <= 0.8
 
     @pytest.mark.req("VERDICT.15")
     @pytest.mark.real_cpu_time
@@ -766,6 +803,7 @@ class TestLoadProof:
         assert verdict.outcome is Outcome.NO_WORK_DONE
         assert "no work done" in verdict.detail
 
+    @pytest.mark.req("VERDICT.1")
     def test_a_payload_that_loads_its_cpus_passes(self, tmp_path):
         backend = FakeBackend(_child(BUSY))
         supervisor, _, _ = make_supervisor(backend)
@@ -838,6 +876,208 @@ class TestLoadProof:
             verdict = run_one(supervisor, lane(tmp_path), duration)
         assert past_the_deadline.is_set()
         assert verdict.outcome is Outcome.PASS
+
+
+CHECKS_ONCE_MORE = """
+import signal, time
+hit = []
+def on_term(*_):
+    open("termed", "w").close()
+    hit.append(time.monotonic())
+signal.signal(signal.SIGTERM, on_term)
+open("ready", "w").close()
+while not hit or time.monotonic() - hit[0] < {hold}:
+    time.sleep(0.01)
+"""
+
+
+DIES_ON_CORE_1 = """
+import glob, os, sys, time
+if "core_1" in os.getcwd():
+    while not glob.glob("../../core_0/run-*/ready"):
+        time.sleep(0.01)
+    sys.exit(3)
+"""
+
+
+class TestTheLastCheck:
+    """A program told to stop that then goes through all its memory once more, as stressapptest does."""
+
+    @staticmethod
+    def _supervisor(one: Lane, hold: float, allowed: float, **given):
+        backend = FakeBackend(_child(CHECKS_ONCE_MORE.format(hold=hold)))
+        backend.last_check_s = lambda _command: allowed
+        ready = holds_the_deadline_until(lambda: any(one.work_dir.glob("run-*/ready")))
+        return make_supervisor(backend, hooks=ready, **given)
+
+    @staticmethod
+    def _checking(one: Lane) -> bool:
+        return any(one.work_dir.glob("run-*/termed"))
+
+    @pytest.fixture(autouse=True)
+    def short_grace(self):
+        with patch.object(execution, "STOP_GRACE_SECONDS", 0.3), one_busy_cpu():
+            yield
+
+    @pytest.mark.req("K20.last")
+    def test_a_run_that_came_to_its_end_waits_for_it_and_passes_with_its_asked_seconds(self, tmp_path):
+        one = lane(tmp_path)
+        supervisor, _, _ = self._supervisor(one, hold=1.5, allowed=30.0)
+        started = time.monotonic()
+        verdict = run_one(supervisor, one, 1.0)
+        assert verdict.outcome is Outcome.PASS, verdict.detail
+        assert verdict.duration_seconds == pytest.approx(1.0, abs=0.4)
+        assert time.monotonic() - started < 15.0
+
+    @pytest.mark.req("K20.last")
+    def test_lanes_that_stop_together_wait_for_the_longest_of_their_last_checks(self, tmp_path):
+        backend = FakeBackend(_child(CHECKS_ONCE_MORE.format(hold=1.5)))
+        backend.get_command = lambda _config, work_dir: [*backend.command, str(work_dir)]
+        backend.last_check_s = lambda command: 30.0 if "core_1" in command[-1] else 0.0
+        lanes = two_lanes(tmp_path)
+        ready = holds_the_deadline_until(lambda: all(any(one.work_dir.glob("run-*/ready")) for one in lanes))
+        supervisor, _, _ = make_supervisor(backend, hooks=ready)
+        verdicts = supervisor.run(lanes, StressConfig(), 1.0)
+        assert [verdict.outcome for verdict in verdicts.values()] == [Outcome.PASS] * 2
+
+    @pytest.mark.req("K20.last", "K20")
+    @pytest.mark.parametrize("allowed", [0.0, 0.6])
+    def test_a_program_that_needs_longer_than_it_is_allowed_is_killed_one_grace_later(self, tmp_path, allowed):
+        one = lane(tmp_path)
+        supervisor, _, _ = self._supervisor(one, hold=30.0, allowed=allowed)
+        started = time.monotonic()
+        verdict = run_one(supervisor, one, 1.0)
+        assert verdict.outcome is Outcome.DID_NOT_STOP
+        waited = float(re.search(r"did not stop within (\d+\.\d) s after SIGTERM", verdict.detail).group(1))
+        assert allowed + 0.3 <= waited + 0.05 and waited < allowed + 1.3
+        assert time.monotonic() - started < 1.0 + allowed + 3.0
+
+    @pytest.mark.req("K20.last", "EC.G1.stop")
+    @pytest.mark.parametrize("while_checking", [False, True])
+    def test_a_stop_by_the_user_waits_for_no_last_check(self, tmp_path, while_checking):
+        one = lane(tmp_path)
+        supervisor, stop, _ = self._supervisor(one, hold=30.0, allowed=30.0)
+        stopped = []
+
+        def stop_it() -> None:
+            within(10.0, lambda: self._checking(one) if while_checking else any(one.work_dir.glob("run-*/ready")))
+            stopped.append(time.monotonic())
+            stop.set()
+
+        threading.Thread(target=stop_it, daemon=True).start()
+        verdict = run_one(supervisor, one, 1.0 if while_checking else 60.0)
+        assert time.monotonic() - stopped[0] < 3.0
+        assert verdict.outcome is Outcome.CUT_SHORT
+        assert verdict.detail.startswith("stopped before its last check was done, and killed ")
+
+    @pytest.mark.req("K20.last")
+    def test_a_fault_on_any_lane_ends_the_run_without_the_last_check(self, tmp_path):
+        one = lane(tmp_path)
+        supervisor, _, _ = self._supervisor(one, hold=30.0, allowed=30.0)
+        supervisor.backend.findings = lambda _output, _dir: (LaneSignal(Outcome.COMPUTATION, "FATAL"),)
+        started = time.monotonic()
+        assert run_one(supervisor, one, 60.0).outcome is Outcome.COMPUTATION
+        assert time.monotonic() - started < 10.0
+
+    @pytest.mark.req("K20.last")
+    def test_a_program_that_ends_early_ends_the_others_without_their_last_check(self, tmp_path):
+        backend = FakeBackend(_child(DIES_ON_CORE_1 + CHECKS_ONCE_MORE.format(hold=30.0)))
+        backend.last_check_s = lambda _command: 30.0
+        supervisor, _, _ = make_supervisor(backend)
+        started = time.monotonic()
+        verdicts = supervisor.run(two_lanes(tmp_path), StressConfig(), 60.0)
+        assert verdicts[0].outcome is Outcome.CUT_SHORT
+        assert time.monotonic() - started < 10.0
+
+    @pytest.mark.req("K20.last")
+    def test_heat_during_the_last_check_ends_it_as_a_thermal_stop(self, tmp_path):
+        one = lane(tmp_path)
+        told = []
+        supervisor, _, _ = self._supervisor(
+            one, hold=30.0, allowed=30.0, sensors=lambda: SensorRead(hottest=120.0 if self._checking(one) else 40.0)
+        )
+        supervisor.hooks.on_thermal = told.append
+        started = time.monotonic()
+        verdict = run_one(supervisor, one, 1.0)
+        assert verdict.outcome is Outcome.THERMAL
+        assert time.monotonic() - started < 10.0
+        assert told == [120.0]
+
+    @pytest.mark.req("K20.last")
+    def test_the_heat_is_read_once_per_poll_while_the_last_check_goes_on(self, tmp_path):
+        one = lane(tmp_path)
+        read_at = []
+
+        def sensors() -> SensorRead:
+            if self._checking(one):
+                read_at.append(time.monotonic())
+            return SensorRead(hottest=40.0)
+
+        supervisor, _, _ = self._supervisor(one, hold=1.0, allowed=10.0, sensors=sensors, poll_interval=0.1)
+        assert run_one(supervisor, one, 1.0).outcome is Outcome.PASS
+        assert len(read_at) > 1
+        assert all(later - earlier > 0.09 for earlier, later in itertools.pairwise(read_at))
+
+    @pytest.mark.req("K20.last", "HANG.heartbeat")
+    def test_the_hang_watch_sees_the_last_check_as_the_running_test_it_belongs_to(self, tmp_path):
+        one = lane(tmp_path)
+        beat = tmp_path / "beat.json"
+        seen = []
+
+        def sensors() -> SensorRead:
+            if self._checking(one):
+                seen.append(json.loads(beat.read_text()))
+            return SensorRead(hottest=40.0)
+
+        supervisor, _, _ = self._supervisor(one, hold=1.0, allowed=10.0, sensors=sensors, heartbeat=Heartbeat(beat))
+        with patch.object(execution, "HEARTBEAT_EVERY_S", 0.05):
+            assert run_one(supervisor, one, 1.0).outcome is Outcome.PASS
+        assert {(said["state"], said["test"]) for said in seen} == {("running", "stress on CPUs 0")}
+        assert len({said["at"] for said in seen}) > 3
+
+
+@pytest.mark.req("K20.last", "EC.G1.stop")
+@pytest.mark.parametrize(
+    ("last_check_s", "after_s", "outcome"),
+    [
+        (0.0, 3.1, Outcome.DID_NOT_STOP),
+        (10.0, 3.1, Outcome.CUT_SHORT),
+        (10.0, 12.9, Outcome.CUT_SHORT),
+        (10.0, 13.1, Outcome.DID_NOT_STOP),
+    ],
+)
+def test_a_killed_program_was_cut_short_until_its_last_check_and_the_grace_after_it_are_over(
+    tmp_path, last_check_s, after_s, outcome
+):
+    killed = execution._killed(execution._LaneRun(lane=lane(tmp_path), last_check_s=last_check_s), after_s)
+    assert (killed.outcome, f"{after_s} s after SIGTERM" in killed.text) == (outcome, True)
+
+
+FAULTS_IN_THE_ORDER_THEY_ARE_TOLD = (
+    (Outcome.CUT_SHORT, {"sent": signal.SIGTERM}),
+    (Outcome.HELD_TOO_LONG, {"frozen_in_all": 90.0}),
+    (Outcome.NO_WORK_DONE, {"cpu_seconds": 0.0}),
+    (Outcome.STALL, {"output": "no test finished"}),
+    (Outcome.UNVERIFIED, {"read_problem": "the kernel log could not be read"}),
+    (Outcome.UNEXPLAINED, {"stopped_at": 150.0}),
+    (Outcome.NO_WORK_DONE, {"least_busy_s": 0.0}),
+    (Outcome.CUT_SHORT, {"settle_cut": True}),
+    (Outcome.PASS, {}),
+)
+
+
+@pytest.mark.req("VERDICT.43", "VERDICT.41", "EC.G1.stop")
+@pytest.mark.parametrize("first", range(len(FAULTS_IN_THE_ORDER_THEY_ARE_TOLD)))
+def test_a_run_with_several_faults_is_told_by_the_first_of_them(tmp_path, first):
+    given = {"started_at": 100.0, "deadline": 200.0, "stopped_at": 200.0, "cpu_seconds": 200.0, "least_busy_s": 100.0}
+    for _outcome, fault in FAULTS_IN_THE_ORDER_THEY_ARE_TOLD[first:]:
+        given |= fault
+    supervisor, _, _ = make_supervisor(FakeBackend(_child(BUSY)))
+    supervisor.backend.finished = lambda output: 0 if output else 1
+    supervisor.must_finish_a_test = True
+    supervisor.hold_cap = execution.HoldCap(30.0, lambda: "held", Outcome.HELD_TOO_LONG, in_wall_time=True)
+    run = execution._LaneRun(lane=lane(tmp_path, cpus=(0, 16)), proc=MagicMock(), cgroup="/cc-test.scope", **given)
+    assert supervisor._grade(run).outcome is FAULTS_IN_THE_ORDER_THEY_ARE_TOLD[first][0]
 
 
 class TestTeardown:
@@ -1082,7 +1322,9 @@ class TestMceAttribution:
         assert [type(event) for event in seen] == [CoreMachineCheck]
 
     @pytest.mark.req("EC.G1")
-    @pytest.mark.parametrize(("settle_s", "outcome"), [(0.0, Outcome.PASS), (7.5, Outcome.OWN_CORE_MCE)])
+    @pytest.mark.parametrize(
+        ("settle_s", "outcome"), [(0.0, Outcome.PASS), (1.0, Outcome.OWN_CORE_MCE), (7.5, Outcome.OWN_CORE_MCE)]
+    )
     def test_a_record_logged_within_the_settle_after_the_payload_stops_grades_the_lane(
         self, tmp_path, settle_s, outcome
     ):
@@ -1093,7 +1335,7 @@ class TestMceAttribution:
 
         class LoggedDuringTheSettle(threading.Event):
             def wait(self, timeout=None):
-                if timeout == 7.5:
+                if timeout == settle_s:
                     _append(kmsg, _kmsg(LONE_DECODER_RECORD, first_seq=100))
                     return False
                 return super().wait(timeout)
@@ -1104,6 +1346,30 @@ class TestMceAttribution:
         verdict = run_one(supervisor, lane(tmp_path, cpus=(9,)), 0.3)
         reader.close()
         assert verdict.outcome is outcome
+
+    @pytest.mark.req("EC.G1.stop")
+    @pytest.mark.parametrize(
+        ("backend", "outcome", "said"),
+        [
+            (
+                lambda: FakeBackend(_child(BUSY)),
+                Outcome.CUT_SHORT,
+                "stopped before the log check after its stress ended: no verdict of its own",
+            ),
+            (lambda: FakeMprime(FATAL_AT_ONCE), Outcome.COMPUTATION, "FATAL ERROR: Rounding was 0.5"),
+        ],
+        ids=["a clean load", "a failure"],
+    )
+    def test_a_stop_in_the_settle_takes_a_pass_away_and_leaves_any_other_result(self, tmp_path, backend, outcome, said):
+        class StoppedInTheSettle(threading.Event):
+            def wait(self, timeout=None):
+                if timeout == 7.5:
+                    self.set()
+                return super().wait(timeout)
+
+        supervisor, _, _ = make_supervisor(backend(), stop_event=StoppedInTheSettle(), settle_s=7.5)
+        verdict = run_one(supervisor, lane(tmp_path), 0.3)
+        assert (verdict.outcome, verdict.detail.startswith(said)) == (outcome, True), verdict.detail
 
     def test_late_events_read_after_the_teardown_still_grade_the_lane(self, tmp_path):
         backend = FakeBackend(_child("import time; time.sleep(60)"))
@@ -1139,6 +1405,24 @@ class TestMceAttribution:
         supervisor, _, _ = make_supervisor(FakeBackend(_child(BUSY)), detector=detector)
         verdict = run_one(supervisor, lane(tmp_path), 2.0)
         assert verdict.outcome is Outcome.OWN_CORE_MCE
+
+    @pytest.mark.req("VERDICT.4")
+    @pytest.mark.parametrize(
+        ("event", "outcome"),
+        [
+            (own(16), Outcome.OWN_CORE_MCE),
+            (own(5), Outcome.PASS),
+            (KernelTrouble("watchdog: BUG: soft lockup - CPU#16 stuck for 22s!", 0.0, 16), Outcome.KERNEL_TROUBLE),
+        ],
+        ids=["a machine check on the core's other CPU", "one on another core", "a soft lockup on the other CPU"],
+    )
+    def test_a_machine_check_on_the_cpu_that_shares_a_one_thread_lane_s_core_is_the_core_s_own(
+        self, tmp_path, event, outcome
+    ):
+        supervisor, _, seen = make_supervisor(FakeBackend(_child(BUSY)), detector=FakeDetector([[event]]))
+        one = Lane(core_id=0, cpus=(0,), work_dir=tmp_path / "core_0", shares_core=(16,))
+        assert run_one(supervisor, one, 0.5).outcome is outcome
+        assert seen == [event]
 
     @pytest.mark.req("VERDICT.7")
     def test_a_shared_bank_error_during_a_batch_blames_no_lane(self, tmp_path):
@@ -1182,6 +1466,176 @@ class TestProgramFaults:
         assert verdict.outcome is Outcome.CPU_SIGNAL
         assert verdict.detail == "stress process died of SIGSEGV"
         assert [(type(event), event.cpu) for event in seen] == [(ProgramFault, 0)]
+
+
+ABORTS_SAYING_WHY = "import os, signal; print('assertion failed: sum', flush=True); os.kill(os.getpid(), signal.{})"
+
+WRITES_A_TRAP_LINE_THEN_DIES_OF_SIGTRAP = """
+import os, signal, sys
+pid = os.getpid() if sys.argv[2] == "own" else 1
+line = f"traps: stress[{pid}] trap int3 ip:401136 sp:7ffd2b8e6f40 error:0 in stress[401000+1000]{sys.argv[3]}"
+with open(sys.argv[1], "a") as log:
+    log.write(f"6,500,1000,-;{line}\\n")
+os.kill(os.getpid(), signal.SIGTRAP)
+"""
+ON_CPU_0 = " likely on CPU 0 (core 0, socket 0)"
+
+
+def stuck(cpu: int | None) -> KernelTrouble:
+    shown = "?" if cpu is None else cpu
+    return KernelTrouble(f"watchdog: BUG: soft lockup - CPU#{shown} stuck for 22s! [y-cruncher:1]", 0.0, cpu)
+
+
+def fault_of(pid: int, cpu: int | None) -> ProgramFault:
+    return ProgramFault("stress", pid, cpu, cpu, f"traps: stress[{pid}] trap int3", 0.0)
+
+
+def graded(signals: list[LaneSignal], tids: set[int] = frozenset(), faults: tuple = (), cpus=(0,)):
+    supervisor, _, _ = make_supervisor(FakeBackend())
+    run = execution._LaneRun(Lane(0, cpus, Path("/nonexistent")), signals=list(signals))
+    run.tids, run.faults = set(tids), list(faults)
+    return supervisor._grade(run)
+
+
+class TestSuspects:
+    @pytest.mark.req("SUSPECT.abort")
+    @pytest.mark.parametrize("name", ["SIGABRT", "SIGTRAP"])
+    def test_the_payload_s_own_abort_or_trap_is_a_suspect_showing_its_last_output(self, tmp_path, name):
+        supervisor, _, _ = make_supervisor(FakeBackend(_child(ABORTS_SAYING_WHY.format(name))))
+        verdict = run_one(supervisor, lane(tmp_path), 10.0)
+        assert verdict.outcome is Outcome.ABORTED
+        assert verdict.outcome.kind is OutcomeKind.SUSPECT
+        assert verdict.detail == f"stress process died of {name}; last output: assertion failed: sum"
+
+    @pytest.mark.req("SUSPECT.mce")
+    def test_a_machine_check_on_the_lane_outranks_its_abort(self, tmp_path):
+        class SettleRecord(FakeDetector):
+            def read_new(self, *, final: bool = False) -> KernelRead:
+                return KernelRead((own(0),) if final else (), None)
+
+        supervisor, _, _ = make_supervisor(
+            FakeBackend(_child(ABORTS_SAYING_WHY.format("SIGABRT"))), detector=SettleRecord()
+        )
+        verdict = run_one(supervisor, lane(tmp_path), 10.0)
+        assert verdict.outcome is Outcome.OWN_CORE_MCE
+        assert verdict.detail.endswith("; also: stress process died of SIGABRT")
+
+    @pytest.mark.req("SUSPECT.fault")
+    @pytest.mark.parametrize(
+        ("whose", "where", "outcome"),
+        [
+            ("own", ON_CPU_0, Outcome.CPU_SIGNAL),
+            ("another", ON_CPU_0, Outcome.ABORTED),
+            ("own", " likely on CPU 5 (core 5, socket 0)", Outcome.ABORTED),
+            ("own", "", Outcome.ABORTED),
+        ],
+        ids=["the payload's on a lane cpu", "another program's", "the payload's on another cpu", "naming no cpu"],
+    )
+    def test_the_payload_s_own_fault_line_on_a_lane_cpu_fails_its_suspect(self, tmp_path, whose, where, outcome):
+        kmsg = tmp_path / "kmsg"
+        kmsg.write_text("")
+        reader = ErrorDetector(kmsg)
+        reader.reset()
+        payload = [*_child(WRITES_A_TRAP_LINE_THEN_DIES_OF_SIGTRAP), str(kmsg), whose, where]
+        supervisor, _, seen = make_supervisor(FakeBackend(payload), detector=reader)
+        verdict = run_one(supervisor, lane(tmp_path), 10.0)
+        reader.close()
+        assert [type(event) for event in seen] == [ProgramFault]
+        assert verdict.outcome is outcome
+        if outcome is Outcome.CPU_SIGNAL:
+            line = seen[0].message
+            logged = f"the kernel logged a fault of the stress payload on CPU 0: {line}"
+            assert verdict.detail == f"{logged}; also: stress process died of SIGTRAP"
+
+    @pytest.mark.req("SUSPECT.fault")
+    def test_a_fault_line_of_a_thread_once_seen_in_the_lane_s_scope_fails_its_suspect(self, tmp_path):
+        run = execution._LaneRun(lane(tmp_path), cgroup="/lane.scope")
+        with (
+            patch.object(containment, "scope_thread_seconds", side_effect=[{41: 0.5, 42: 0.5}, {43: 1.0}]),
+            patch.object(containment, "scope_cpu_seconds", return_value=None),
+        ):
+            execution._sample_threads(run)
+            execution._sample_threads(run)
+        assert run.tids == {41, 42, 43}
+        verdict = graded([LaneSignal(Outcome.HUNG, "hung")], run.tids, (fault_of(42, 0),))
+        assert (verdict.outcome, verdict.detail) == (
+            Outcome.CPU_SIGNAL,
+            "the kernel logged a fault of the stress payload on CPU 0: traps: stress[42] trap int3; also: hung",
+        )
+
+    @pytest.mark.req("SUSPECT.fault", "PROGRAM_FAULT.verdict")
+    @pytest.mark.parametrize(
+        "signals",
+        [[], [LaneSignal(Outcome.UNEXPLAINED, "stress exited with code 1")]],
+        ids=["no signal", "an unknown exit code"],
+    )
+    def test_the_payload_s_own_fault_line_with_no_suspect_is_no_verdict_of_its_own(self, signals):
+        verdict = graded(signals, {42}, (fault_of(42, 0),))
+        assert verdict.outcome is (signals[0].outcome if signals else Outcome.CUT_SHORT)
+
+    @pytest.mark.req("SUSPECT.rank")
+    @pytest.mark.parametrize(
+        "above",
+        [
+            LaneSignal(Outcome.OUTSIDE_KILL, "killed"),
+            LaneSignal(Outcome.CONTAINMENT_BROKE, "scheduling fault"),
+            LaneSignal(Outcome.DID_NOT_STOP, "did not stop"),
+            LaneSignal(Outcome.UNVERIFIED, "unread"),
+            LaneSignal(Outcome.THERMAL, "hot"),
+            LaneSignal(Outcome.KERNEL_TROUBLE, "oops"),
+        ],
+        ids=lambda found: found.outcome.value,
+    )
+    def test_any_other_fault_in_the_test_outranks_a_suspect_and_its_fault_line_fails_nothing(self, above):
+        verdict = graded([LaneSignal(Outcome.ABORTED, "aborted"), above], {42}, (fault_of(42, 0),))
+        assert (verdict.outcome, verdict.detail) == (above.outcome, f"{above.text}; also: aborted")
+
+    @pytest.mark.req("SUSPECT.fault")
+    def test_a_suspect_with_its_fault_line_on_a_second_lane_cpu_names_each_fault(self):
+        faults = (fault_of(42, 16), fault_of(7, 0), fault_of(43, 0))
+        verdict = graded([LaneSignal(Outcome.SOFT_LOCKUP, "stuck")], {42, 43}, faults, cpus=(0, 16))
+        assert verdict.outcome is Outcome.CPU_SIGNAL
+        assert verdict.detail == (
+            "the kernel logged a fault of the stress payload on CPU 16: traps: stress[42] trap int3; also: "
+            "the kernel logged a fault of the stress payload on CPU 0: traps: stress[43] trap int3; also: stuck"
+        )
+
+    @pytest.mark.req("SUSPECT.lockup")
+    @pytest.mark.parametrize(
+        ("event", "outcome"),
+        [(stuck(0), Outcome.SOFT_LOCKUP), (stuck(5), Outcome.KERNEL_TROUBLE), (stuck(None), Outcome.KERNEL_TROUBLE)],
+        ids=["on the lane", "on another cpu", "naming no cpu"],
+    )
+    def test_a_soft_lockup_on_a_lane_cpu_is_a_suspect_and_elsewhere_kernel_trouble(self, tmp_path, event, outcome):
+        supervisor, _, _ = make_supervisor(FakeBackend(_child(BUSY)), detector=FakeDetector([[event]]))
+        verdict = run_one(supervisor, lane(tmp_path, cpus=(16, 0)), 2.0)
+        assert verdict.outcome is outcome
+        if outcome is Outcome.SOFT_LOCKUP:
+            assert verdict.detail == f"Kernel soft lockup on CPU 0 during stress: {event.message}"
+
+    @pytest.mark.req("SUSPECT.lockup")
+    def test_a_soft_lockup_in_a_batch_is_a_suspect_only_on_the_lane_it_names(self, tmp_path):
+        supervisor, _, _ = make_supervisor(FakeBackend(_child(BUSY)), detector=FakeDetector([[stuck(1)]]))
+        verdicts = supervisor.run(two_lanes(tmp_path), StressConfig(), 2.0)
+        assert [verdicts[core].outcome for core in (0, 1)] == [Outcome.KERNEL_TROUBLE, Outcome.SOFT_LOCKUP]
+
+    @pytest.mark.req("SUSPECT.lockup")
+    def test_an_idle_watch_reports_a_soft_lockup_on_its_cpus_as_a_suspect(self):
+        found = watch_idle(
+            cpus=(3,),
+            duration=5.0,
+            thermal=cool_thermal(),
+            sensors=at(40.0),
+            detector=FakeDetector([[stuck(3)]]),
+            stop_event=threading.Event(),
+            observed=[],
+            on_read=lambda: None,
+            phase="idle stability",
+            poll_interval=0.01,
+        )
+        assert found == LaneSignal(
+            Outcome.SOFT_LOCKUP, f"Kernel soft lockup on CPU 3 during idle stability: {stuck(3).message}"
+        )
 
 
 @pytest.mark.real_cpu_time
@@ -1230,9 +1684,11 @@ class TestStallWatchdog:
 class TestContainmentWatchdog:
     @pytest.fixture(autouse=True)
     def scope_kills(self):
+        launched = time.monotonic()
         with (
             patch.object(containment, "kill_scope") as kill_scope,
             patch.object(containment, "scope_oom_kills", return_value=0),
+            patch.object(containment, "scope_thread_seconds", side_effect=lambda _: {1: time.monotonic() - launched}),
         ):
             yield kill_scope
 
@@ -1319,6 +1775,281 @@ class TestContainmentWatchdog:
             verdict = run_one(supervisor, lane(tmp_path, cpus=(0,)), 5.0)
         assert verdict.outcome is Outcome.CONTAINMENT_BROKE
         assert "vanished" in verdict.detail
+
+
+class TestThreadWidth:
+    """Runs on two CPUs, on a clock that moves only while the supervisor waits, unless the clock is the real one."""
+
+    SCOPE = "/user.slice/cc-test.scope"
+    FLOOR = re.compile(r"the least busy of CPUs 0,16 worked (\d+\.\d\d)s, under the load floor of (\d+\.\d\d)s")
+
+    @pytest.fixture(autouse=True)
+    def contained(self):
+        self.waited = 0.0
+        with (
+            patch.object(containment, "kill_scope"),
+            patch.object(containment, "scope_oom_kills", return_value=0),
+            patch.object(containment, "payload_cgroup", return_value=self.SCOPE),
+            patch.object(containment, "scope_effective_cpus", return_value={0, 16}),
+            patch.object(containment, "scope_cpu_seconds", side_effect=lambda _: 2 * self.waited),
+        ):
+            yield
+
+    def _wait(self, timeout: float) -> bool:
+        self.waited += timeout
+        return False
+
+    def _run(self, tmp_path, threads, duration: float = 1.5, freeze=None):
+        with patch.object(execution, "time", SimpleNamespace(monotonic=lambda: 1_000.0 + self.waited)):
+            return self._run_on_this_clock(
+                tmp_path, threads, duration, freeze, SimpleNamespace(is_set=lambda: False, wait=self._wait)
+            )
+
+    def _run_on_this_clock(self, tmp_path, threads, duration, freeze=None, stop=None, lasts: float = 30.0):
+        supervisor, _, _ = make_supervisor(
+            FakeBackend(_child(f"import time; time.sleep({lasts})")),
+            containment_for=lambda cpus: containment.Containment(prefix=[], unit="cc-test", scope=self.SCOPE),
+            stop_event=stop,
+        )
+        supervisor.freeze = freeze
+        with patch.object(containment, "scope_thread_seconds", side_effect=lambda _: threads(self.waited)) as reads:
+            verdict = run_one(supervisor, lane(tmp_path, cpus=(0, 16)), duration)
+        reads.assert_called_with(self.SCOPE)
+        return verdict
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_payload_whose_threads_keep_every_lane_cpu_busy_passes(self, tmp_path):
+        assert self._run(tmp_path, lambda t: {101: t, 102: t}).outcome is Outcome.PASS
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_thread_that_starts_after_the_first_read_counts_from_its_start(self, tmp_path):
+        verdict = self._run(tmp_path, lambda t: {101: t} if t < 0.3 else {101: t, 102: t - 0.3})
+        assert verdict.outcome is Outcome.PASS
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(
+        ("threads", "share"),
+        [
+            (lambda t: {101: t}, 0.0),
+            (lambda t: {101: t, 102: 0.0}, 0.0),
+            (lambda t: {101: t, 102: 0.4 * t}, 0.4),
+            (lambda t: {101: t, 102: 0.2 * t, 103: 0.2 * t}, 0.4),
+        ],
+        ids=["one-thread-hopping", "one-idle", "one-under-half", "two-under-half-together"],
+    )
+    def test_fewer_busy_threads_than_lane_cpus_is_no_work_done_naming_the_floor(self, tmp_path, threads, share):
+        verdict = self._run(tmp_path, threads)
+        assert verdict.outcome is Outcome.NO_WORK_DONE
+        worked, floor = map(float, self.FLOOR.match(verdict.detail).groups())
+        assert (worked, floor) == pytest.approx((share * 1.5, 0.75), abs=0.02)
+        assert verdict.detail.endswith("s: too few threads ran, verdict unavailable")
+        assert "failed" not in verdict.detail
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(
+        "threads",
+        [
+            lambda t: dict.fromkeys((101, 102, 103, 104), 0.49 * t),
+            lambda t: {101: 0.3 * t, 102: t, 103: 0.3 * t},
+        ],
+        ids=["two-workers-on-each-cpu", "two-short-threads-beside-a-full-one"],
+    )
+    def test_threads_that_share_a_cpu_keep_it_busy_together(self, tmp_path, threads):
+        assert self._run(tmp_path, threads).outcome is Outcome.PASS
+
+    @pytest.mark.req("VERDICT.41")
+    def test_unreadable_threads_never_prove_the_width_and_say_how_many_reads_failed(self, tmp_path):
+        verdict = self._run(tmp_path, lambda t: None)
+        assert verdict.outcome is Outcome.NO_WORK_DONE
+        assert re.search(r"under the load floor of \d+\.\d\ds \(2 thread reads failed\): too few", verdict.detail)
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_failed_thread_read_between_good_ones_loses_no_width(self, tmp_path):
+        calls = itertools.count()
+
+        def threads(t):
+            return None if next(calls) == 1 else {101: t, 102: t}
+
+        verdict = self._run(tmp_path, threads, duration=4.5)
+        assert verdict.outcome is Outcome.PASS
+
+    def _least_busy(self, tmp_path, *reads) -> float:
+        """How long the least busy of two CPUs worked by these reads of (threads, time of the scope), in a run whose
+        first CPU time was that of its process group, read before its scope was known."""
+        run = execution._LaneRun(lane=lane(tmp_path, cpus=(0, 16)), cgroup=self.SCOPE, cpu_seconds=900.0)
+        for threads, scope in reads:
+            with (
+                patch.object(containment, "scope_thread_seconds", return_value=threads),
+                patch.object(containment, "scope_cpu_seconds", return_value=scope),
+            ):
+                execution._sample_threads(run)
+        return run.least_busy_s
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(
+        ("reads", "worked"),
+        [
+            ([({101: 0.8, 102: 0.3}, 1.1)], 0.3),
+            ([({101: 2.0, 102: 1.0}, 3.0), ({101: 4.0, 102: 3.0}, 7.0)], 3.0),
+            ([({101: 2.0, 102: 1.0}, 3.0), ({101: 3.0, 102: 3.0}, 6.0)], 2.0),
+            ([({101: 0.4, 102: 0.0}, 0.4), ({101: 0.4, 102: 0.0}, 0.4)], 0.0),
+        ],
+        ids=["from the launch on", "read by read", "never the sum of a cpu's best reads", "in a rest"],
+    )
+    def test_the_time_the_least_busy_cpu_worked_adds_up_from_read_to_read(self, tmp_path, reads, worked):
+        assert self._least_busy(tmp_path, *reads) == pytest.approx(worked)
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(
+        ("then", "worked"),
+        [
+            ([({100: 0.1, 201: 0.9, 202: 0.9}, 8.1)], 2.0),
+            ([({100: 0.1, 201: 0.9}, 6.1)], 0.9),
+            ([({100: 0.3}, 8.3)], 2.0),
+            ([({100: 0.3}, 6.3)], 1.0),
+            ([({100: 0.3}, 8.3), ({100: 0.3, 201: 1.0, 202: 1.0}, 10.3)], 3.0),
+            ([({100: 0.3, 201: 0.1}, 8.4)], 2.1),
+            ([({100: 0.1, 102: 4.0}, 8.1)], 2.0),
+            ([({100: 0.1, 201: 0.9, 202: 0.9}, None)], 0.9),
+            ([({100: 0.1, 201: 1.1, 202: 1.1}, 4.1)], 1.1),
+            ([({100: 0.1, 101: 3.0, 102: 3.0}, 4.1), ({100: 0.1, 201: 0.5, 202: 0.5}, 7.1)], 1.5),
+            ([({100: 0.1, 101: 2.0, 102: 2.0}, 6.1), ({100: 0.1, 201: 0.5, 202: 0.5}, 7.1)], 1.5),
+            ([({100: 0.1}, 4.1), ({100: 0.1, 201: 0.5, 202: 0.5}, 7.1)], 1.5),
+            ([({100: 0.1, 201: 1.0, 202: 0.2}, 6.3)], 0.7),
+        ],
+        ids=[
+            "as many new ones took over",
+            "one took over for two",
+            "none has started yet",
+            "they had ended half way",
+            "the new ones start by the next read",
+            "one of two has started",
+            "one ended and one runs on",
+            "the scope's time was not read",
+            "the scope was read before its threads",
+            "nothing counts twice after a read of the scope that failed",
+            "threads that came and went between two reads",
+            "threads that came and went before the new ones",
+            "each new one goes on where an ended one stopped",
+        ],
+    )
+    def test_the_time_of_threads_that_ended_counts_though_only_the_scope_still_holds_it(self, tmp_path, then, worked):
+        before = ({100: 0.1, 101: 2.0, 102: 2.0}, None if then[0][1] is None else 4.1)
+        assert self._least_busy(tmp_path, before) == pytest.approx(2.0)
+        assert self._least_busy(tmp_path, before, *then) == pytest.approx(2.0 + worked)
+
+    @pytest.mark.req("VERDICT.floor", "K22")
+    @pytest.mark.parametrize(
+        ("cpus", "set_ups", "rested", "floors"),
+        [
+            (1, 0, 0.0, (50.0, 50.0)),
+            (2, 0, 0.0, (100.0, 50.0)),
+            (2, 0, 40.0, (60.0, 30.0)),
+            (1, 10, 0.0, (50.0, 45.0)),
+            (2, 10, 0.0, (95.0, 45.0)),
+            (2, 10, 40.0, (55.0, 25.0)),
+            (4, 89, 0.0, (66.5, 5.5)),
+            (4, 91, 0.0, (63.5, 5.0)),
+            (4, 300, 0.0, (50.0, 5.0)),
+            (2, 3, 100.0, (0.0, 0.0)),
+        ],
+    )
+    def test_a_load_must_reach_half_of_what_its_cpus_could_do_with_one_at_work_for_a_second_of_each_set_up(
+        self, tmp_path, cpus, set_ups, rested, floors
+    ):
+        run = execution._LaneRun(
+            lane=lane(tmp_path, cpus=tuple(range(cpus))), started_at=100.0, deadline=200.0, frozen_total=rested
+        )
+        assert execution._load_floors_s(run, set_ups) == pytest.approx(floors)
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(("worked", "enough"), [(4.99, False), (5.0, True), (5.01, True)])
+    def test_the_least_busy_cpu_has_worked_enough_from_the_floor_on(self, tmp_path, worked, enough):
+        run = execution._LaneRun(lane=lane(tmp_path), cgroup=self.SCOPE, least_busy_s=worked)
+        assert (execution._too_few_threads(run, 5.0) is None) == enough
+
+    @pytest.mark.req("VERDICT.41")
+    def test_frozen_time_is_left_out_of_the_width_floor(self, tmp_path):
+        def planned_first_two_seconds(elapsed, _reading):
+            return execution.Frozen.PLANNED if elapsed < 2.0 else execution.Frozen.NO
+
+        verdict = self._run(
+            tmp_path, lambda t: {101: max(0.0, t - 2.0), 102: max(0.0, t - 2.0)}, 3.0, planned_first_two_seconds
+        )
+        assert verdict.outcome is Outcome.PASS
+
+    @pytest.mark.req("VERDICT.43")
+    def test_a_payload_that_ends_by_itself_is_named_for_that_before_its_width(self, tmp_path):
+        with patch.object(containment, "scope_cpu_seconds", return_value=20.0):
+            verdict = self._run_on_this_clock(tmp_path, lambda _: {101: 20.0}, 20.0, lasts=0.2)
+        assert verdict.outcome is Outcome.UNEXPLAINED
+        assert verdict.detail.startswith("stress ended by itself ")
+
+    @pytest.mark.req("VERDICT.41", "VERDICT.floor")
+    @pytest.mark.parametrize("used_s", [0.0, 1.2], ids=["none", "enough for one of its two CPUs"])
+    def test_a_payload_under_the_cpu_floor_is_named_for_its_cpu_time_first(self, tmp_path, used_s):
+        with patch.object(containment, "scope_cpu_seconds", return_value=used_s):
+            verdict = self._run(tmp_path, lambda t: {101: used_s})
+        assert verdict.outcome is Outcome.NO_WORK_DONE
+        said = f"payload CPU time {used_s:.2f}s on CPUs 0,16 did not reach the load floor of 1.50s"
+        assert verdict.detail.startswith(said)
+
+
+class TestSharedNote:
+    TOOK = re.compile(r"^other programs and interrupts took (\d+)% of CPUs 0")
+
+    @staticmethod
+    def _run(tmp_path, busy, cpu_share: float = 1.0, shares: tuple[int, ...] = ()):
+        reads = iter([{}, busy])
+        launched = time.monotonic()
+        backend = FakeBackend(_child("import time; time.sleep(30)"))
+        supervisor, _, _ = make_supervisor(backend)
+        one = Lane(core_id=0, cpus=(0,), work_dir=tmp_path / "core_0", shares_core=shares)
+        with (
+            patch.object(execution, "CPUUsageReader", lambda: SimpleNamespace(read=lambda: next(reads))),
+            patch.object(
+                containment,
+                "process_group_cpu_seconds",
+                side_effect=lambda _pid: cpu_share * (time.monotonic() - launched),
+            ),
+        ):
+            return run_one(supervisor, one, 1.5)
+
+    @pytest.mark.req("VERDICT.42")
+    def test_a_pass_notes_the_share_other_programs_took_of_its_cpus(self, tmp_path):
+        verdict = self._run(tmp_path, {0: 100.0}, cpu_share=0.8)
+        assert verdict.outcome is Outcome.PASS
+        assert 15 <= int(self.TOOK.match(verdict.detail).group(1)) <= 25
+
+    @pytest.mark.req("VERDICT.42")
+    def test_the_share_is_the_lanes_busy_time_less_the_payloads_over_its_cpus_time(self, tmp_path):
+        run = execution._LaneRun(lane=Lane(core_id=0, cpus=(0, 16), work_dir=tmp_path), started_at=10.0)
+        run.stopped_at, run.busy, run.cpu_seconds = 12.0, {0: 100.0, 16: 50.0}, 2.4
+        assert execution._shared_note(run) == "other programs and interrupts took 15% of CPUs 0,16"
+
+    @pytest.mark.req("VERDICT.42")
+    def test_a_pass_notes_a_busy_cpu_sharing_its_core_from_five_percent(self, tmp_path):
+        assert (
+            self._run(tmp_path, {0: 100.0, 4: 30.0}, shares=(4,)).detail
+            == "CPU 4, which shares the core, was 30 % busy"
+        )
+        assert (
+            self._run(tmp_path, {0: 100.0, 4: 5.0}, shares=(4,)).detail == "CPU 4, which shares the core, was 5 % busy"
+        )
+        assert self._run(tmp_path, {0: 100.0, 4: 4.9}, shares=(4,)).detail == ""
+
+    @pytest.mark.req("VERDICT.42")
+    def test_a_pass_names_its_own_cpus_share_before_the_core_it_shares(self, tmp_path):
+        verdict = self._run(tmp_path, {0: 100.0, 4: 50.0}, cpu_share=0.7, shares=(4,))
+        assert verdict.outcome is Outcome.PASS
+        assert self.TOOK.match(verdict.detail)
+        assert verdict.detail.endswith("; CPU 4, which shares the core, was 50 % busy")
+
+    @pytest.mark.req("VERDICT.42")
+    @pytest.mark.parametrize("busy", [{}, {0: 100.0}], ids=["unread", "a-cpu-missing"])
+    def test_a_reading_that_misses_a_cpu_notes_nothing(self, tmp_path, busy):
+        verdict = self._run(tmp_path, busy, cpu_share=0.6, shares=(4,))
+        assert (verdict.outcome, verdict.detail) == (Outcome.PASS, "")
 
 
 def found_elsewhere(_pid: int, unit: str) -> str:
@@ -1451,9 +2182,11 @@ class TestTheLanesScope:
     @pytest.fixture
     def cgroup_fs(self, tmp_path):
         root = tmp_path / "cgroup"
+        launched = time.monotonic()
         with (
             patch.object(containment, "Path", side_effect=lambda at: root if at == "/sys/fs/cgroup" else Path(at)),
             patch.object(containment, "scope_effective_cpus", return_value={0}),
+            patch.object(containment, "scope_thread_seconds", side_effect=lambda _: {1: time.monotonic() - launched}),
         ):
             yield root
 
@@ -1783,6 +2516,7 @@ class TestWatchIdle:
             detector=FakeDetector(),
             stop_event=threading.Event(),
             observed=[],
+            on_read=lambda: None,
             phase="idle stability",
             poll_interval=0.01,
         )
@@ -1800,6 +2534,9 @@ class TestWatchIdle:
         assert watch_idle(**self._args(duration=5.0, stop_event=stop, detector=detector)) is None
         assert time.monotonic() - start < 1.0
         assert detector.finals == [True]
+
+    def test_the_heat_is_not_judged_once_the_idle_is_over(self):
+        assert watch_idle(**self._args(thermal=hot_thermal(), sensors=at(104.0), duration=0.0)) is None
 
     def test_an_overheat_during_idle_is_thermal_and_leaves_the_stop_to_the_caller(self):
         stop = threading.Event()
@@ -1850,6 +2587,22 @@ class TestWatchIdle:
         assert found is None
         assert [e.cpu for e in seen] == [9]
 
+    @pytest.mark.req("RUN.found")
+    def test_each_read_is_told_while_the_watch_goes_on(self):
+        seen: list = []
+        detector = FakeDetector([[own(9)], [own(8)]])
+        reads: list = []
+        told = {"observed": seen, "on_read": lambda: reads.append(([e.cpu for e in seen], detector.finals[-1]))}
+        assert watch_idle(**self._args(detector=detector, duration=0.3, **told)) is None
+        assert reads[:2] == [([9], False), ([9, 8], False)]
+        assert reads[-1] == ([9, 8], True)
+
+    @pytest.mark.req("RUN.pause")
+    def test_a_watch_given_no_thermal_limit_goes_its_whole_length_in_any_heat(self):
+        detector = FakeDetector([[], [], [own(0)]])
+        found = watch_idle(**self._args(thermal=None, sensors=at(104.0), detector=detector, duration=5.0))
+        assert found is not None and found.outcome is Outcome.OWN_CORE_MCE
+
     @pytest.mark.req("PROGRAM_FAULT.verdict")
     def test_a_program_fault_on_a_watched_cpu_is_seen_and_ends_nothing(self):
         seen: list = []
@@ -1896,6 +2649,27 @@ class TestPreexec:
             check=True,
         )
         assert done.stdout == "(0, 0)\n"
+
+    @pytest.mark.req("T23.memory.launch")
+    def test_launch_starts_a_process_that_reads_nothing_leads_its_session_and_dies_with_its_starter(self):
+        probe = (
+            "import ctypes, os, resource\n"
+            "sent = ctypes.c_int()\n"
+            "ctypes.CDLL(None).prctl(2, ctypes.byref(sent))\n"
+            "print(os.getsid(0) == os.getpid(), os.fstat(0).st_rdev == os.stat('/dev/null').st_rdev,"
+            " resource.getrlimit(resource.RLIMIT_RTPRIO), sent.value)"
+        )
+        read_end, write_end = os.pipe()
+        own_input = os.dup(0)
+        os.dup2(read_end, 0)
+        try:
+            proc = execution.launch(_child(probe), stdout=subprocess.PIPE, text=True)
+            said = proc.communicate(timeout=30)[0]
+        finally:
+            os.dup2(own_input, 0)
+            for held in (own_input, read_end, write_end):
+                os.close(held)
+        assert said == f"True True (0, 0) {int(signal.SIGKILL)}\n"
 
     @pytest.mark.req("TM.F.rtprio")
     def test_the_preexec_drops_the_realtime_limit_to_zero(self, monkeypatch):
@@ -2041,6 +2815,87 @@ class TestContainment:
         (scope / "cpu.stat").write_text("usage_usec many\n")
         assert containment.scope_cpu_seconds("/cc-test.scope", cgroup_base=tmp_path) is None
         assert containment.scope_cpu_seconds("/gone.scope", cgroup_base=tmp_path) is None
+
+    @staticmethod
+    def _threads(tmp_path, listed: str, stats: dict[int, str]) -> dict[int, float] | None:
+        scope = tmp_path / "cgroup" / "cc-test.scope"
+        scope.mkdir(parents=True, exist_ok=True)
+        (scope / "cgroup.threads").write_text(listed)
+        for tid, text in stats.items():
+            task = tmp_path / "proc" / str(tid) / "task" / str(tid)
+            task.mkdir(parents=True, exist_ok=True)
+            (task / "stat").write_text(text)
+        return containment.scope_thread_seconds(
+            "/cc-test.scope", cgroup_base=tmp_path / "cgroup", proc_base=tmp_path / "proc"
+        )
+
+    @staticmethod
+    def _stat(tid: int, user_s: float, system_s: float) -> str:
+        ticks = [round(seconds * os.sysconf("SC_CLK_TCK")) for seconds in (user_s, system_s, 70.0, 80.0)]
+        return f"{tid} (a (b) 9) R 1 {tid} {tid} 0 -1 4194304 5 0 0 0 {' '.join(map(str, ticks))} 20 0 1 0 900\n"
+
+    @pytest.mark.req("VERDICT.41")
+    def test_scope_thread_seconds_reads_each_threads_time_on_a_cpu(self, tmp_path):
+        stats = {101: self._stat(101, 2.0, 0.5), 102: self._stat(102, 0.5, 0.0)}
+        assert self._threads(tmp_path, "101\n102\n", stats) == {101: 2.5, 102: 0.5}
+
+    @pytest.mark.req("VERDICT.41")
+    def test_scope_thread_seconds_reads_the_systems_cgroup_and_proc_trees_by_default(self, tmp_path):
+        self._threads(tmp_path, "101\n", {101: self._stat(101, 2.0, 0.0)})
+        roots = {"/sys/fs/cgroup": tmp_path / "cgroup", "/proc": tmp_path / "proc"}
+        with patch.object(containment, "Path", side_effect=lambda at: roots.get(at, Path(at))):
+            assert containment.scope_thread_seconds("/cc-test.scope") == {101: 2.0}
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_thread_that_ended_between_the_two_reads_is_left_out(self, tmp_path):
+        stats = {101: self._stat(101, 2.5, 0.0), 103: self._stat(103, 1.0, 0.0)}
+        assert self._threads(tmp_path, "101\n102\n103\n", stats) == {101: 2.5, 103: 1.0}
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_real_process_s_threads_each_read_their_own_time(self, tmp_path):
+        code = (
+            "import threading, time\n"
+            "def spin():\n"
+            "    while True: pass\n"
+            "busy = threading.Thread(target=spin, daemon=True)\n"
+            "busy.start()\n"
+            "print(threading.get_native_id(), busy.native_id, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        ran = subprocess.Popen(_child(code), stdout=subprocess.PIPE, text=True)
+        try:
+            asleep, busy = map(int, ran.stdout.readline().split())
+            (tmp_path / "cc-test.scope").mkdir()
+            (tmp_path / "cc-test.scope" / "cgroup.threads").write_text(f"{asleep}\n{busy}\n")
+
+            def seconds() -> dict[int, float]:
+                return containment.scope_thread_seconds("/cc-test.scope", cgroup_base=tmp_path)
+
+            before = seconds()
+            assert within(20.0, lambda: seconds()[busy] - before[busy] >= 1.0)
+            assert seconds()[asleep] - before[asleep] < 0.2
+        finally:
+            ran.kill()
+            ran.communicate()
+
+    @pytest.mark.req("VERDICT.41")
+    @pytest.mark.parametrize(
+        ("listed", "stats"),
+        [
+            ("101\nmany\n", {101: "101 (x) R 1 101 101 0 -1 0 0 0 0 0 1 0 0 0\n"}),
+            ("101\n", {101: "\n"}),
+            ("101\n", {101: "101 (x) R 1 101 101 0 -1 0 0 0 0 0 lots 0 0 0\n"}),
+        ],
+        ids=["thread-list", "empty-stat", "malformed-stat"],
+    )
+    def test_an_unreadable_thread_read_proves_nothing(self, tmp_path, listed, stats):
+        assert self._threads(tmp_path, listed, stats) is None
+
+    @pytest.mark.req("VERDICT.41")
+    def test_a_scope_or_stat_that_cannot_be_read_proves_nothing(self, tmp_path):
+        assert containment.scope_thread_seconds("/gone.scope", cgroup_base=tmp_path) is None
+        (tmp_path / "proc" / "101" / "task" / "101" / "stat").mkdir(parents=True)
+        assert self._threads(tmp_path, "101\n", {}) is None
 
     def test_scope_oom_kills_reads_the_oom_kill_counter(self, tmp_path):
         scope = tmp_path / "user.slice" / "cc-test.scope"
@@ -2379,14 +3234,73 @@ class YCruncherByItsWallClock(YCruncherBackend):
 
 
 class TestHungPayload:
-    @pytest.mark.req("K21.hang", "U13")
+    @pytest.mark.req("K21.hang", "U13", "SUSPECT.hang")
     def test_a_busy_payload_that_finishes_no_test_within_its_window_is_hung(self, tmp_path):
         supervisor, _, _ = make_supervisor(ProgressBackend(_child(BUSY), window=1.5))
         with patch.object(execution, "OUTPUT_SCAN_INTERVAL", 0.05):
             verdict = run_one(supervisor, lane(tmp_path, cpus=(0,)), 4.0)
-        assert verdict.outcome is Outcome.STALL
+        assert verdict.outcome is Outcome.HUNG
+        assert verdict.detail.endswith("s window; its payload still used CPU when it last ran")
         waited = float(verdict.detail.split("no test finished for ")[1].split("s,")[0])
         assert 1.0 <= waited < 4.0
+
+    @pytest.mark.req("SUSPECT.hang")
+    @pytest.mark.real_cpu_time
+    def test_a_payload_that_finishes_no_test_and_uses_no_cpu_is_a_stall_not_a_suspect(self, tmp_path):
+        supervisor, _, _ = make_supervisor(ProgressBackend(_child("import time; time.sleep(30)"), window=1.0))
+        with patch.object(execution, "OUTPUT_SCAN_INTERVAL", 0.05):
+            verdict = run_one(supervisor, lane(tmp_path, cpus=(0,)), 4.0)
+        assert verdict.outcome is Outcome.STALL
+        assert verdict.detail.endswith("s window; its payload used no CPU when it last ran")
+
+    @pytest.mark.req("SUSPECT.hang")
+    @pytest.mark.real_cpu_time
+    def test_a_payload_whose_cpu_time_cannot_be_read_is_never_hung(self, tmp_path):
+        supervisor, _, _ = make_supervisor(ProgressBackend(_child(BUSY), window=1.0))
+        with (
+            patch.object(execution, "OUTPUT_SCAN_INTERVAL", 0.05),
+            patch.object(containment, "process_group_cpu_seconds", return_value=None),
+        ):
+            verdict = run_one(supervisor, lane(tmp_path, cpus=(0,)), 4.0)
+        assert verdict.outcome is Outcome.STALL
+        assert "its payload used no CPU when it last ran" in verdict.detail
+
+    @pytest.mark.req("SUSPECT.hang")
+    @pytest.mark.parametrize(
+        ("reads", "frozen", "busy"),
+        [
+            ((1.0, 2.0), False, True),
+            ((0.0, execution.STALL_BUSY_FRACTION), False, True),
+            ((1.0, 1.0), False, False),
+            ((1.0, None), False, False),
+            ((1.0, 2.0, 2.0), True, True),
+            ((1.0, 1.0, 9.0), True, False),
+            ((1.0, 2.0, None), False, False),
+            ((1.0, 2.0, None), True, True),
+            ((1.0, 1.0, None), True, False),
+        ],
+        ids=[
+            "busy",
+            "busy by exactly its floor",
+            "idle",
+            "unread",
+            "busy then frozen",
+            "idle then frozen",
+            "busy then unread",
+            "busy then unread while frozen",
+            "idle then unread while frozen",
+        ],
+    )
+    def test_the_payload_counts_as_using_cpu_by_its_last_sample_before_any_freeze(self, tmp_path, reads, frozen, busy):
+        supervisor, _, _ = make_supervisor(FakeBackend())
+        run = execution._LaneRun(lane(tmp_path, cpus=(0,)), proc=SimpleNamespace(pid=4321))
+        with patch.object(containment, "process_group_cpu_seconds", side_effect=reads):
+            for at, _ in enumerate(reads[:2], start=1):
+                supervisor._sample_cpu(run, float(at))
+            run.frozen = frozen
+            for at, _ in enumerate(reads[2:], start=3):
+                supervisor._sample_cpu(run, float(at))
+        assert run.cpu_busy is busy
 
     @pytest.mark.req("K21.hang", "U13")
     def test_a_payload_that_keeps_finishing_tests_is_not_accused(self, tmp_path):
@@ -2444,7 +3358,7 @@ class TestHungPayload:
         supervisor, _, _ = make_supervisor(YCruncherStandIn(0.5, FINISHES_A_SPEEDLESS_TEST_THEN_HANGS))
         with patch.object(execution, "OUTPUT_SCAN_INTERVAL", 0.05):
             verdict = run_one(supervisor, lane(tmp_path, cpus=(0,)), 2.0)
-        assert verdict.outcome is Outcome.STALL, verdict.detail
+        assert verdict.outcome is Outcome.HUNG, verdict.detail
 
     @pytest.mark.req("K21.hang", "K21.hang.frozen")
     def test_tests_finished_just_before_each_freeze_are_progress_as_in_the_ryzen_s_burst_test_409(self, tmp_path):
@@ -2467,7 +3381,7 @@ class TestHungPayload:
         supervisor.freeze = plan
         with patch.object(execution, "OUTPUT_SCAN_INTERVAL", 0.1):
             verdict = run_one(supervisor, one, 3.0)
-        assert verdict.outcome is Outcome.STALL, verdict.detail
+        assert verdict.outcome is Outcome.HUNG, verdict.detail
         assert plan.finished == 1
         assert plan.thawed_since_finished < WINDOW_S
 
@@ -2492,7 +3406,7 @@ class TestHungPayload:
         assert [found.outcome for found in run.signals] == [Outcome.STALL]
 
     @pytest.mark.req("D123", "K21.hang")
-    @pytest.mark.parametrize(("hang_after", "outcome"), [(7, Outcome.PASS), (1, Outcome.STALL), (2, Outcome.STALL)])
+    @pytest.mark.parametrize(("hang_after", "outcome"), [(7, Outcome.PASS), (1, Outcome.HUNG), (2, Outcome.HUNG)])
     def test_a_hang_16_or_32_s_into_burst_test_409_s_segment_is_hung_and_the_same_run_healthy_passes(
         self, tmp_path, hang_after, outcome
     ):

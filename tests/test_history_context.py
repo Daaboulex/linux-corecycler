@@ -5,20 +5,25 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from corecycler.history.context import (
+    Setup,
     TuningContextRecord,
     capture_system_context,
     compute_co_hash,
     detect_bios_change,
     find_or_create_context,
     read_bios_version,
+    read_setup,
+    told_apart_by_less,
+    tuning_context,
 )
-from corecycler.history.db import HistoryDB
+from corecycler.history.db import HistoryDB, RunRecord
 
 
 @pytest.fixture
@@ -55,6 +60,16 @@ class TestComputeCoHash:
 
     def test_all_none_is_empty(self):
         assert compute_co_hash({0: None, 1: None}) == ""
+
+    @pytest.mark.req("RUN.setup")
+    @pytest.mark.parametrize(
+        ("limits", "others"),
+        [((225.0, None, None), None), (None, {"scalar": 1.0})],
+        ids=["only a limit was read", "only the scalar was read"],
+    )
+    def test_a_setup_whose_co_was_not_read_is_told_by_what_was(self, limits, others):
+        alone = compute_co_hash({}, limits, others)
+        assert len({"", alone, compute_co_hash({0: -30}, limits, others)}) == 3
 
 
 class TestReadBiosVersion:
@@ -206,6 +221,39 @@ class TestDetectBiosChange:
         assert detect_bios_change(db, bios_path=bios) == said
 
     @pytest.mark.req("T22.F19")
+    def test_a_machine_that_still_gives_no_version_is_not_told_so_again(self, db, tmp_path):
+        db.create_context(TuningContextRecord(bios_version="F11"))
+        db.create_context(TuningContextRecord(bios_version=""))
+        assert detect_bios_change(db, bios_path=tmp_path / "bios_version") is None
+
+    @pytest.mark.req("T22.F19.used")
+    @pytest.mark.parametrize("last", ["a run", "a tuner test"])
+    def test_the_bios_is_judged_against_the_setup_last_tested_under_not_the_one_first_seen_last(
+        self, db, tmp_path, last
+    ):
+        first, second = (db.create_context(TuningContextRecord(bios_version=version)) for version in ("F11", "F12"))
+        db.create_run(RunRecord(context_id=second))
+        if last == "a run":
+            db.create_run(RunRecord(context_id=first))
+        else:
+            db.save_machine_session(
+                1,
+                status="paused",
+                config_json="{}",
+                machine_json="{}",
+                boot_id="b",
+                bios_version="F11",
+                cpu_model="c",
+                context_id=first,
+            )
+            db.insert_tuner_test(1, "b", 1, "search", None, "1t", 0, -3, "[]", "[0]", 60.0, "{}")
+        bios = tmp_path / "bios_version"
+        bios.write_text("F11\n")
+        assert detect_bios_change(db, bios_path=bios) is None
+        bios.write_text("F12\n")
+        assert detect_bios_change(db, bios_path=bios) == "BIOS changed: F11 -> F12"
+
+    @pytest.mark.req("T22.F19")
     @pytest.mark.parametrize("stored", ["F12", ""])
     def test_a_version_that_cannot_be_read_says_so_and_judges_no_change(self, db, tmp_path, stored):
         db.create_context(TuningContextRecord(bios_version=stored))
@@ -263,10 +311,40 @@ class TestPowerLimitsInContext:
         smu.get_all_co_offsets.return_value = {0: -30}
         smu.get_pbo_scalar.return_value = 1.0
         smu.get_boost_limit.return_value = None
+        smu.commands.get_curve_shaper_cmd = None
         ctx = capture_system_context(smu=smu, num_cores=1, bios_path=Path("/nonexistent"))
         assert ctx.ppt_limit_w == 225.0
         assert ctx.tdc_limit_a == 190.0
         assert ctx.edc_limit_a == 230.0
         from corecycler.history.context import compute_co_hash
 
-        assert ctx.co_hash == compute_co_hash({0: -30}, (225.0, 190.0, 230.0))
+        assert ctx.co_hash == compute_co_hash({0: -30}, (225.0, 190.0, 230.0), {"scalar": 1.0})
+
+    def test_a_cpu_no_core_of_which_is_known_says_that_its_co_was_not_read(self):
+        smu = MagicMock()
+        smu.get_all_co_offsets.return_value = {}
+        assert read_setup(smu, 0) == Setup(unread=("CO",))
+
+    @pytest.mark.req("RUN.setup.older")
+    def test_a_setup_stored_before_scalar_boost_and_shaper_counted_is_told_from_one_they_count_in(self, tmp_path):
+        limits = (142.0, 110.0, 170.0)
+        now = tuning_context(Setup(co={0: -30, 1: -20}, scalar=1.0, boost=5750, limits=limits), tmp_path / "bios")
+        older = replace(now, co_hash=compute_co_hash({0: -30, 1: -20}, limits))
+        assert (told_apart_by_less(now), told_apart_by_less(older)) == (False, True)
+        assert told_apart_by_less(replace(older, pbo_scalar=None))
+        assert told_apart_by_less(replace(older, boost_limit_mhz=None))
+        assert not told_apart_by_less(replace(older, pbo_scalar=None, boost_limit_mhz=None))
+        assert not any(told_apart_by_less(replace(older, co_offsets_json=text)) for text in ("", "[]", '{"x": 1}'))
+
+    @pytest.mark.req("RUN.setup")
+    def test_a_core_whose_co_was_not_read_is_left_out_of_what_a_setup_stores(self, tmp_path):
+        assert tuning_context(Setup(co={0: -30, 1: None}), tmp_path / "bios").co_offsets_json == '{"0":-30}'
+
+    @pytest.mark.req("RUN.setup")
+    def test_a_curve_shaper_at_0_adds_nothing_to_the_identity_or_the_note_of_a_setup(self, tmp_path):
+        without, at_0, off_0 = (
+            tuning_context(Setup(co={0: -30}, shaper=shaper), tmp_path / "bios_version")
+            for shaper in (None, "0", "Low -5/0/0")
+        )
+        assert (at_0.co_hash, at_0.notes) == (without.co_hash, "")
+        assert off_0.co_hash != without.co_hash

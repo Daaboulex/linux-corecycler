@@ -231,6 +231,27 @@ class TestExport:
             tab._export_bulk_csv([0, 1])
         assert out.exists()
 
+    @pytest.mark.req("HIST.export")
+    @pytest.mark.parametrize(("export", "rows"), [("_export_json", 0), ("_export_csv", 0), ("_export_bulk_csv", [0])])
+    def test_an_export_that_cannot_be_written_says_why_and_is_no_internal_error(self, db, tmp_path, export, rows):
+        from PySide6.QtWidgets import QDialog
+
+        _seed_run_with_results(db, cores=1)
+        tab = _tab(db)
+        tab._view_mode = tab.VIEW_ALL
+        tab.refresh()
+        (tmp_path / "a file").write_text("")
+        out = tmp_path / "a file" / "run"
+        with (
+            patch("corecycler.gui.history_tab.QFileDialog.getSaveFileName", return_value=(str(out), "")),
+            patch("corecycler.gui.history_tab._ExportOptionsDialog.exec", return_value=QDialog.DialogCode.Accepted),
+            patch("corecycler.gui.history_tab.QMessageBox.warning") as warned,
+        ):
+            getattr(tab, export)(rows)
+        _parent, title, text = warned.call_args.args
+        assert title == "Not exported"
+        assert text.startswith("The file could not be written: ") and str(tmp_path / "a file") in text
+
 
 class TestCompare:
     def test_compare_two_runs(self, db):

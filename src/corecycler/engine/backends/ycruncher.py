@@ -21,12 +21,18 @@ _PER_TEST_SECONDS = 30
 
 ALL_TESTS: tuple[str, ...] = ("BKT", "BBP", "SFTv4", "SNT", "SVT", "FFTv4", "N63", "VT3")
 
-MODE_TO_ALGORITHMS: dict[StressMode, tuple[str, ...]] = {
-    StressMode.SSE: ("BKT",),
-    StressMode.AVX: ("BKT", "BBP", "SFTv4", "SNT", "SVT"),
-    StressMode.AVX2: ALL_TESTS,
-    StressMode.AVX512: ALL_TESTS,
-    StressMode.CUSTOM: ALL_TESTS,
+TEST_CHOICES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("All tests", ALL_TESTS),
+    ("In-cache tests: BKT, BBP, SFTv4, SNT, SVT", ("BKT", "BBP", "SFTv4", "SNT", "SVT")),
+    ("BKT only", ("BKT",)),
+)
+
+BEYOND_THE_MODE: dict[StressMode, frozenset[str]] = {
+    StressMode.SSE: frozenset({"avx"}),
+    StressMode.AVX: frozenset({"avx2"}),
+    StressMode.AVX2: frozenset({"avx512f"}),
+    StressMode.AVX512: frozenset(),
+    StressMode.CUSTOM: frozenset(),
 }
 
 _A64 = frozenset({"lm", "pni"})
@@ -106,10 +112,12 @@ def named_binary(binaries_dir: Path, name: str, cpu_flags: frozenset[str], vendo
     return candidate
 
 
-def compute_binary(binaries_dir: Path, cpu_flags: frozenset[str], vendor: str) -> Path | None:
+def compute_binary(binaries_dir: Path, cpu_flags: frozenset[str], vendor: str, mode: StressMode) -> Path | None:
+    """The strongest binary this CPU runs that uses no instruction set beyond the mode."""
+    beyond = BEYOND_THE_MODE[mode]
     for name, required in LAUNCHER_ORDER.get(vendor, ()):
         candidate = binaries_dir / name
-        if required <= cpu_flags and candidate.is_file():
+        if required <= cpu_flags and not required & beyond and candidate.is_file():
             return candidate
     return None
 
@@ -124,7 +132,7 @@ def _binaries_dir(launcher: Path) -> Path:
 
 def _stress_config(config: StressConfig) -> str:
     memory_mib = config.memory_mb if config.memory_mb and config.memory_mb > 0 else _DEFAULT_MEMORY_MIB
-    tests = config.tests or MODE_TO_ALGORITHMS[config.mode]
+    tests = config.tests or ALL_TESTS
     unknown = [tag for tag in tests if tag not in ALL_TESTS]
     if unknown:
         raise ValueError(f"y-cruncher has no test named {unknown}; it offers {list(ALL_TESTS)}")
@@ -156,16 +164,26 @@ class YCruncherBackend(StressBackend):
     def prepare(self, work_dir: Path, config: StressConfig) -> None:
         if not config.cpus:
             raise RuntimeError("y-cruncher pins one thread per lane CPU, and this lane names no CPUs")
-        if config.binary:
-            compute = self._named(config.binary)
-        else:
-            vendor, flags = topology.common_cpu_flags()
-            binaries = _binaries_dir(Path(self.require_binary()))
-            compute = compute_binary(binaries, flags, vendor)
-            if compute is None:
-                raise OSError(f"no y-cruncher binary for this CPU ({vendor or 'unknown vendor'}) in {binaries}")
+        compute = self.program(config)
         (work_dir / CONFIG_FILE).write_text(_stress_config(config))
         self._compute = compute
+
+    def program(self, config: StressConfig) -> Path:
+        if config.binary:
+            return self._named(config.binary)
+        vendor, flags = topology.common_cpu_flags()
+        binaries = _binaries_dir(Path(self.require_binary()))
+        compute = compute_binary(binaries, flags, vendor, config.mode)
+        if compute is None:
+            within = f" within {config.mode.name}" if BEYOND_THE_MODE[config.mode] else ""
+            raise OSError(f"no y-cruncher binary for this CPU ({vendor or 'unknown vendor'}){within} in {binaries}")
+        return compute
+
+    def will_run(self, config: StressConfig) -> str | None:
+        return self.program(config).name
+
+    def test_choices(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        return TEST_CHOICES
 
     def _named(self, name: str) -> Path:
         vendor, flags = topology.common_cpu_flags()
@@ -200,6 +218,9 @@ class YCruncherBackend(StressBackend):
 
     def finished(self, output: str) -> int:
         return len(_FINISHED_RE.findall(_ANSI_RE.sub("", output)))
+
+    def set_ups(self, output: str) -> int:
+        return self.finished(output) + 1
 
     def speeds(self, output: str) -> tuple[tuple[str, float, bool], ...]:
         return tuple(

@@ -9,6 +9,7 @@ the color values themselves.
 from __future__ import annotations
 
 import sys as _sys
+from typing import get_args, get_type_hints
 
 import pytest
 
@@ -17,17 +18,31 @@ if not hasattr(_sys.modules.get("PySide6", None), "__path__"):
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication, QLabel
 
 from corecycler.gui import style
+from corecycler.history.db import RunRecord
+from corecycler.tuner.machine.types import Lifecycle
 
 TEXT_MIN = 4.5
 DIM_MIN = 3.0
 GRAPHIC_MIN = 3.0
 
-VERDICT_STATES = ("testing", "passed", "failed", "warned", "backoff", "mem_stress")
+VERDICT_STATES = ("testing", "passed", "failed", "unjudged", "backoff", "mem_stress")
 QUIET_STATES = ("pending", "queued", "skipped")
-VERDICT_STATUSES = ("completed", "crashed", "quarantined", "stopped", "aborted", "running", "interrupted", "validating")
-QUIET_STATUSES = ("paused", "idle")
+VERDICT_STATUSES = (
+    "completed",
+    "crashed",
+    "quarantined",
+    "stopped",
+    "ended early",
+    "setup changed",
+    "aborted",
+    "running",
+    "interrupted",
+    "validating",
+)
+QUIET_STATUSES = ("superseded", "paused", "idle")
 
 
 def _relative_luminance(color: str) -> float:
@@ -74,13 +89,23 @@ class TestContrastHelper:
         assert contrast("#4caf50", "#4caf50") == pytest.approx(1.0, abs=0.01)
 
 
+def state_cells(scheme: str, palette: QPalette) -> dict[str, tuple[str, ...]]:
+    colors = style.resolve(scheme, palette)
+    return {state: tuple(colors[name] for name in names) for state, names in style.STATE_COLORS.items()}
+
+
+def status_colors(scheme: str, palette: QPalette) -> dict[str, str]:
+    colors = style.resolve(scheme, palette)
+    return {status: colors[name] for status, name in style.STATUS_COLORS.items()}
+
+
 class TestEveryStateCellIsReadable:
     def test_every_grid_state_is_classified(self):
         assert set(VERDICT_STATES) | set(QUIET_STATES) == set(style.GRID_STATE_LABELS)
 
     @pytest.mark.parametrize(("scheme", "palette"), SCHEMES)
     def test_verdict_cells_carry_their_text(self, scheme, palette):
-        cells = style.resolve(scheme, palette)["STATE_COLORS"]
+        cells = state_cells(scheme, palette)
         failures = {
             state: round(contrast(cells[state][1], cells[state][0]), 2)
             for state in VERDICT_STATES
@@ -90,7 +115,7 @@ class TestEveryStateCellIsReadable:
 
     @pytest.mark.parametrize(("scheme", "palette"), SCHEMES)
     def test_quiet_cells_stay_legible(self, scheme, palette):
-        cells = style.resolve(scheme, palette)["STATE_COLORS"]
+        cells = state_cells(scheme, palette)
         failures = {
             state: round(contrast(cells[state][1], cells[state][0]), 2)
             for state in QUIET_STATES
@@ -100,7 +125,7 @@ class TestEveryStateCellIsReadable:
 
     @pytest.mark.parametrize(("scheme", "palette"), SCHEMES)
     def test_a_cell_is_never_its_own_border(self, scheme, palette):
-        cells = style.resolve(scheme, palette)["STATE_COLORS"]
+        cells = state_cells(scheme, palette)
         for state, (bg, fg, border) in cells.items():
             assert QColor(bg).isValid() and QColor(fg).isValid() and QColor(border).isValid()
             assert border != bg, f"{scheme}/{state}: border invisible on its own cell"
@@ -110,9 +135,15 @@ class TestStatusTextIsReadable:
     def test_every_status_is_classified(self):
         assert set(VERDICT_STATUSES) | set(QUIET_STATUSES) == set(style.SESSION_STATUS_LABELS)
 
+    @pytest.mark.req("UI5.words")
+    def test_every_status_a_run_or_a_session_is_stored_with_has_a_word_of_its_own(self):
+        of_runs = get_args(get_type_hints(RunRecord)["status"])
+        of_sessions = {"superseded", *(set(Lifecycle) - {Lifecycle.PAUSING})}
+        assert {*of_runs, *of_sessions} <= set(style.SESSION_STATUS_LABELS)
+
     @pytest.mark.parametrize(("scheme", "palette"), SCHEMES)
     def test_verdict_status_text_reads_on_window_and_base(self, scheme, palette):
-        colors = style.resolve(scheme, palette)["STATUS_COLORS"]
+        colors = status_colors(scheme, palette)
         window = palette.color(QPalette.ColorRole.Window).name()
         base = palette.color(QPalette.ColorRole.Base).name()
         failures = {
@@ -124,7 +155,7 @@ class TestStatusTextIsReadable:
 
     @pytest.mark.parametrize(("scheme", "palette"), SCHEMES)
     def test_quiet_status_text_stays_legible(self, scheme, palette):
-        colors = style.resolve(scheme, palette)["STATUS_COLORS"]
+        colors = status_colors(scheme, palette)
         window = palette.color(QPalette.ColorRole.Window).name()
         failures = {
             status: round(contrast(colors[status], window), 2)
@@ -245,6 +276,14 @@ class TestThemeIsLiveNotFrozen:
             _ = style.theme.COLOR_INVENTED
 
 
+@pytest.mark.req("UI5.scheme")
+def test_a_coloured_text_keeps_a_dollar_that_names_no_colour():
+    QApplication.instance() or QApplication([])
+    label = QLabel()
+    style.write_html(label, "status $5: $COLOR_PASS")
+    assert label.text() == f"status $5: {style.theme.COLOR_PASS}"
+
+
 class TestFollowingTheDesktop:
     def test_takes_the_desktop_scheme_at_start_and_again_when_it_changes(self):
         from PySide6.QtWidgets import QApplication, QWidget
@@ -256,13 +295,15 @@ class TestFollowingTheDesktop:
             style.follow(app)
             assert style.theme.scheme == style.scheme_for(app.styleHints().colorScheme(), app.palette())
 
-            app.setPalette(BREEZE_DARK)
             app.styleHints().colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+            app.setPalette(BREEZE_DARK)
+            app.processEvents()
             assert style.theme.scheme == style.DARK
             assert BREEZE_DARK.color(QPalette.ColorRole.Base).name() == style.theme.BG_PANEL_DARK
 
-            app.setPalette(BREEZE_LIGHT)
             app.styleHints().colorSchemeChanged.emit(Qt.ColorScheme.Light)
+            app.setPalette(BREEZE_LIGHT)
+            app.processEvents()
             assert style.theme.scheme == style.LIGHT
             assert BREEZE_LIGHT.color(QPalette.ColorRole.Base).name() == style.theme.BG_PANEL_DARK
         finally:

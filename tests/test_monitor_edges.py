@@ -70,9 +70,10 @@ class TestFrequencyEdges:
         base = tmp_path / "cpu"
         cf = base / "cpu0" / "cpufreq"
         cf.mkdir(parents=True)
+        (cf / "scaling_cur_freq").write_text("3600000\n")
         (cf / "cpuinfo_max_freq").write_text("garbage\n")
         with patch("corecycler.monitor.frequency.CPUFREQ_BASE", base):
-            assert freqmod.read_max_frequency(0) is None
+            assert freqmod.read_max_frequency() is None
 
 
 class TestCpufreqSysfsReaders:
@@ -92,19 +93,28 @@ class TestCpufreqSysfsReaders:
         monkeypatch.setattr(freq, "CPUFREQ_BASE", base)
         return freq
 
-    def test_the_boost_limit_is_read(self, tmp_path, monkeypatch):
-        freq = self._tree(
-            tmp_path,
-            monkeypatch,
-            {
-                "cpu0": {"cpuinfo_max_freq": "5700000\n"},
-            },
-        )
-        assert freq.read_max_frequency(0) == 5700.0
+    @pytest.mark.req("T22.monitor.charts")
+    @pytest.mark.parametrize(
+        ("given", "highest"),
+        [
+            pytest.param([("5700000", None)], 5700.0, id="the kernel's one limit"),
+            pytest.param([("4300000", "5756452")], 5756.452, id="boost off lowers it to the base clock"),
+            pytest.param([("3500000", None), ("5100000", None), ("3500000", None)], 5100.0, id="cores that differ"),
+            pytest.param([("5700000", None), ("garbage", None)], 5700.0, id="one unreadable"),
+        ],
+    )
+    def test_the_max_boost_is_the_highest_any_cpu_can_reach_also_while_boost_is_off(
+        self, tmp_path, monkeypatch, given, highest
+    ):
+        cpus = {}
+        for cpu, (limit, pstate) in enumerate(given):
+            files = {"scaling_cur_freq": "3600000\n", "cpuinfo_max_freq": f"{limit}\n"}
+            cpus[f"cpu{cpu}"] = files | ({"amd_pstate_max_freq": f"{pstate}\n"} if pstate else {})
+        assert self._tree(tmp_path, monkeypatch, cpus).read_max_frequency() == highest
 
     def test_an_absent_boost_limit_reads_as_unknown(self, tmp_path, monkeypatch):
-        freq = self._tree(tmp_path, monkeypatch, {"cpu0": {}})
-        assert freq.read_max_frequency(0) is None
+        freq = self._tree(tmp_path, monkeypatch, {"cpu0": {"scaling_cur_freq": "3600000\n"}})
+        assert freq.read_max_frequency() is None
 
 
 class TestRaplPowerReader:

@@ -232,6 +232,32 @@ class TestDetectCCDLayout:
             expected_ccd = 0 if pc.core_id < 4 else 1
             assert pc.ccd == expected_ccd
 
+    @pytest.mark.req("CCD.l3")
+    @pytest.mark.parametrize(
+        ("family", "complexes", "ccds", "ccd_of"),
+        [
+            (0x17, 2, 0, (None, None)),
+            (0x17, 1, 1, (0, 0)),
+            (0x19, 2, 2, (0, 1)),
+            (0x1A, 2, 2, (0, 1)),
+        ],
+        ids=["Zen 2 with two L3", "Zen 2 with one L3", "Zen 3 and 4", "Zen 5"],
+    )
+    def test_several_l3_on_a_cpu_before_zen_3_name_no_ccd_since_two_share_a_die(
+        self, tmp_path, family, complexes, ccds, ccd_of
+    ):
+        topo = parse_cpuinfo_from_text(CPUINFO_SINGLE_CCD_NO_SMT)
+        topo.family = family
+        for cpu in range(4):
+            cache = tmp_path / f"cpu{cpu}" / "cache" / "index3"
+            cache.mkdir(parents=True)
+            (cache / "level").write_text("3")
+            (cache / "id").write_text(str(cpu * complexes // 4))
+        with patch("corecycler.engine.topology.SYSFS_CPU", tmp_path):
+            _detect_ccd_layout(topo)
+        assert (topo.ccds, topo.cores[0].ccd, topo.cores[3].ccd) == (ccds, *ccd_of)
+        assert sorted(topo.cores) == [0, 1, 2, 3]
+
     def test_no_cache_dirs(self, tmp_path):
         """If no cache sysfs exists, default to 1 CCD."""
         topo = parse_cpuinfo_from_text(CPUINFO_SINGLE_CCD_NO_SMT)

@@ -17,12 +17,13 @@ from compression import zstd
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from corecycler.config.paths import data_dir, hand_back
+from corecycler.engine.backends.base import joint_verdict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 DEFAULT_DB_PATH = data_dir() / "history" / "history.db"
 
@@ -53,7 +54,16 @@ def _tail_sample(row: sqlite3.Row, columns: tuple[tuple[str, str], ...] = SAMPLE
     return sample | {name: json.loads(row[column]) for name, column in columns}
 
 
-class SchemaTooNewError(RuntimeError):
+HistoryError = sqlite3.Error
+"""Whatever keeps the records from being read or written: SQLite's own errors, and those below for what this tool finds
+wrong with them itself. Nothing outside this module names SQLite."""
+
+
+class NotOpenedError(HistoryError):
+    """The one error `HistoryDB(path)` raises, whatever kept the database from being opened."""
+
+
+class SchemaTooNewError(NotOpenedError):
     def __init__(self, path: Path, found: int, supported: int) -> None:
         super().__init__(
             f"History database {path} has schema version {found}; this build reads up to version {supported}. "
@@ -61,7 +71,7 @@ class SchemaTooNewError(RuntimeError):
         )
 
 
-class CorruptSessionError(ValueError):
+class CorruptSessionError(HistoryError):
     def __init__(self, session_id: int, detail: str) -> None:
         super().__init__(f"session {session_id} is unreadable: {detail}")
         self.detail = detail
@@ -76,9 +86,10 @@ def adopt_legacy_root_db(db: HistoryDB, root_db: Path = LEGACY_ROOT_DB) -> dict[
 
     Sudo runs may have left history under /root; this merges that data into
     the user's (single) database and renames the source ``*.adopted`` so it
-    can never be merged twice or silently diverge again. Only possible when
-    running as root — the file is unreadable otherwise. Returns the merge
-    counts, or None when there was nothing to adopt.
+    cannot silently diverge again. A source that could not be renamed is not
+    merged a second time. Only possible when running as root — the file is
+    unreadable otherwise. Returns the merge counts, or None when there was
+    nothing to adopt.
     """
     if os.geteuid() != 0:
         return None
@@ -99,12 +110,16 @@ def adopt_legacy_root_db(db: HistoryDB, root_db: Path = LEGACY_ROOT_DB) -> dict[
     return counts
 
 
+SETUP_CHANGED = "setup changed"
+ENDED_EARLY = "ended early"
+
+
 @dataclass(slots=True)
 class RunRecord:
     id: int | None = None
     started_at: str = ""
     finished_at: str | None = None
-    status: Literal["running", "completed", "stopped", "crashed"] = "running"
+    status: Literal["running", "completed", "ended early", "setup changed", "stopped", "crashed"] = "running"
     cpu_model: str = ""
     physical_cores: int = 0
     logical_cpus: int = 0
@@ -148,6 +163,16 @@ class CoreResultRecord:
     max_vcore_v: float | None = None
 
 
+def core_verdicts(results: list[CoreResultRecord]) -> dict[int, bool | None]:
+    """Each core's rounds as one verdict; a round that never ended says nothing."""
+    rounds: dict[int, list[bool | None]] = {}
+    for result in results:
+        said = rounds.setdefault(result.core_id, [])
+        if result.passed is not None or result.finished_at is not None:
+            said.append(result.passed)
+    return {core: joint_verdict(said) for core, said in rounds.items()}
+
+
 @dataclass(slots=True)
 class EventRecord:
     id: int | None = None
@@ -171,7 +196,7 @@ class MachineSessionRecord:
     bios_version: str
     parent_session_id: int | None
     origin: str | None
-    last_event: str | None
+    standing: str | None
 
 
 @dataclass(slots=True)
@@ -234,15 +259,22 @@ class HistoryDB:
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self._db_path = Path(db_path)
         self._closed = False
+        try:
+            self._open()
+        except NotOpenedError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise NotOpenedError(str(exc)) from exc
+
+    def _open(self) -> None:
         if str(self._db_path) != ":memory:":
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-
         self.__conn = sqlite3.connect(str(self._db_path), autocommit=True, timeout=_SECOND_WRITER_WAIT_S)
         try:
             self.__conn.row_factory = sqlite3.Row
             mode = self.__conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if mode not in ("wal", "memory"):
-                raise RuntimeError(
+                raise NotOpenedError(
                     f"History database {self._db_path} cannot use write-ahead logging (journal mode {mode}), "
                     f"so a commit is not durable before the hardware write it guards"
                 )
@@ -251,8 +283,8 @@ class HistoryDB:
             self.__conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             check = self.__conn.execute("PRAGMA quick_check").fetchone()[0]
             if check != "ok":
-                raise RuntimeError(
-                    f"History database failed integrity check ({check}): {self._db_path}. "
+                raise NotOpenedError(
+                    f"History database failed integrity check ({' '.join(check.split())}): {self._db_path}. "
                     f"Move the file aside and restart to rebuild."
                 )
             self._create_schema()
@@ -312,6 +344,17 @@ class HistoryDB:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+
+    def write_refusal(self) -> str | None:
+        """Why the database takes no write now, None where it takes one: one page written back as it is says, which
+        a lock, a read-only file and a file that cannot grow refuse alike."""
+        try:
+            with self.transaction() as conn:
+                kept = conn.execute("PRAGMA user_version").fetchone()[0]
+                conn.execute(f"PRAGMA user_version={kept:d}")
+        except sqlite3.Error as exc:
+            return str(exc)
+        return None
 
     _DDL_TUNER_TESTS = """\
 CREATE TABLE IF NOT EXISTS tuner_tests (
@@ -1225,7 +1268,7 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
 
     def get_core_results(self, run_id: int) -> list[CoreResultRecord]:
         rows = self.__conn.execute(
-            "SELECT * FROM core_results WHERE run_id=? ORDER BY cycle, core_id",
+            "SELECT * FROM core_results WHERE run_id=? ORDER BY cycle, core_id, id",
             (run_id,),
         ).fetchall()
         return [self._row_to_core_result(r) for r in rows]
@@ -1377,6 +1420,21 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         rows = self.__conn.execute(f"SELECT * FROM tuning_contexts ORDER BY id DESC{clause}", params).fetchall()
         return [self._row_to_context(r) for r in rows]
 
+    def bios_by_last_use(self) -> list[str]:
+        """The BIOS version of each tuning context, the one last tested under first. One without a test counts from
+        its creation."""
+        rows = self.__conn.execute(
+            """\
+            SELECT c.bios_version FROM tuning_contexts c JOIN (
+                SELECT id AS context_id, created_at AS at FROM tuning_contexts
+                UNION ALL SELECT context_id, started_at FROM runs
+                UNION ALL SELECT s.context_id, t.started_at FROM tuner_tests t
+                    JOIN tuner_sessions s ON s.id = t.session_id
+            ) used ON used.context_id = c.id GROUP BY c.id ORDER BY MAX(used.at) DESC, c.id DESC
+            """
+        ).fetchall()
+        return [row["bios_version"] for row in rows]
+
     def update_context_notes(self, context_id: int, notes: str) -> None:
         self.__conn.execute("UPDATE tuning_contexts SET notes=? WHERE id=?", (notes, context_id))
 
@@ -1440,8 +1498,8 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
             f"""\
             SELECT s.id, s.status, s.created_at, s.updated_at, s.cpu_model, s.bios_version, s.parent_session_id,
                 s.origin,
-                (SELECT e.message FROM tuner_events e WHERE e.session_id = s.id ORDER BY e.id DESC LIMIT 1)
-                    AS last_event
+                (SELECT e.message FROM tuner_events e WHERE e.session_id = s.id
+                    ORDER BY e.severity = s.status DESC, e.id DESC LIMIT 1) AS standing
             FROM tuner_sessions s WHERE s.machine_json IS NOT NULL ORDER BY s.id DESC{clause}
             """,
             params,
@@ -1450,7 +1508,7 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
 
     _TUNER_TEST_COLUMNS = (
         "id, boot_id, started_at, ended_at, stage, load, klass, core, value, vector_json, cpus_json, seconds_asked,"
-        " seconds_run, verdict, detail, coverage_json, power_json, peaks_json, evidence_json"
+        " seconds_run, verdict, detail, coverage_json, power_json, peaks_json, evidence_json, named_json"
     )
 
     def list_tuner_tests(self, session_id: int) -> list[dict]:
@@ -1654,6 +1712,12 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         ).fetchone()
         return ended, failed
 
+    def last_tuner_test(self, session_id: int, boot_id: str) -> dict | None:
+        row = self.__conn.execute(
+            "SELECT * FROM tuner_tests WHERE session_id=? AND boot_id=? ORDER BY id DESC LIMIT 1", (session_id, boot_id)
+        ).fetchone()
+        return None if row is None else dict(row)
+
     def open_tuner_test(self, session_id: int, boot_id: str) -> dict | None:
         row = self.__conn.execute(
             "SELECT * FROM tuner_tests WHERE session_id=? AND boot_id=? AND ended_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -1768,15 +1832,32 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         ).fetchall()
         return [self._row_to_journal_row(r) for r in rows]
 
-    def insert_co_reads(
-        self, session_id: int, boot_id: str, mono_ns: int, reads: tuple[tuple[int, int | None], ...]
-    ) -> None:
-        self.__conn.executemany(
-            "INSERT INTO tuner_co_reads (session_id, core_id, value, boot_id, mono_ns) VALUES (?,?,?,?,?)",
-            [(session_id, core, value, boot_id, mono_ns) for core, value in reads if value is not None],
-        )
+    def insert_co_entries(self, session_id: int, boot_id: str, entries: Iterable[JournalRow | CoRead]) -> None:
+        """What a session read on its cores and what it wrote there while no database took it, each where a store that
+        took it at once keeps it. A write is stored once, however often a stock marker that outlived it is read."""
+        for entry in entries:
+            of_core = (session_id, entry.core_id, entry.value, boot_id, entry.mono_ns)
+            if isinstance(entry, CoRead):
+                self.__conn.execute(
+                    "INSERT INTO tuner_co_reads (session_id, core_id, value, boot_id, mono_ns) VALUES (?,?,?,?,?)",
+                    of_core,
+                )
+            else:
+                self.__conn.execute(
+                    """\
+                    INSERT INTO tuner_co_journal
+                        (session_id, core_id, value, boot_id, mono_ns, confirmed, survived, retracted, written_at)
+                    SELECT ?,?,?,?,?,?,?,0,?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM tuner_co_journal
+                        WHERE session_id=? AND core_id=? AND value=? AND boot_id=? AND mono_ns=?
+                    )
+                    """,
+                    (*of_core, int(entry.confirmed), int(entry.survived), self._now_iso(), *of_core),
+                )
 
-    def co_reads(self, boot_id: str) -> list[CoRead]:
+    def co_reads(self, boot_id: str, session_id: int | None = None) -> list[CoRead]:
+        """The CO reads of a boot, of one session where one is named."""
         bad = self.__conn.execute(
             "SELECT session_id, core_id, value, mono_ns FROM tuner_co_reads WHERE boot_id=? "
             "AND (typeof(value) <> 'integer' OR typeof(mono_ns) <> 'integer') ORDER BY id LIMIT 1",
@@ -1787,9 +1868,21 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
                 bad["session_id"], f"core {bad['core_id']} has CO read {bad['value']!r} at {bad['mono_ns']!r}"
             )
         rows = self.__conn.execute(
-            "SELECT core_id, value, mono_ns FROM tuner_co_reads WHERE boot_id=? ORDER BY id", (boot_id,)
+            "SELECT core_id, value, mono_ns FROM tuner_co_reads WHERE boot_id=? AND session_id=COALESCE(?, session_id) "
+            "ORDER BY id",
+            (boot_id, session_id),
         ).fetchall()
         return [CoRead(row["core_id"], row["value"], row["mono_ns"]) for row in rows]
+
+    def first_co_writes(self, boot_id: str) -> dict[int, int]:
+        """When any session's CO journal first holds a write of each core in a boot. A row that no longer checks, or of
+        a build that journaled no moment, counts from the boot's start."""
+        rows = self.__conn.execute(
+            "SELECT core_id, MIN(CASE WHEN typeof(mono_ns)='integer' THEN mono_ns ELSE 0 END) AS first "
+            "FROM tuner_co_journal WHERE boot_id=? GROUP BY core_id",
+            (boot_id,),
+        ).fetchall()
+        return {row["core_id"]: row["first"] for row in rows}
 
     def boot_co_journal(self, boot_id: str) -> list[JournalRow]:
         sessions = self.__conn.execute(
@@ -1803,14 +1896,19 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         return [self._row_to_journal_row(r) for r in rows]
 
     def journal_taken_over(self, session_id: int, boot_id: str) -> JournalRow | None:
+        """Another session's first CO write in the boot after this session's last one there or, where this session
+        wrote none there, after its first CO read there: a write from before it began is not a later one."""
+        own = (session_id, boot_id)
+        last = self.__conn.execute("SELECT MAX(id) FROM tuner_co_journal WHERE session_id=? AND boot_id=?", own)
+        began = self.__conn.execute("SELECT MIN(mono_ns) FROM tuner_co_reads WHERE session_id=? AND boot_id=?", own)
         row = self.__conn.execute(
             """\
             SELECT * FROM tuner_co_journal
-            WHERE boot_id=? AND session_id<>? AND id > (
-                SELECT COALESCE(MAX(id), 0) FROM tuner_co_journal WHERE session_id=? AND boot_id=?)
+            WHERE boot_id=? AND session_id<>?
+              AND CASE WHEN ? IS NULL THEN mono_ns IS NULL OR mono_ns > COALESCE(?, 0) ELSE id > ? END
             ORDER BY id LIMIT 1
             """,
-            (boot_id, session_id, session_id, boot_id),
+            (boot_id, session_id, wrote := last.fetchone()[0], began.fetchone()[0], wrote),
         ).fetchone()
         return None if row is None else self._row_to_journal_row(row)
 
@@ -1862,17 +1960,26 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
             (session_id, self._now_iso(), boot_id, severity, message),
         )
 
+    def last_tuner_event(self, session_id: int, severity: str) -> dict | None:
+        """The newest line of one kind, however many of other kinds came after it."""
+        row = self.__conn.execute(
+            "SELECT * FROM tuner_events WHERE session_id=? AND severity=? ORDER BY id DESC LIMIT 1",
+            (session_id, severity),
+        ).fetchone()
+        return None if row is None else dict(row)
+
     def tuner_event_messages(self, session_id: int, severity: str) -> set[str]:
         rows = self.__conn.execute(
             "SELECT message FROM tuner_events WHERE session_id=? AND severity=?", (session_id, severity)
         ).fetchall()
         return {row["message"] for row in rows}
 
-    def get_tuner_events(self, session_id: int, limit: int = 200) -> list[dict]:
-        """Newest-last narrative lines for a session (the replayable story)."""
+    def get_tuner_events(self, session_id: int, limit: int | None = None) -> list[dict]:
+        """Newest-last narrative lines for a session (the replayable story): every one, or the newest `limit`."""
+        clause, params = _newest(limit)
         rows = self.__conn.execute(
-            "SELECT * FROM (SELECT * FROM tuner_events WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id",
-            (session_id, limit),
+            f"SELECT * FROM (SELECT * FROM tuner_events WHERE session_id=? ORDER BY id DESC{clause}) ORDER BY id",
+            (session_id, *params),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1916,6 +2023,10 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         ("tuner_sample_blocks", {"test_id": "tuner_tests"}),
     )
     _MERGE_LINKS_KEPT_WHEN_UNMATCHED = frozenset({"run_id", "context_id", "parent_session_id"})
+    _MERGE_KNOWN_BY: ClassVar[dict[str, str]] = {
+        "runs": "started_at, settings_json",
+        "tuner_sessions": "created_at, config_json",
+    }
 
     def old_tuner_tables(self) -> dict[str, dict[str, list]]:
         sessions = "SELECT id FROM tuner_sessions WHERE machine_json IS NULL"
@@ -1943,7 +2054,9 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         Every column a table has is copied, so a column added later is never
         left behind. Tuning contexts deduplicate by (co_hash, bios_version).
         The source file is not modified beyond its schema migration.
-        All-or-nothing: one transaction, rolled back on any error.
+        All-or-nothing: one transaction, rolled back on any error. A run or
+        session that is here already is not copied again, nor what belongs to
+        it.
         """
         other_path = Path(other_path)
         HistoryDB(other_path).close()
@@ -1952,7 +2065,16 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         counts = {"contexts": 0, "runs": 0, "tuner_sessions": 0}
         try:
             with self.transaction():
-                maps: dict[str, dict[int, int]] = {table: {} for table, _ in self._MERGE_TABLES}
+                here = {
+                    table: dict(
+                        conn.execute(
+                            f"SELECT theirs.id, ours.id FROM src.{table} AS theirs"
+                            f" JOIN main.{table} AS ours USING ({known_by})"
+                        ).fetchall()
+                    )
+                    for table, known_by in self._MERGE_KNOWN_BY.items()
+                }
+                maps: dict[str, dict[int, int]] = {table: dict(here.get(table, {})) for table, _ in self._MERGE_TABLES}
 
                 ctx_map: dict[int, int] = {}
                 ctx_cols = self._merged_columns("tuning_contexts")
@@ -1975,7 +2097,10 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
 
                 for table, remaps in self._MERGE_TABLES:
                     cols = self._merged_columns(table)
+                    link, owner = next(iter(remaps.items()))
                     for row in conn.execute(f"SELECT * FROM src.{table} ORDER BY id").fetchall():
+                        if row["id"] in here.get(table, ()) or row[link] in here.get(owner, ()):
+                            continue
                         vals = []
                         skip = False
                         for c in cols:
@@ -1995,8 +2120,8 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
                         maps[table][row["id"]] = cur.lastrowid
                 boot_cols = ",".join(self._merged_columns("tuner_boots"))
                 conn.execute(f"INSERT OR IGNORE INTO tuner_boots ({boot_cols}) SELECT {boot_cols} FROM src.tuner_boots")
-                counts["runs"] = len(maps["runs"])
-                counts["tuner_sessions"] = len(maps["tuner_sessions"])
+                for table, known in here.items():
+                    counts[table] = len(maps[table]) - len(known)
 
         finally:
             conn.execute("DETACH DATABASE src")
@@ -2027,9 +2152,10 @@ CREATE INDEX idx_co_journal_proven ON tuner_co_journal(session_id, core_id, surv
         return [(r["id"], r["started_at"]) for r in stale]
 
     def purge_before(self, iso_date: str) -> int:
-        """Delete all runs started before the given ISO date. Returns count deleted."""
+        """Delete the runs started before the given ISO date, never the newest of all: it names the setup last tested
+        under. Returns count deleted."""
         cur = self.__conn.execute(
-            "DELETE FROM runs WHERE started_at < ?",
+            "DELETE FROM runs WHERE started_at < ? AND started_at < (SELECT MAX(started_at) FROM runs)",
             (iso_date,),
         )
         return cur.rowcount

@@ -45,8 +45,10 @@ def smu_problem(sysfs: Path = SYSFS_BASE) -> str | None:
     return None
 
 
-_PBO_LIMIT_MIN: int = 1
-_PBO_LIMIT_MAX: int = 2000
+READ_FAILED = "CO read failed"
+
+PBO_LIMIT_MIN: int = 1
+PBO_LIMIT_MAX: int = 2000
 
 _SLOTS_PER_CCD: int = 8
 _CCD_POSITIONS: int = 8
@@ -57,8 +59,8 @@ _CCD_FUSE_SHIFT: int = 25
 
 def _check_pbo_limit(name: str, value: int) -> None:
     """Fail closed on a malformed PBO limit before it is encoded and written."""
-    if not _PBO_LIMIT_MIN <= value <= _PBO_LIMIT_MAX:
-        raise ValueError(f"{name} limit {value} out of sane range [{_PBO_LIMIT_MIN}, {_PBO_LIMIT_MAX}]")
+    if not PBO_LIMIT_MIN <= value <= PBO_LIMIT_MAX:
+        raise ValueError(f"{name} limit {value} out of sane range [{PBO_LIMIT_MIN}, {PBO_LIMIT_MAX}]")
 
 
 SHAPER_BAND_NAMES = ("Min", "Low", "Medium", "High", "Max")
@@ -102,6 +104,10 @@ def physical_ccds(smu: RyzenSMU | None, topology) -> dict[int, int | None]:
     return {core: mapped[core][0] if core in mapped else None for core in ranked}
 
 
+class MailboxReadOnly(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class SMUResponse:
     success: bool
@@ -122,15 +128,28 @@ class RyzenSMU:
       - Read-back verification after every CO write
       - ``backup_co_offsets()`` / ``restore_co_offsets()`` for save/restore
       - Permission pre-check before attempting writes
+      - Read-only unless opened with ``writes=True``: a command that is not one of the reads
+        this driver sends, on the mailbox it sends it to, is refused before a byte reaches the mailbox
     """
 
     def __init__(
         self,
         commands: SMUCommandSet,
         sysfs_path: Path = SYSFS_BASE,
+        writes: bool = False,
     ) -> None:
         self.commands = commands
         self.sysfs = sysfs_path
+        self.writes = writes
+        self._reads = frozenset(
+            (
+                (self._co_read_file(), commands.get_co_cmd),
+                ("rsmu_cmd", commands.get_curve_shaper_cmd),
+                ("rsmu_cmd", commands.get_boost_limit_cmd),
+                ("rsmu_cmd", commands.get_pbo_scalar_cmd),
+                ("rsmu_cmd", commands.get_fastest_core_cmd),
+            )
+        )
         self._smu_lock = threading.Lock()
         self._backup: dict[int, int] | None = None
         self._legacy_ccd_by_core: dict[int, int] | None = None
@@ -193,65 +212,58 @@ class RyzenSMU:
         self._ccd_slot_error = "core map discovery in progress"
         ids = sorted(topology.cores)
         self._known_core_ids = ids or None
-        baseline = self._co_baseline_problem() if ids and self.commands.probe_co_baseline else None
-        if baseline is not None:
-            self._ccd_slot_error = baseline
-            log.error("SMU core mapping unavailable: %s", baseline)
-            return
-        if not ids or not self.commands.has_co or not self.commands.uniform_8core_ccds:
+        if not ids or not self.commands.has_co:
             self._ccd_slot_error = None
             return
-        groups = self._group_cores(topology, ids)
-        if groups is None:
-            self._ccd_slot_error = None
-            return
-        fully_online = getattr(topology, "cpus_all_online", True) is not False
-        self._offline_hint = "" if fully_online else " (some present CPUs are offline — online all cores for CO tuning)"
-        core_map: dict[int, tuple[int, int]] = {}
-        try:
-            physical = self._physical_ccds(groups)
-            for group in sorted(groups):
-                encode_ccd = physical[group]
-                group_ids = groups[group]
-                slots = self._derive_group_slots(group_ids, fully_online)
-                if slots is None:
-                    slots = self._fuse_group_slots(encode_ccd, len(group_ids))
-                core_map.update((cid, (encode_ccd, slot)) for cid, slot in zip(group_ids, slots, strict=True))
-        except CoreMapError as exc:
-            self._ccd_slot_error = str(exc)
-            log.error("SMU core mapping unavailable: %s", exc)
-            return
+        core_map: dict[int, tuple[int, int]] | None = None
+        groups = self._group_cores(topology, ids) if self.commands.uniform_8core_ccds else None
+        if groups is not None:
+            fully_online = getattr(topology, "cpus_all_online", True) is not False
+            self._offline_hint = (
+                "" if fully_online else " (some present CPUs are offline — online all cores for CO tuning)"
+            )
+            core_map = {}
+            try:
+                physical = self._physical_ccds(groups)
+                for group in sorted(groups):
+                    encode_ccd = physical[group]
+                    group_ids = groups[group]
+                    slots = self._derive_group_slots(group_ids, fully_online)
+                    if slots is None:
+                        slots = self._fuse_group_slots(encode_ccd, len(group_ids))
+                    pairs = zip(group_ids, slots, strict=True)  # equivalent-mutant(change constant): a slot per core
+                    core_map.update((cid, (encode_ccd, slot)) for cid, slot in pairs)
+            except CoreMapError as exc:
+                self._ccd_slot_error = str(exc)
+                log.error("SMU core mapping unavailable: %s", exc)
+                return
         self._ccd_slot_by_core = core_map
-        self._ccd_slot_error = None
+        self._ccd_slot_error = self._first_read_problem(core_map)
+        if self._ccd_slot_error is not None:
+            log.error("Per-core CO unavailable: %s", self._ccd_slot_error)
 
-    def _co_baseline_problem(self) -> str | None:
-        """Why this generation's CO read cannot be trusted as a baseline, or None when one read is in range.
+    def _first_read_problem(self, core_map: dict[int, tuple[int, int]] | None) -> str | None:
+        """Why per-core CO stays off, or None when the lowest known core gives a reading.
 
-        An HX 370 on BIOS FA608WV.309 acknowledges the Strix Point CO read and returns 600 for every core (PR #21),
-        so a CO write is sent whose read-back can never match and the backup can never be restored; one read of the
-        lowest known core, addressed as get_co_offset would address it, decides. A read the pinned ryzen_smu reports
-        as failed or an answer outside the CO range refuses; a read the firmware rejects comes back from that driver
-        as 0 and passes.
+        A firmware can acknowledge the CO read and answer a value no CO can hold: an HX 370 on BIOS FA608WV.309
+        answers 600 for every core (PR #21) and a Ryzen AI Max+ 395 answers 525 (issue #25). A write sent there
+        can never be read back and a backup can never be restored, so on every generation one read of the lowest
+        known core, addressed as get_co_offset addresses it, decides before anything is written. On the pinned
+        ryzen_smu a read the firmware rejects comes back as 0 and passes.
         """
+        name = self.commands.generation.name
         ok, msg = self.check_writable()
         if not ok:
             return f"the {self.commands.generation.name} CO read has to be checked first: {msg}"
         core = self._known_core_ids[0]
-        ccd = self._legacy_ccd_by_core.get(core)
-        response = self._send_get_co(encode_co_arg(core, 0, self.commands.generation, ccd=ccd, slot=None))
-        if not response.success:
-            return (
-                f"the {self.commands.generation.name} CO read failed -- per-core CO stays disabled until its "
-                f"readback is verified"
-            )
-        value = decode_co_arg(core, response.args[0], self.commands.generation)
-        low, high = self.commands.co_range
-        if not low <= value <= high:
-            return (
-                f"the {self.commands.generation.name} CO read returned {value}, outside {low}..{high} -- per-core "
-                f"CO stays disabled until its readback is verified; please report this output"
-            )
-        return None
+        addr = core_map[core] if core_map is not None else (self._legacy_ccd_by_core.get(core), None)
+        value, problem = self._read_at(core, addr)
+        if value is not None:
+            return None
+        return (
+            f"the {name} {problem} -- per-core CO stays disabled until its readback is verified; "
+            f"please report this output"
+        )
 
     @staticmethod
     def _derive_group_slots(group_ids: list[int], holes_trusted: bool) -> list[int] | None:
@@ -361,7 +373,7 @@ class RyzenSMU:
                 f"per-core CO stays disabled instead of writing to the wrong CCD; please report this "
                 f"output{self._offline_hint}"
             )
-        return dict(zip(sorted(groups), active, strict=True))  # equivalent-mutant: the count check equals the lengths
+        return dict(zip(sorted(groups), active, strict=True))  # equivalent-mutant(change constant): equal counts
 
     def _fuse_group_slots(self, encode_ccd: int, want: int) -> list[int]:
         """This CCD's live physical slots, from its SMN core-disable fuse.
@@ -423,7 +435,8 @@ class RyzenSMU:
 
     @property
     def core_map_error(self) -> str | None:
-        """Why per-core CO is refused, or None when addressing is usable."""
+        """Why per-core CO is refused, or None when it is usable: the core map could not be built, or the map
+        stands and the first CO read gave no reading."""
         return self._ccd_slot_error
 
     def _co_address(self, core_id: int) -> tuple[int | None, int | None] | None:
@@ -474,7 +487,7 @@ class RyzenSMU:
         return dict(self._backup)
 
     def restore_co_offsets(self) -> tuple[bool, list[int]]:
-        """Restore previously backed-up CO offsets.
+        """Put the backed-up CO offsets back, also on a core that gives no reading now.
 
         Returns (all_ok, list_of_failed_core_ids).
         """
@@ -483,7 +496,7 @@ class RyzenSMU:
             return False, []
         failed: list[int] = []
         for core_id, value in self._backup.items():
-            if not self.set_co_offset(core_id, value):
+            if not self.put_back_co_offset(core_id, value):
                 failed.append(core_id)
         ok = len(failed) == 0
         if ok:
@@ -507,10 +520,13 @@ class RyzenSMU:
         APU generations set CO via MP1 but read it back via RSMU
         (get_co_mailbox="rsmu"); everything else reads on the default mailbox.
         """
+        if self._co_read_file() == self._get_cmd_filename():
+            return self._send_command(self.commands.get_co_cmd, (arg,))
+        return self._send_rsmu_command(self.commands.get_co_cmd, (arg,))
+
+    def _co_read_file(self) -> str:
         mailbox = self.commands.get_co_mailbox or self.commands.mailbox
-        if mailbox == "rsmu" and self.commands.mailbox != "rsmu":
-            return self._send_rsmu_command(self.commands.get_co_cmd, (arg,))
-        return self._send_command(self.commands.get_co_cmd, (arg,))
+        return "rsmu_cmd" if mailbox == "rsmu" else self._get_cmd_filename()
 
     def _get_cmd_path(self) -> Path:
         """Get the command file path based on mailbox type."""
@@ -521,6 +537,8 @@ class RyzenSMU:
         return self._mailbox(self._get_cmd_path(), cmd, args, "SMU")
 
     def _mailbox(self, cmd_path: Path, cmd: int, args: tuple[int, ...], name: str) -> SMUResponse:
+        if not self.writes and (cmd_path.name, cmd) not in self._reads:
+            raise MailboxReadOnly(f"{name} command {cmd:#x} changes the CPU, and this driver was opened to read")
         args_path = self.sysfs / "smu_args"
         if len(args) < 6:
             args = args + (0,) * (6 - len(args))
@@ -560,22 +578,33 @@ class RyzenSMU:
                 self._ccd_slot_error or "core is not in the discovered core map",
             )
             return None
+        value, problem = self._read_at(core_id, addr)
+        if value is None and problem != READ_FAILED:
+            log.error("CO read refused for core %d: %s", core_id, problem)
+        return value
+
+    def _read_at(self, core_id: int, addr: tuple[int | None, int | None]) -> tuple[int | None, str]:
+        """The core's CO at that address, or None and why it gave no reading.
+
+        An answer outside the range the firmware accepts is not a reading: no CO can hold it.
+        """
         ccd, slot = addr
         arg = encode_co_arg(core_id, 0, self.commands.generation, ccd=ccd, slot=slot)
         if self.commands.get_co_by_slot:
             if arg >> 24:
-                log.error(
-                    "CO read refused for core %d: %s reads CO by bare slot, which cannot carry the CCD/CCX bits of %#x",
-                    core_id,
-                    self.commands.generation.name,
-                    arg,
+                return None, (
+                    f"{self.commands.generation.name} reads CO by bare slot, which cannot carry the CCD/CCX bits "
+                    f"of {arg:#x}"
                 )
-                return None
             arg >>= 20
         resp = self._send_get_co(arg)
         if not resp.success:
-            return None
-        return decode_co_arg(core_id, resp.args[0], self.commands.generation)
+            return None, READ_FAILED
+        value = decode_co_arg(core_id, resp.args[0], self.commands.generation)
+        low, high = self.commands.co_range
+        if not low <= value <= high:
+            return None, f"CO read returned {value}, outside {low}..{high}"
+        return value, ""
 
     def set_co_offset(self, core_id: int, value: int) -> bool:
         """Set the CO offset for a physical core. Returns True on success.
@@ -588,6 +617,15 @@ class RyzenSMU:
           - Verifies via read-back that the value was applied correctly
           - Pre-checks file permissions before writing
         """
+        return self._write_co(core_id, value, reading_first=True)
+
+    def put_back_co_offset(self, core_id: int, value: int) -> bool:
+        """Send a core back to a value held from before, or to 0, also when it gives no reading first: the one write
+        a reading does not have to precede, since no reading could change what goes back. True only when the core
+        then reads the value."""
+        return self._write_co(core_id, value, reading_first=False)
+
+    def _write_co(self, core_id: int, value: int, *, reading_first: bool) -> bool:
         if not self.commands.has_co:
             log.error(
                 "Generation %s does not support Curve Optimizer",
@@ -612,6 +650,12 @@ class RyzenSMU:
         if not ok:
             log.error("Permission check failed before CO write: %s", msg)
             return False
+
+        if reading_first:
+            held, unread = self._read_at(core_id, addr)
+            if held is None:
+                log.error("CO write refused for core %d, which gives no reading: %s", core_id, unread)
+                return False
 
         ccd, slot = addr
         arg = encode_co_arg(core_id, value, self.commands.generation, ccd=ccd, slot=slot)
@@ -651,21 +695,23 @@ class RyzenSMU:
             return False
 
         if self.commands.set_all_co_cmd is not None:
+            if not self._known_core_ids:
+                log.error("set_all_co refused: no topology names the cores to prove")
+                return False
+            unread = [core for core in self._known_core_ids if self.get_co_offset(core) is None]
+            if unread:
+                log.error("set_all_co refused: nothing is written while core %s gives no reading", unread)
+                return False
             margin = value & 0xFFFF
             resp = self._send_command(self.commands.set_all_co_cmd, (margin,))
             if not resp.success:
                 log.error("SMU rejected set_all_co with value %d", value)
                 return False
 
-            readback_core = self._known_core_ids[0] if self._known_core_ids else 0
-            readback = self.get_co_offset(readback_core)
-            if readback != value:
-                log.error(
-                    "set_all_co read-back mismatch: wrote %d, read back %s from core %d",
-                    value,
-                    readback,
-                    readback_core,
-                )
+            read_back = {core: self.get_co_offset(core) for core in self._known_core_ids}
+            unproven = {core: held for core, held in read_back.items() if held != value}
+            if unproven:
+                log.error("set_all_co unproven: wrote %d, cores read back %s", value, unproven)
                 return False
             return True
         return False
@@ -674,8 +720,8 @@ class RyzenSMU:
         """Reset all CO offsets to 0 by delegating to ``set_all_co``.
 
         The delegate owns the whole refusal contract (range check, core-map
-        guard, read-back), so a reset never reports success for a
-        write ``set_all_co`` refuses.
+        guard, a read-back of every core), so a reset never reports success
+        for a write ``set_all_co`` refuses or cannot prove on every core.
 
         CO values are VOLATILE — this resets them to 0 for the current
         session only.  On reboot they return to whatever the BIOS sets.
@@ -706,6 +752,16 @@ class RyzenSMU:
         return tuple(band[1:] for band in bands)
 
     def set_curve_shaper(self, bands: tuple[tuple[int, int, int], ...]) -> str | None:
+        """Write a table, or say why not. The Curve Shaper is read first, and one that gives no reading gets no
+        write."""
+        return self._write_shaper(bands, reading_first=True)
+
+    def put_back_curve_shaper(self, bands: tuple[tuple[int, int, int], ...]) -> str | None:
+        """Send the Curve Shaper back to a table held from before, or to 0, also when it gives no reading first: the
+        one write a reading does not have to precede. None only when it then reads the table."""
+        return self._write_shaper(bands, reading_first=False)
+
+    def _write_shaper(self, bands: tuple[tuple[int, int, int], ...], *, reading_first: bool) -> str | None:
         cmd = self.commands.set_curve_shaper_cmd
         if cmd is None:
             return f"{self.commands.generation.name} has no Curve Shaper write"
@@ -717,6 +773,8 @@ class RyzenSMU:
         ok, msg = self.check_writable()
         if not ok:
             return msg
+        if reading_first and self.get_curve_shaper() is None:
+            return "the Curve Shaper gives no reading, so nothing was written"
         for index, margins in enumerate(bands):
             cold, warm, hot = (margin & 0xFF for margin in margins)
             resp = self._send_rsmu_command(cmd, ((hot << 24) | (warm << 16) | (cold << 8) | SHAPER_SET_BIT | index,))

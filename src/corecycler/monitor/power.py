@@ -95,6 +95,10 @@ class PowerMonitor:
     def is_available(self) -> bool:
         return self._package_path is not None or self._hwmon_power_path is not None
 
+    def forget(self) -> None:
+        """Start over: the next energy read is the first again."""
+        self._last_energy_uj = None
+
     def read_power_watts(self) -> float | None:
         """Read package power in watts.
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from corecycler.gui.style import PENDING_VALUE, duration_str, state_label, theme
+from corecycler.gui.style import PENDING_VALUE, STATE_COLORS, duration_str, state_label, tint, wear
+from corecycler.gui.widgets import data_table
 from corecycler.gui.widgets import table_item as _item
 
 if TYPE_CHECKING:
@@ -40,9 +41,11 @@ class ResultsTab(QWidget):
 
         self._total_label = QLabel()
         self._passed_label = QLabel()
-        self._passed_label.setStyleSheet(f"color: {theme.COLOR_PASS}; font-weight: bold;")
+        wear(self._passed_label, "color: $COLOR_PASS; font-weight: bold;")
         self._failed_label = QLabel()
-        self._failed_label.setStyleSheet(f"color: {theme.COLOR_FAIL}; font-weight: bold;")
+        wear(self._failed_label, "color: $COLOR_FAIL; font-weight: bold;")
+        self._unjudged_label = QLabel()
+        wear(self._unjudged_label, "color: $COLOR_WARN; font-weight: bold;")
         self._elapsed_label = QLabel()
         self._cycle_label = QLabel()
         self._show_no_summary()
@@ -51,6 +54,7 @@ class ResultsTab(QWidget):
             self._total_label,
             self._passed_label,
             self._failed_label,
+            self._unjudged_label,
             self._elapsed_label,
             self._cycle_label,
         ]
@@ -62,9 +66,9 @@ class ResultsTab(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
 
-        self._table = QTableWidget()
-        self._table.setColumnCount(7)
-        self._table.setHorizontalHeaderLabels(["Core", "CCD", "Status", "Errors", "Iterations", "Time", "Last Error"])
+        self._table = data_table(
+            "Results per core", ["Core", "CCD", "Status", "Errors", "Iterations", "Time", "Last Error"]
+        )
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -97,6 +101,7 @@ class ResultsTab(QWidget):
         self._total_label.setText(f"Cores: {PENDING_VALUE}")
         self._passed_label.setText(f"Passed: {PENDING_VALUE}")
         self._failed_label.setText(f"Failed: {PENDING_VALUE}")
+        self._unjudged_label.setText(f"No verdict: {PENDING_VALUE}")
         self._elapsed_label.setText("Start a test to see results")
         self._cycle_label.setText("")
 
@@ -112,10 +117,11 @@ class ResultsTab(QWidget):
             self._set_row(row, core_id, status)
 
     def update_core(self, core_id: int, status: CoreTestStatus) -> None:
-        """Update a single core's row."""
+        """Update a core's row. A core the run did not choose gets one once something showed about it."""
         row = self._row_by_core.get(core_id)
         if row is None:
-            return
+            row = self._row_by_core[core_id] = self._table.rowCount()
+            self._table.insertRow(row)
         self._set_row(row, core_id, status)
 
     def add_error(self, core_id: int, message: str) -> None:
@@ -126,18 +132,25 @@ class ResultsTab(QWidget):
         """Add an informational entry to the log."""
         self._log.appendPlainText(f"[Core {core_id}] {message}")
 
+    def add_note(self, text: str) -> None:
+        """Add what concerns the whole run to the log."""
+        self._log.appendPlainText(text)
+
     def update_summary(
         self,
-        total: int = 0,
-        passed: int = 0,
-        failed: int = 0,
-        elapsed: float = 0,
-        cycle: int = 0,
-        total_cycles: int = 0,
+        *,
+        total: int,
+        passed: int,
+        failed: int,
+        unjudged: int,
+        elapsed: float,
+        cycle: int,
+        total_cycles: int,
     ) -> None:
         self._total_label.setText(f"Cores: {total}")
         self._passed_label.setText(f"Passed: {passed}")
         self._failed_label.setText(f"Failed: {failed}")
+        self._unjudged_label.setText(f"No verdict: {unjudged}")
 
         self._elapsed_label.setText(f"Elapsed: {duration_str(elapsed)}")
         self._cycle_label.setText(f"Cycle: {cycle}/{total_cycles}")
@@ -148,13 +161,13 @@ class ResultsTab(QWidget):
         self._table.setItem(row, 1, _item(ccd_text, Qt.AlignmentFlag.AlignCenter))
 
         status_item = _item(state_label(status.state), Qt.AlignmentFlag.AlignCenter)
-        _, fg, _border = theme.STATE_COLORS.get(status.state, theme.STATE_COLORS["pending"])
-        status_item.setForeground(QColor(fg))
+        _, fg, _border = STATE_COLORS.get(status.state, STATE_COLORS["pending"])
+        tint(status_item, fg)
         self._table.setItem(row, 2, status_item)
 
         errors_item = _item(str(status.errors), Qt.AlignmentFlag.AlignCenter)
         if status.errors > 0:
-            errors_item.setForeground(QColor(theme.COLOR_FAIL))
+            tint(errors_item, "COLOR_FAIL")
         self._table.setItem(row, 3, errors_item)
 
         self._table.setItem(row, 4, _item(str(status.iterations), Qt.AlignmentFlag.AlignCenter))

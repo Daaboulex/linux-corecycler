@@ -20,15 +20,16 @@ class TestFrequencyReader:
         cpu_dir = tmp_path / "cpu"
         d = cpu_dir / "cpu0" / "cpufreq"
         d.mkdir(parents=True)
+        (d / "scaling_cur_freq").write_text("3600000")
         (d / "cpuinfo_max_freq").write_text("5800000")
 
         with patch("corecycler.monitor.frequency.CPUFREQ_BASE", cpu_dir):
-            result = read_max_frequency(0)
+            result = read_max_frequency()
         assert result == 5800.0
 
     def test_read_max_frequency_missing(self, tmp_path):
         with patch("corecycler.monitor.frequency.CPUFREQ_BASE", tmp_path / "nonexistent"):
-            result = read_max_frequency(0)
+            result = read_max_frequency()
         assert result is None
 
 

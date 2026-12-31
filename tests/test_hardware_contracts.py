@@ -1,8 +1,8 @@
 """Ring B live contract tests -- run the REAL hardware or tools and assert our
-readers/parsers still match reality. Marked slow + contract; the nix sandbox
-deselects `slow` so it never runs them here. Run them on real AMD hardware:
-`CORECYCLER_HW_CONTRACTS=1 pytest -m contract`, where an absent resource fails
-loud instead of skipping green. MSR (CAP_SYS_RAWIO), dmidecode (root) and the
+readers/parsers still match reality. Marked slow + contract; a cell deselects a contract
+test unless it was given the grants the test names. Run them on real AMD hardware:
+`python scripts/fit.py --grant sys --grant smu -- -m contract tests/test_hardware_contracts.py`,
+where an absent resource fails loud instead of skipping green. MSR (CAP_SYS_RAWIO), dmidecode (root) and the
 SMU mailbox (corecycler group) skip unless the run also holds those rights;
 add CORECYCLER_HW_PRIVILEGED=1 as root to make them fatal too.
 """
@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from _contract_hw import require, require_privileged
 
-pytestmark = [pytest.mark.slow, pytest.mark.contract]
+pytestmark = [pytest.mark.slow, pytest.mark.contract("sys")]
 
 
 def _read_cpuinfo() -> tuple[int, int, str] | None:
@@ -64,6 +64,7 @@ def test_real_cpu_resolves_to_supported_generation():
     assert get_commands(gen) is not None
 
 
+@pytest.mark.contract("msr")
 def test_msr_reads_are_plausible():
     reader = MSRReader()
     require_privileged(
@@ -76,6 +77,7 @@ def test_msr_reads_are_plausible():
     reader.close()
 
 
+@pytest.mark.contract("root")
 def test_dmidecode_parses_real_dimms():
     require(shutil.which("dmidecode") is not None, "requires dmidecode")
     result = subprocess.run(["dmidecode", "-t", "memory"], capture_output=True, text=True, timeout=15)
@@ -88,6 +90,7 @@ def test_dmidecode_parses_real_dimms():
     assert all(d.size_gb > 0 for d in dimms)
 
 
+@pytest.mark.contract("sys", "smu")
 def test_core_slot_map_matches_the_live_core_disable_fuse():
     """The mapping's ground truth, on real silicon: this generation's
     core-disable fuse address decodes to exactly the physical slots the
@@ -127,6 +130,7 @@ def test_core_slot_map_matches_the_live_core_disable_fuse():
         assert live == mapped_slots, (ccd, hex(fuse), live, mapped_slots)
 
 
+@pytest.mark.contract("sys", "smu")
 def test_co_read_answers_on_every_slot_so_it_cannot_find_fused_off_cores():
     """Issue #11's falsified premise, pinned against real silicon: the CO read
     is NOT a liveness probe. Every in-range slot of a CCD answers it, so a

@@ -58,20 +58,29 @@ per-step reboots.
 Reads and writes each core's Curve Optimizer value and the Curve Shaper at runtime
 through `ryzen_smu`. The Curve Optimizer table shows the value **Now on the CPU** and a
 **Value to set** per core. **Set changed** writes each core whose Value to set differs
-from Now on the CPU (an unreadable core counts as different) and **Set all to 0** writes
-0 to every core, each after a confirmation that names what it writes. While the tab is
-shown it reads the CPU every 5 s into Now on the CPU and the line under the Curve Shaper
-grid, and leaves the values being edited alone; **Fill from CPU** copies what is on the
-CPU into them. **Remember current values** keeps every core's value until the app closes
-and **Put remembered values back** writes them again. **Save values to file** and **Load
-values from file** use JSON, the same values History loads from a completed tuning
-session.
+from Now on the CPU, which shows in bold (an unreadable core counts as different once a
+value was typed or loaded for it), and
+**Set all to 0** writes 0 to every core, each after a confirmation that names what it
+writes. While the tab is shown it reads the CPU every 5 s into Now on the CPU and the
+line under the Curve Shaper grid, and leaves the values being edited alone; **Fill from
+CPU** copies what is on the CPU into them, 0 where it cannot be read. Such a 0 only
+stands in: the field takes the first value its core reads, unless a value was typed or
+loaded into it before. Until then Set changed does not send it and Save values to file
+leaves its core out and says so. A field of the Curve Shaper grid stands in the same way
+until the Curve Shaper is first read. **Remember current
+values** keeps every core's value until the app closes and **Put remembered values back**
+writes them again.
+**Save values to file** and **Load values from file** use JSON, the same values History
+loads from a completed tuning session. Loaded values go over a read of the CPU at that
+moment, so every other core shows what it runs then.
 
 The **Curve Shaper** grid holds the margin of each of its five frequency bands, Min to
 Max, at -5 C, 50 C and 90 C, filled from the CPU at start, with the read or its reason
 below it.
 **Write Shaper** writes the grid and **Shaper to 0** writes every margin 0, each after a
-confirmation, and both read it back. The Curve Shaper applies to every core and stacks
+confirmation, and both read it back. Write Shaper reads the Curve Shaper first, so a
+field that still stood in is written as read, and writes nothing while the Curve Shaper
+gives no reading; Shaper to 0 still sends it back. The Curve Shaper applies to every core and stacks
 on each core's Curve Optimizer value; only Ryzen 9000 (Granite Ridge) has it here.
 `corecycler shaper` prints it and `corecycler shaper --set` writes it from a terminal.
 
@@ -88,7 +97,18 @@ loads. It runs as its own process, the tuner driver
 commands start it, and closing or crashing the GUI leaves a running session running.
 Every test, CO write, sample and event lands in the history database. When the database
 fails, the session pauses with every core it owns back at stock, and a tuner run the tab
-started raises a dialog naming the failure. The tests use
+started raises a dialog naming the failure. While the database cannot be opened, every
+tuning command is refused before it starts and changes nothing, Abort included: that is so
+while another program holds it for writing, while its file is read-only or damaged, and
+when a newer version wrote it. One that opens and then takes no write, as on a full disk,
+refuses every command but Abort the same way; each command asks with one small write. The
+tab reports a refusal as how the tuner ended and raises no dialog. An Abort is not asked:
+over a database that opened it sends every core that still holds the tuner's value to
+stock, stored or not. Where the database fails only after that question, a started command
+meets the failure described above, except a Resume, which is refused the same way, with or
+without `--reengage`. So is a Resume that cannot read its session, the CO journal or the
+stock marker, the file a failing database leaves beside it: a value a killed tuner left
+stays on its core until a Resume reads them, an Abort or a reboot. The tests use
 y-cruncher, and the memory stage stressapptest; the tab asks for either when it is not
 found.
 
@@ -159,16 +179,33 @@ interrupted session that cannot be read stops as aborted unread by its status al
 stays in History as stored: every core its CO journal shows it wrote in this boot goes
 back to stock, and when the journal cannot be read or another session wrote after it, no
 CO is written, so reboot or check the CO before tuning again. **Resume**
-goes on with the newest session, **Validate** proves a completed session's values again,
+goes on with the newest session, **Validate** proves a completed session's values again, asking first where a core holds a
+CO the session did not leave on it,
 and **Continue** and **Restart** answer a setup change (below). The tab follows the newest session through the history database,
 so a driver started from a terminal shows there too and its controls work on it.
 
-The same actions run headless: `corecycler tune` (with `--config FILE` or `--cores`),
-`resume`, `validate`, `continue`, `restart` and `abort` take a session id, `corecycler status`
-lists the sessions, and `corecycler --help` lists the flags and exit codes.
-`corecycler margins SESSION_ID` prints, for each core and each 100 MHz of its clock, the
-deepest offset its one-core tests passed above the shallowest that failed there, beside
-the session's own result; it reads only a session that ran with the Curve Shaper at 0.
+The same actions run headless: `corecycler tune` (with `--config FILE` or `--cores`;
+with `--simulate` it walks the new session through and writes no CO, see
+[decision-write-permission.md](decision-write-permission.md)), `resume`, `validate`,
+`continue`, `restart` and `abort` take a session id, `corecycler status` lists the
+sessions, each with the reason it stands as it does, and `corecycler --help` lists the
+flags and exit codes. `corecycler margins SESSION_ID` prints, for each core and each 100
+MHz of its clock, the deepest offset its one-core tests passed above the shallowest that
+failed there, beside the session's own result; it reads only a session that ran with the
+Curve Shaper at 0. `corecycler split SESSION_ID` reads a completed session that ran with
+the Curve Shaper at 0 and prints each core's CO and the one Curve Shaper value Max takes
+at 50 C, set by the core whose single-core limit lies closest to its CO. It writes
+nothing: Both mode proves the values before they are used. `corecycler tune --both
+SESSION_ID` starts Both mode on that split, as Both mode in the app does after showing
+it: a new session takes the parent's configuration, writes the split's CO and Curve
+Shaper and proves them as Validate proves a profile, where a failure moves the failing
+core's CO one step and never the Shaper. A pause, an abort, a close or a database
+failure sends the Shaper back to 0 with the cores, a completed session leaves its table
+in place until the next reboot, and nothing it proves is applied at boot. A table
+another program wrote is left as found at a pause, a close and a database failure, and
+the session stays paused until the Shaper is put back or Continue writes its table
+again; an abort writes 0 over it. An unread abort cannot tell a Both session from
+another, so it leaves the Curve Shaper where it is until the next reboot.
 
 ### Settings
 
@@ -204,26 +241,54 @@ Hard crashes are expected during CO tuning; that is how each core's limit is fou
 - **Write-ahead journal**: every CO value is recorded before it reaches the SMU and marked
   survived once a test completes with it. After a crash, Resume reads the journal, the
   kernel log of the boot that died and the stored test rows, and blames what was live at
-  the time: the core gets a fail bound there and backs off. A core that crashes at 0 is
-  unstable at stock, and the session pauses. A program's fault is recorded into the
+  the time: the core gets a fail bound there and backs off, and one line in the session's
+  log names the core, the value and where it is now. A core that crashes at 0 is
+  unstable at stock, and the session pauses. A core that held a value the tuner did not
+  write, the BIOS's or another program's, is failed at no value: the session pauses and
+  names it. A program's
+  fault is recorded into the
   session's log from the journal a resume reads, the dead boot's after a crash or this
   boot's on a resume in the same boot, once each, naming the process, the CPU and core, and
   its time into that boot; one logged between tests in a live session is not read.
 - **Quarantine**: three crash-resumes in a row with no test surviving between them put
   every selected core back to 0 and stop the session for good.
-- **Setup changes**: the session records the BIOS, kernel, microcode and app build at
-  Start. A resume that finds only the kernel changed after a kernel update, at boot, by
-  hand or from the tab, continues by itself as **Continue** does and says so in the
-  session's log; `restart` and `abort` never continue by themselves. A kernel whose build
-  could not be read, then or now, pauses instead. Any other change, alone or with the
-  kernel, and a Validate on a different setup pause: put
-  the setup back and resume, or **Continue** (carry the proven values into a new session
-  under the new setup) or **Restart** (start over with the same settings). A continued
-  session tests again what it carried: from the all-core stages it re-enters them from
-  steady with the margin, and before it completes every core is tested alone at its value
-  on the new setup, where a value that fails moves and is proven again.
-- **Outside writes**: at resume and at the start of each stage every core's CO is read
-  back. A value the session did not write pauses it, and so does a CO that cannot be read.
+- **Setup changes**: the session records the BIOS, kernel, microcode, Curve Shaper, PBO
+  limits and app build at Start, and reads the Curve Shaper and PBO limits again before
+  each test, when each test ends and before it completes, since another tool can write
+  them while the session runs. A test the setup changed under gives no verdict and its
+  line in History says why, and a fact that cannot be read pauses the session as a
+  failed read, never as a new setup. A resume that finds only the kernel changed after a
+  kernel update, at boot, by hand or from the tab, continues by itself as **Continue**
+  does and says so in the session's log; `restart` and `abort` never continue by
+  themselves. A kernel whose build could not be read, then or now, pauses instead. Any
+  other change, alone or with the kernel, and a Validate on a different setup pause
+  once, naming every change in one line: put the setup back and resume, or **Continue**
+  (carry the proven values into a new session under the new setup) or **Restart** (start
+  over with the same settings). Continue asks first when another program wrote a core.
+  When the power state moved as well, Continue and Restart wait until it is put back. A
+  tuned core whose BIOS CO moved across a reboot is named in the log and changes
+  nothing, as the tuner writes that core itself. A continued session proves again what
+  the change voids. A new BIOS, microcode or Curve Shaper, a moved held core's CO or a
+  change the tuner does not know proves every core again from its value as a start; a
+  new PBO scalar or boost limit proves every value again from the single-core class; a
+  new core layout runs the two-thread class again; new PPT, TDC, EDC or memory clocks
+  run the all-core stages again from steady with the margin; a new tuner version or
+  ryzen_smu changes nothing. A new kernel tests every core alone at its value on the new
+  setup before it completes, where a value that fails moves and is proven again, and
+  from the all-core stages re-enters them from steady. Several changes take the widest
+  of these. Another build of a stress program neither pauses the session nor proves
+  anything again: its log names the change.
+- **Outside writes**: at resume, at the start of each stage, at the launch of every test
+  and at its end, and before the final values are written, every core's CO is read back. A
+  value the session did not write pauses it at once, and so does a CO that cannot be read;
+  a test it turns up in is not judged and is owed again. The session leaves a core that holds another value as it found it
+  and writes back the cores that still hold its own value and those it cannot read; a
+  core that does not read its boot value afterwards is reported with its value unknown.
+  An abort writes every owned core. After a suspend, a core that reads its boot value or
+  0 was reset by it and is written again. A plain resume pauses again while the core
+  holds the other value. In the tab, Resume asks whether to write the session's values
+  again; `corecycler resume SESSION_ID --take-back` does the same headless. Either works
+  only in the boot the session wrote its values in.
 - **One writer**: the driver holds a lock for its whole run and the Curve-Tuner tab
   takes it for each write, so the two never write at once.
 - **Temperature**: above the thermal limit, or the CPU's Tjmax when that is lower, the
@@ -242,7 +307,8 @@ Hard crashes are expected during CO tuning; that is how each core's limit is fou
   and every all-core result says how many of its seconds the load ran. The burst and idle
   loads' own planned rests are not heat holds: they neither count toward the 300 s nor
   lengthen the test. A cool-down that does not bring the CPU below the limit within 300 s
-  pauses the session. No readable temperature sensor refuses the run.
+  pauses the session. No readable temperature sensor refuses the run, and so does a Tctl
+  that gives no reading, since the warm load holds on it.
 - **Other schedulers**: a stress tool whose nice value or scheduling policy differs from
   what it was started with (ananicy-cpp renices programs by name) is not a verdict: the
   test is repeated, and if it keeps happening the session pauses naming the program and
@@ -273,8 +339,9 @@ it does nothing and exits 0, and with two or more it resumes neither and names t
 NixOS, `services.corecycler.autoResume.enable` runs it at boot with no login: the
 `deviceAccessUser` lingers, and a user unit of theirs runs it once `autoResume.delaySeconds`
 have passed. After a refusal (the SMU driver not loaded yet, the GUI already driving a
-session, or another heavy test holding the shared lock) the unit tries again, three times a
-minute apart. A paused session is your decision and is never resumed by itself.
+session, another heavy test holding the shared lock, or a database that cannot be opened or
+takes no writes)
+the unit tries again, three times a minute apart. A paused session is your decision and is never resumed by itself.
 
 ## One heavy test at a time
 
@@ -283,7 +350,7 @@ in that user's runtime directory, for its whole heavy run and refuses to start w
 tool holds it. Tools run by different users take different files. The tuner driver
 holds it from tune, resume, validate, continue or restart (the boot resume included) until
 the session comes to rest, and **Start Test** and the Memory tab's stress test hold it for
-their run. Abort runs no test and goes ahead; status, margins, doctor, shaper and hang-watch
+their run. Abort runs no test and goes ahead; status, margins, split, doctor, shaper and hang-watch
 never take it. A refusal names the holder,
 `another heavy test holds the shared lock: <its line>`, and the driver then exits 5, so the
 boot resume tries again.
@@ -307,31 +374,40 @@ Any error in any step refuses, naming it, and never runs unlocked.
 
 ## Test programs: instruction set and FFT size
 
-The Configuration tab offers each program's own instruction sets (SSE, AVX, AVX2,
-AVX-512), and the FFT size only for mprime, each size named with its range. They mean
-different things per program:
+The Configuration tab offers the instruction sets (SSE, AVX, AVX2, AVX-512) only for a
+program that lets one be chosen, and the FFT size only for mprime, each size named with
+its range. They mean different things per program:
 
 - **mprime** -- the instruction set selects the torture-test instructions and the FFT
   size the range of FFTs. `SSE` with Small FFTs is the most sensitive, highest-boost
   combination.
-- **stress-ng** -- the instruction set selects the CPU stressor method.
-- **stressapptest** -- SSE only.
-- **y-cruncher** -- y-cruncher has no instruction-set switch: the instruction set is fixed
-  by the per-microarchitecture binary it auto-selects for your CPU. The choice instead
-  picks which of y-cruncher's component tests run:
-  - `SSE` -- `BKT` only (scalar-integer Basecase/Karatsuba): the lowest-power,
-    highest-boost, most CO-sensitive test.
-  - `AVX` -- `BKT, BBP, SFTv4, SNT, SVT` (adds the AVX compute and small in-cache tests).
-  - `AVX2` / `AVX-512` -- all algorithms, including the memory-bandwidth transforms
-    (`FFTv4, N63, VT3`). Because y-cruncher auto-selects a supported binary, AVX-512
-    runs the strongest instruction set your CPU actually has and never crashes on a
-    non-AVX-512 chip.
+- **stress-ng** -- no choice, the program picks its instructions itself. It runs its matrix
+  product and checks it by computing it twice. A run an older version recorded with `AVX` or
+  `AVX2` ran the program's FFT test, which checks no result: its pass says only that nothing
+  crashed.
+- **stressapptest** -- no choice either. A test started by hand takes the memory that is
+  free when it starts, less a reserve of a tenth and at least 1 GB.
+- **y-cruncher** -- y-cruncher ships one binary per CPU family, and each binary uses one
+  instruction set. The instruction set is a ceiling: the run uses the strongest binary
+  your CPU can run that needs nothing beyond it, and the form names that binary before
+  you start. On a Zen 4 or Zen 5 CPU `SSE` runs `08-NHM ~ Ushio`, `AVX` `12-BD2 ~ Miyu`,
+  `AVX2` `19-ZN2 ~ Kagari` and `AVX-512` the CPU's own binary. A CPU without AVX-512
+  gets its strongest binary under `AVX-512` too. **Tests** picks which of y-cruncher's
+  component tests run:
+  - **All tests** -- every one, including the memory-bandwidth transforms
+    (`FFTv4, N63, VT3`).
+  - **In-cache tests** -- `BKT, BBP, SFTv4, SNT, SVT`: the compute and small in-cache
+    tests.
+  - **BKT only** -- scalar-integer Basecase/Karatsuba: the lowest-power, highest-boost
+    test.
+
+  A profile file may name its own list under `tests`.
 
 ## Recommended settings
 
 | Scenario | Test program | Instruction set | FFT size | Preset |
 |---|---|---|---|---|
-| Quick screening | stress-ng | SSE | -- | Quick check |
+| Quick screening | stress-ng | -- | -- | Quick check |
 | Initial CO tuning | mprime | SSE | Small | Standard |
 | Thorough validation | mprime | SSE | Huge | Thorough |
 | Comprehensive stability | mprime | SSE | All sizes | Everything |
@@ -339,23 +415,169 @@ different things per program:
 
 ## History tab
 
-**Show** picks the view: **Stress tests by setup** groups the manual runs by BIOS, CO
-profile and PBO scalar, **All stress tests** lists them one by one, and **Tuning
-sessions** lists the Auto-Tuner's sessions, newest first. A session's line names its
+**Show** picks the view: **Stress tests by setup** groups the manual runs by BIOS, CO,
+Curve Shaper, PBO scalar, boost limit and power limits, with a CO the app could not read
+as **not read**, so runs at different values share that row; **All stress tests** lists them
+one by one, and **Tuning sessions** lists the Auto-Tuner's sessions, newest first, by
+the number their messages and `corecycler resume` use. A manual run during which one of
+these changed ends as **Setup changed**: its log names the change, and its result counts
+for no setup. One that ended before its last round, at the first error, for heat or for
+a program that did not start, is listed as **Ended early**. A session's line names its
 core order, deepest offset, passes to prove, BIOS and power state; its table shows each
 core's phase, value and the value it failed at, and from its own single-core tests their
 count, the last result and its highest clock. The log below lists the session's settings
 by the Auto-Tuner tab's names, every test (an all-core or group test with the CPUs it
-loaded and each core's value), the events, the boots it saw and each core's highest clock
-at every power-state range. **Load these values into Curve-Tuner** fills the Curve-Tuner
-tab's Value to set column from a completed session; nothing reaches the CPU until Set
-changed.
+loaded and each core's value, and any core a machine check was logged on), the events,
+the boots it saw and each core's highest clock at every power-state range. **Load these
+values into Curve-Tuner** fills the Curve-Tuner tab's Value to set column from a
+completed session, and the grid with the Curve Shaper they were proven with; nothing
+reaches the CPU until Set changed and Write Shaper. The two hold only together, so a
+banner stays until the CPU runs both.
+
+**Delete Selected** deletes the selected runs or sessions, or with no run selected the
+selected setup and all its runs. A stress test that is still being recorded cannot be
+deleted.
+
+When the window opens it deletes the stress tests that started more than 90 days ago. The
+newest one and the tuning sessions stay. `history_retention_days` in
+`~/.config/corecycler/settings.json` gives another number of days, and 0 keeps every stress
+test. Change it while the window is closed: closing the window saves the settings it holds.
+Settings that cannot be read delete nothing and stay as they are; the defaults are in use
+until then, and the status bar says so with the place in the file.
+
+## Comparing memory profiles from files
+
+`corecycler compare FILE...` reads records of what was measured and prints what they show.
+It reads no hardware, starts no test and writes nothing: applying a memory profile stays
+with you. One file holds one JSON object of one of three kinds, and a field the reader does
+not know is refused.
+
+A plan names the baseline, the candidate and what counts:
+
+```json
+{
+  "schema": 1,
+  "record": "plan",
+  "baseline": "5600 CL36",
+  "candidate": "6000 CL30",
+  "primary": {
+    "metric": "tokens_per_s",
+    "higher_is_better": true,
+    "useful_gain_percent": 2.0
+  },
+  "guardrails": [
+    {
+      "metric": "first_token_ms",
+      "higher_is_better": false,
+      "tolerated_loss_percent": 1.0
+    }
+  ],
+  "minimum_blocks": 5
+}
+```
+
+A run is one profile on one boot. `observed` is what the firmware trained, read
+independently of what was requested. A boot that never came back is still given, with
+`boot` and `observed` as `null`. Every fact held fixed goes into `context`; runs whose
+context differs are not compared. A profile name stands for one set of requested settings:
+a retuned profile takes a new name.
+
+```json
+{
+  "schema": 1,
+  "record": "run",
+  "origin": "measured",
+  "context": {
+    "bios": "1.20",
+    "cpu_tuning": "CO as proven, Shaper 0",
+    "workload": "bench 1.0, model m, 8 threads"
+  },
+  "profile": "6000 CL30",
+  "requested": {
+    "speed_mt": 6000,
+    "tCL": 30
+  },
+  "observed": {
+    "speed_mt": 6000,
+    "tCL": 30
+  },
+  "spd_checksums": {
+    "DIMM_A1": "ok",
+    "DIMM_B1": "ok"
+  },
+  "boot": "boot id of this boot",
+  "phase": "confirmation",
+  "block": 1,
+  "completed": true,
+  "error_sources": {
+    "kernel log": true,
+    "EDAC": true
+  },
+  "errors": [],
+  "metrics": {
+    "tokens_per_s": [
+      41.2,
+      41.5,
+      41.3
+    ],
+    "first_token_ms": [
+      212,
+      209,
+      215
+    ]
+  }
+}
+```
+
+An inventory describes the machine. It is shown and ranks nothing; what is not known is
+`null`.
+
+```json
+{
+  "schema": 1,
+  "record": "inventory",
+  "board": "board name",
+  "bios": "1.20",
+  "cpu": "CPU name",
+  "modules": [
+    {
+      "slot": "DIMM_A1",
+      "part": "part number",
+      "size_gb": 32,
+      "ranks": 2,
+      "base_speed_mt": 5600,
+      "configured_speed_mt": 6000
+    },
+    {
+      "slot": "DIMM_B1",
+      "part": "part number",
+      "size_gb": 32,
+      "ranks": null,
+      "base_speed_mt": 5600,
+      "configured_speed_mt": 6000
+    }
+  ],
+  "clocks_mhz": {
+    "FCLK": 2000,
+    "UCLK": 3000,
+    "MCLK": 3000
+  },
+  "cpu_memory_spec": {
+    "speed_mt": 5600,
+    "applies_to": "one module per channel",
+    "source": "the maker's product page"
+  }
+}
+```
+
+Why a run earns no credit and how a gain is judged is in
+[decision-memory-compare.md](decision-memory-compare.md).
 
 ## Understanding results
 
 Core grid colors -- **blue**: testing now; **green**: passed, or proven by the
-Auto-Tuner; **red**: failed; **gray**: pending, or still searching; **purple**: memory
-stress (all cores at once).
+Auto-Tuner; **red**: failed; **orange**: tested without a verdict; **gray**: pending, or
+still searching; **purple**: memory stress (all cores at once).
 
 | Outcome | Meaning | Typical cause |
 |---|---|---|
@@ -363,12 +585,39 @@ stress (all cores at once).
 | Computation (`computation`) | Stress test got a wrong result (rounding, sumout, mismatch) | CO too aggressive: subtle numerical instability |
 | Crash (`crash`) | Stress process died of SIGILL, SIGBUS, SIGFPE or SIGSEGV | Core instability causing instruction faults |
 | Thermal (`thermal`) | The temperature limit stopped the test | Cooling, not CO |
+| Suspect (`aborted`, `hung`, `soft_lockup`) | Stress process died of SIGABRT or SIGTRAP, finished no test within its window while still using CPU, or the kernel logged a soft lockup on one of its CPUs | The core or software: the Auto-Tuner fails a value only when it happens twice |
+| Machine check without a core (`mce_unattributed`) | The kernel logged a machine check of a part the cores share, or one without its details, such as a corrected ECC error | Memory, fabric or cache: no CO verdict, unless a corrected one comes back at the same core and value and at no other core |
+| Kernel trouble (`kernel_trouble`) | The kernel logged a hard lockup, an RCU stall, a panic, an Oops, a kernel BUG or a bad page | The system: no pass stands beside it, and the Auto-Tuner retries the step |
 | Apparatus (`stall`, `killed`, `startup` and the rest) | The test itself could not be judged | Not a CO verdict: the Auto-Tuner retries the step |
 
 **MCE errors are the most serious**: the CPU detected an actual hardware-level error, so
 reduce that core's CO (make it less negative). **Computation errors** are the most common
 CO-tuning failure. An MCE in the idle phase is a failure mode sustained-load tests miss
 entirely.
+
+A test started by hand fails a core only for an MCE, a computation error or a crash.
+After any other outcome the core has **no verdict**, with the reason beside it. Over
+several rounds one failure fails the core, and one round without a verdict leaves it
+without one. What the pause after a core's test shows still counts for that core.
+A round you stop during its load says nothing, so the core keeps what its earlier rounds
+said. Stopped in the log check after the load, it has no verdict either. An
+error the CPU still held from before the run is told as a note and fails no core. An MCE
+that names a core other than the one under test fails the core it names, with a line and
+a History row of its own, also when you did not choose that core. A pass still counts
+when other programs used the core meanwhile, and the Test Log and the run's events say
+how much they took. History writes a run as `13P/1F/2?`: passed, failed, and no verdict
+or never tested.
+
+A suspect is not a verdict by itself, since a program can abort or hang for its own
+reasons. The Auto-Tuner retries the first suspect at a core and value, or at an all-core
+load's values, as it retries a test it could not judge, and fails that value at the
+second in the session. A suspect at a core's baseline value, with the Curve Shaper at 0,
+shows that outcome happens with no offset, so for the rest of the session it is never a
+verdict and never counts. A suspect that comes with a machine check on the tested core,
+or with the kernel's fault line for the stress process on one of its CPUs, fails the value
+at once. An outside or OOM kill, a stop the tuner sent, a containment or scheduling fault,
+an unknown exit code, a launch failure and a hang with no CPU used stay apparatus; any of
+them, a thermal stop or kernel trouble in the same test outranks a suspect.
 
 A segfault or trap of another program that the kernel logs during a test is never a
 verdict, whatever CPU it names. The Auto-Tuner keeps each one with the test as evidence,
