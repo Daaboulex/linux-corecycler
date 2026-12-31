@@ -8,9 +8,10 @@ semantic change at a time and reports every mutant that no test caught. A
 survivor is a line the suite executes but does not check.
 
 With --src it rewrites the given files in place (restoring them afterwards).
-With --staged or --commit it mutates only the lines that diff adds under src/
-and scripts/, in a throwaway copy of exactly that content (the index, or the commit), and runs the
-test files the same change touches unless --tests names others.
+With --staged or --commit it mutates only the lines that diff adds under src/ and scripts/, in a
+throwaway copy of exactly that content (the index, or the commit), and runs the test files the same
+change touches unless --tests names others. --staged judges what changed since the last staged run
+that passed, or since origin/main where none did, over any commits in between.
 
 Each mutant runs the tests coverage saw execute its lines and stops at the first that fails: first
 the one that caught it in an earlier run and the ones that caught the mutants just before it, then
@@ -768,14 +769,16 @@ def importers(changed: list[str], test_dir: Path, package: Path) -> list[str]:
 
 
 def _diff_mode(commit: str | None, tests: list[str] | None, timeout: int) -> int:
-    span = ("--cached",) if commit is None else (f"{commit}~1", commit)
+    tree = (_git("write-tree") if commit is None else _git("rev-parse", f"{commit}^{{tree}}")).strip()
+    span = (_last_passed() if commit is None else f"{commit}~1", tree)
     diff = _git("diff", "-U0", "--no-color", *span, "--", "src/", "scripts/")
     changed = hunks(diff)
     touched = _git("diff", "--name-only", "--diff-filter=AM", *span, "--", "tests/").split()
     if not changed:
         print("no source lines changed: nothing to mutate")
+        if commit is None:
+            stamp_path().write_text(tree + "\n")
         return 0
-    tree = (_git("write-tree") if commit is None else _git("rev-parse", f"{commit}^{{tree}}")).strip()
     workdir = REPO / ".devshell"
     workdir.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mutate-", dir=workdir) as copy:
@@ -800,6 +803,12 @@ def _diff_mode(commit: str | None, tests: list[str] | None, timeout: int) -> int
     if verdict == 0 and commit is None:
         stamp_path().write_text(tree + "\n")
     return verdict
+
+
+def _last_passed() -> str:
+    """The tree of the last staged run that passed, or main where this clone never had one."""
+    stamp = stamp_path()
+    return stamp.read_text().strip() if stamp.is_file() else "origin/main"
 
 
 def stamp_path() -> Path:

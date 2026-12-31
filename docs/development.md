@@ -85,15 +85,17 @@ A change to what the tool does is proven in four steps:
   the list does not hold.
 - **The new test fails first.** It is run against the code before the change and has to
   fail there. A test that passes on the old code proves nothing about the new.
-- **A wrong version is caught.** `python scripts/mutate.py --staged` changes each added
-  line a little and reports every change no test notices. The `mutation-stamp` hook
-  refuses a commit that changes Python under `src/` or `scripts/` without a passing run
-  for exactly the staged tree. A line that survives gets a test, or goes when nothing
-  needs it. A change that no test could ever tell from the line is marked there with the
-  reason, in the form `python scripts/mutate.py --help` shows. Named with `--tests`, every
-  test file but `tests/test_tuner_futures.py` saves the hour its walks take before the
-  first line is judged. The result is only stricter: what the walks alone would notice
-  survives and gets a test of its own.
+- **A wrong version is caught.** `python scripts/mutate.py --staged` changes each line
+  added since its last passing run a little and reports every change no test notices. A
+  run takes about a day, so `testing` takes commits without one, and `main` moves only
+  with one: the `mutation-stamp` hook refuses a push to `main` that changes Python under
+  `src/` or `scripts/` without a passing run for exactly the pushed tree. pre-commit
+  checks one branch of a push, so `main` is pushed by itself. A line that survives gets
+  a test, or goes when nothing needs it. A change that no test could ever tell from the
+  line is marked there with the reason, in the form `python scripts/mutate.py --help`
+  shows. Named with `--tests`, every test file but `tests/test_tuner_futures.py` saves
+  the hour its walks take before the first line is judged. The result is only stricter:
+  what the walks alone would notice survives and gets a test of its own.
 - **Nothing else moved.** The whole suite runs before and after the change and the two
   results are compared test by test. The only differences allowed are the new tests.
 

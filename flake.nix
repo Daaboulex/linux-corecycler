@@ -285,8 +285,9 @@
               name = "mutation-stamp";
               entry = "${b.pkgs.python3}/bin/python3 scripts/check_mutation_stamp.py";
               language = "system";
-              stages = [ "commit-msg" ];
+              stages = [ "pre-push" ];
               always_run = true;
+              pass_filenames = false;
             };
 
             checks = {

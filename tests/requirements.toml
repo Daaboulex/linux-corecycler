@@ -6152,7 +6152,7 @@ task = "T24"
 
 [[requirement]]
 id = "T26.mutation_hook"
-statement = "A commit that changes source is refused unless a mutation run with no survivor stamped its exact staged tree (the commit-msg hook mutation-stamp)."
+statement = "A push to main that changes source is refused unless a mutation run with no survivor stamped its exact tree (the pre-push hook mutation-stamp); a commit and a push to any other branch need none. A staged run judges what changed since the last tree that passed, or since main where none did, so no commit between two of them stays unjudged, and one that finds no source line changed stamps its tree, so a change of documents alone after a passed run needs no other"
 proof = "built"
 
 [[requirement]]

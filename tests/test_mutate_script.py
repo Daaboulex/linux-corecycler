@@ -173,6 +173,29 @@ def test_only_a_clean_staged_run_stamps_the_tree_it_checked(monkeypatch, tmp_pat
     assert stamp.read_text() == "tree-1\n"
 
 
+@pytest.mark.req("T26.mutation_hook")
+def test_a_staged_run_judges_what_changed_since_the_last_tree_that_passed_or_else_since_main(monkeypatch, tmp_path):
+    asked = []
+
+    def git(*args):
+        if args[0] == "diff":
+            asked.append(args[args.index("--") - 2 : args.index("--")])
+        return {"write-tree": "tree-2\n", "rev-parse": f"{tmp_path}\n"}.get(args[0], "")
+
+    monkeypatch.setattr(mutate, "_git", git)
+    stamp = tmp_path / "mutation-stamp"
+    assert (mutate._diff_mode(None, None, 10), set(asked)) == (0, {("origin/main", "tree-2")})
+    assert stamp.read_text() == "tree-2\n"
+    stamp.write_text("tree-1\n")
+    asked.clear()
+    assert (mutate._diff_mode(None, None, 10), set(asked)) == (0, {("tree-1", "tree-2")})
+    assert stamp.read_text() == "tree-2\n"
+    stamp.unlink()
+    asked.clear()
+    assert (mutate._diff_mode("HEAD", None, 10), stamp.exists()) == (0, False)
+    assert set(asked) == {("HEAD~1", f"{tmp_path}")}
+
+
 def _staged_run(monkeypatch, tmp_path, changed, exported=None):
     diffs = {
         name: f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -2 +3,2 @@\n-old\n+new\n+newer\n"
@@ -274,13 +297,13 @@ def test_a_staged_change_to_src_is_mutated_and_stamped_as_it_always_was(monkeypa
     assert (tmp_path / "mutation-stamp").read_text() == "tree-1\n"
 
 
-def test_a_change_with_no_python_line_under_src_or_scripts_mutates_nothing_and_stamps_nothing(
+def test_a_change_with_no_python_line_under_src_or_scripts_mutates_nothing_and_stamps_its_tree(
     monkeypatch, tmp_path, capsys
 ):
     verdict, mutated = _staged_run(monkeypatch, tmp_path, ["docs/x.md", "scripts/run.sh", "tests/test_x.py"])
     assert (verdict, mutated) == (0, [])
     assert capsys.readouterr().out == "no source lines changed: nothing to mutate\n"
-    assert not (tmp_path / "mutation-stamp").exists()
+    assert (tmp_path / "mutation-stamp").read_text() == "tree-1\n"
 
 
 def test_a_change_no_test_touches_imports_or_is_named_for_is_refused_saying_how_to_name_them(
