@@ -2676,6 +2676,7 @@ class TestPreexec:
         limits = []
         monkeypatch.setattr(os, "setsid", lambda: None)
         monkeypatch.setattr(resource, "setrlimit", lambda which, value: limits.append((which, value)))
+        monkeypatch.setattr(execution, "_libc", lambda: SimpleNamespace(prctl=lambda *_args: 0))
         execution.make_preexec()()
         assert limits == [(resource.RLIMIT_RTPRIO, (0, 0))]
 

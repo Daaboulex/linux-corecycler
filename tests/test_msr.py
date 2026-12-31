@@ -17,6 +17,11 @@ from corecycler.monitor.msr import (
 )
 
 
+def null_device() -> int:
+    """A file of its own for a reader to close: a made-up number closes whatever file holds it."""
+    return os.open(os.devnull, os.O_RDONLY)
+
+
 class TestMsrProblem:
     def test_a_readable_device_has_no_problem(self, tmp_path):
         device = tmp_path / "msr"
@@ -137,7 +142,7 @@ class TestReadMSR:
         mock_data = struct.pack("Q", val)
 
         with (
-            patch("os.open", return_value=99),
+            patch("os.open", return_value=null_device()),
             patch("os.pread", return_value=mock_data),
         ):
             result = reader._read_msr(0, MSR_MPERF)
@@ -155,7 +160,7 @@ class TestReadMSR:
         mock_data = struct.pack("Q", 42)
 
         with (
-            patch("os.open", return_value=99) as mock_open,
+            patch("os.open", return_value=null_device()) as mock_open,
             patch("os.pread", return_value=mock_data),
         ):
             reader._read_msr(0, MSR_MPERF)
@@ -262,9 +267,8 @@ class TestMSRExtraBranches:
     def test_read_msr_pread_failure_returns_none(self):
         reader = MSRReader()
         with (
-            patch("os.open", return_value=99),
+            patch("os.open", return_value=null_device()),
             patch("os.pread", side_effect=OSError),
-            patch("os.close"),
         ):
             assert reader._read_msr(0, MSR_MPERF) is None
 
