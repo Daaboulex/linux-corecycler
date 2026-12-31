@@ -82,9 +82,10 @@
                   export QT_QPA_PLATFORM=offscreen
                   export HOME=$TMPDIR
                 '';
+                # why: walk-reaches-every-branch runs the walks, over an hour that no user's package build should take
                 checkPhase = ''
                   runHook preCheck
-                  python scripts/fit.py -- -m "not slow" \
+                  python scripts/fit.py -- -m "not slow" --ignore=tests/test_tuner_futures.py \
                     --cov=corecycler --cov-report=term-missing --cov-fail-under=100
                   runHook postCheck
                 '';
