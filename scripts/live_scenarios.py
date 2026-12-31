@@ -60,8 +60,9 @@ def kill_app_stress_tree() -> None:
                 os.kill(pid, signal.SIGKILL)
 
 
-def _hard_watchdog(seconds: float) -> None:
-    time.sleep(seconds)
+def _hard_watchdog(seconds: float, ended: threading.Event) -> None:
+    if ended.wait(seconds):
+        return
     sys.stderr.write(f"live_scenarios: watchdog fired after {seconds}s; killing stress tree\n")
     kill_app_stress_tree()
     os.kill(os.getpid(), signal.SIGKILL)
@@ -609,12 +610,15 @@ def main() -> int:
 
     setup_logging()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
-    watchdog = threading.Thread(target=_hard_watchdog, args=(args.watchdog,), daemon=True)
+    ended = threading.Event()
+    watchdog = threading.Thread(target=_hard_watchdog, args=(args.watchdog, ended), daemon=True)
     watchdog.start()
     try:
         SCENARIOS[args.scenario](args)
     finally:
         kill_app_stress_tree()
+        ended.set()
+        watchdog.join()
 
     verdict = {
         "scenario": args.scenario,

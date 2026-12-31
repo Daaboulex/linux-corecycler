@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -7,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,11 +30,16 @@ def scenarios():
     return module
 
 
-def ran(scenarios, monkeypatch, *args: str) -> list[Path]:
+def ran(scenarios, monkeypatch, *args: str, scenario=lambda _args: None) -> list[Path]:
     """The homes the scenario saw when the script ran with these arguments."""
     seen = []
+
+    def runs(given):
+        seen.append(user_home())
+        scenario(given)
+
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "doctor", *args])
-    monkeypatch.setitem(scenarios.SCENARIOS, "doctor", lambda _args: seen.append(user_home()))
+    monkeypatch.setitem(scenarios.SCENARIOS, "doctor", runs)
     monkeypatch.setattr("corecycler.main.setup_logging", lambda: None)
     monkeypatch.setattr(signal, "signal", lambda *_: None)
     assert scenarios.main() == 0
@@ -93,6 +100,22 @@ def test_a_scenario_refuses_the_user_s_own_home_since_it_writes_settings_there(
         capsys.readouterr().err
     )
     assert list(own.iterdir()) == []
+
+
+@pytest.mark.parametrize("ends", ["by itself", "with an error"])
+def test_the_watchdog_ends_with_its_scenario_and_kills_no_process_after_it(scenarios, monkeypatch, tmp_path, ends):
+    before = threading.enumerate()
+    watched = []
+
+    def scenario(_args):
+        watched.extend(thread for thread in threading.enumerate() if thread not in before)
+        if ends == "with an error":
+            raise RuntimeError("the scenario broke")
+
+    with pytest.raises(RuntimeError) if ends == "with an error" else contextlib.nullcontext():
+        ran(scenarios, monkeypatch, "--home", str(tmp_path), "--watchdog", "600", scenario=scenario)
+    assert len(watched) == 1
+    assert threading.enumerate() == before
 
 
 STUBBORN = """
