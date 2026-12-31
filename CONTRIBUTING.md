@@ -108,3 +108,44 @@ The scope names the area touched -- e.g. `tuner`, `smu`, `gui`, `engine`,
 - All tests must pass in CI
 - Hardware changes need mock sysfs tests — never "works on my machine"
 - Safety-critical code (SMU writes, process management) gets extra scrutiny
+
+## Project Rules
+
+Rules no check catches. The decisions that shape the tuner, its recorded data and the GUI
+are in [docs/design-rules.md](docs/design-rules.md).
+
+### Changes
+
+- The git history is edited, never removed. Work on the next version goes on the `testing`
+  branch, and `main` stays the released line.
+- A change gets one review, after the build.
+- An architecture choice comes as two independent designs, the session's and a blind
+  agent's, side by side in one report. The owner picks one or a merge, and the build
+  follows that report.
+- Fix what hardware proves, scoped to the die with evidence, or a defect that would hand
+  the owner a wrong value, or an outcome class the engine does not capture. Every undervolt
+  or clock limit the tuner applies is backed by a measurement.
+
+### Tests
+
+- A test that waits for another process waits on a marker that process writes, never on a
+  time.
+- A test reading CPU time from `/proc` allows a margin of several clock ticks: readings
+  land a tick or two under the time used.
+- A test that probes real hardware or the OS is safe by construction, never by trusting
+  the test to behave.
+- `sqlite3.Row` has no `.get`, and `in row` tests values, not keys. Ruff's unsafe fix for
+  [SIM118](https://docs.astral.sh/ruff/rules/in-dict-keys/) therefore silently breaks Row
+  code, and SIM401 after it writes `row.get`, which raises. SIM910 leaves a Row alone.
+
+### Runs on a Test Machine
+
+- A load run happens only on a machine where every hang kind resets itself.
+- Before a run, save the full baseline, put the fast-failing checks first, and record what
+  runs beside the test.
+- Runs under an unstable PBO use their own home directory and database and never count as
+  tuned values.
+- A paused run resumes rather than restarts.
+- After a freeze, read the previous boot's journal and the watchdog state before resuming.
+- Every crash becomes engine resilience with a failing test first, in `src/` and
+  `nix/module.nix`, never a script.
