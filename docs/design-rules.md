@@ -11,6 +11,8 @@ are in [CONTRIBUTING.md](../CONTRIBUTING.md#project-rules).
 - The tuner's rules come from measured data. A mechanism is added only when data shows the
   need.
 - A decision uses only data from before it.
+- The auto-tuner tunes both the Curve Shaper and the Curve Optimizer. A CO-only run is not
+  the tuning run.
 - A detector with no producer is wired, not dropped.
 - A fix for one CPU ships with an offline proof that every other generation is unchanged.
   A CPU without Curve Optimizer says so instead of failing.

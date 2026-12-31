@@ -95,7 +95,9 @@ A change to what the tool does is proven in four steps:
   line is marked there with the reason, in the form `python scripts/mutate.py --help`
   shows. Named with `--tests`, every test file but `tests/test_tuner_futures.py` spares
   its long walks before the first line is judged. The result is only stricter: what the
-  walks alone would notice survives and gets a test of its own.
+  walks alone would notice survives and gets a test of its own. A test of `scripts/fit.py`,
+  its plugin or `scripts/mutate.py` loads the script by its path under its own name: the
+  runner has its own copy loaded, and with that one every changed line would survive.
 - **Nothing else moved.** The whole suite runs before and after the change and the two
   results are compared test by test. The only differences allowed are the new tests.
 
@@ -120,6 +122,9 @@ checks its rules, among them:
 - A test runs only on the setup the session started on
 - A completed session's values pass together, and no core sits past its true edge
 - Every future comes to rest
+
+The explorer's model of the program matches the live code exactly. Its model of the hardware
+is a hypothesis: measurements widen it, and it is never fitted to one CPU.
 
 To run: `python scripts/fit.py -- tests/test_tuner_futures.py -m "not slow" -v`. Without the marker filter
 the deeper fault budget runs too, sized by `TUNER_FUTURES_FAULTS` and `TUNER_FUTURES_CAP`.
